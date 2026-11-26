@@ -1,0 +1,135 @@
+# Reference evaluator and shared acceptance fixtures
+
+[Worklist](../metrics-integrator-worklist.md) (A3, F3, G4).
+
+Use one finite script of observations, explicit clock and seal events,
+durability barriers, delivery operations and reader requests. Record the
+input descriptor, designated writer, start (possibly absent), end, value or
+no-data marker, and original source ordering separately from delivery order.
+A small in-memory reference interpreter can sort these scripts and recompute
+from first principles without sockets or storage. The expected answers below
+are specified independently of production code. Replaying a production
+executor proves reproducibility, not correctness.
+
+Compare commits at the same accepted input and seal, not at roughly the same
+scrape time. Check logical series, epochs, completeness, duplicate handling
+and rejections as well as values. Match integer totals and bucket counts
+exactly; declare tolerances for floating reductions. Row order is immaterial.
+Use observable barriers to drive the [examples](examples.md).
+
+## Edge count
+
+On a DogStatsD v1.1 UDP listener send `requests:3:4|c|#service:api` inside
+one 10-second UTC cell in a one-minute rule. The receiver emits a native
+Arrow delta Sum of 7 for the sender. The integrator drops the sender from its
+output and retains `service=api`. Once sealed, the delta reader sees one
+change of 7 and the cumulative reader sees 7 from its output epoch start.
+Two scrapes and a restart at that commit still return 7. Repeat in a fresh
+namespace with two single-value lines in the same cell. The first OPL rule
+must give the same result as the fixed rule. Reject a rule grid that cannot
+contain whole receiver cells at bind time.
+
+## Resolver
+
+For two independently designated writers of `requests`, observe unknown
+starts with values 900 and 10; these establish baselines, not an increase
+of 910. Still in their respective epochs, they report 907 and 13.
+Expect delta 10 for the service and 10 from a fresh output epoch. Change
+only a descriptive resource attribute between observations: it must not lose
+the baseline under the configured writer designation. A genuine known-zero
+restart with value 2 contributes 2; an unchanged signed series moving from
+7 to 4 contributes -3. Feed an independent delta series of +5 alongside the
+two cumulative writers; both input temporalities contribute, giving 15 for
+the original window. Reading it in two temporalities is not two admissions.
+
+For scoped identity, designate a container by its name within its pod. Two
+containers named `api` in different identified pods must retain independent
+predecessors. Remove the scoping pod entity: keep each unresolved identity
+local to its resource unless a single-scope assertion applies. In a separate
+attribute-only designation, remove a required key and expect exclusion with
+a diagnostic, not one shared baseline for all missing keys.
+
+A spatial gauge mean at one boundary with edge populations `{2,4,6}` and
+`{12}` is `24/4 = 6`, not `(4+12)/2 = 8`. A later no-data marker suppresses
+that contributor; it cannot erase its earlier history. For a gauge histogram
+with upper bound zero, contributors at -4 and 6 give buckets `[1,1]`.
+Moving the second to -1 gives `[2,0]`; removing the first gives `[1,0]`.
+
+## Window split
+
+Use one source interval `(0,20]`, boundaries at 5, 10 and 20 seconds, and a
+pinned draw `u=1/4` in the [allocation law](windows.md). Integer `+5` yields
+prefixes `0,1,2,5`: the three pieces are `1,1,3`. Combining the first two
+gives 2, the same as splitting directly at 10. For signed `-5` with the same
+draw, prefixes are `0,-1,-3,-5`: the pieces sum to -5. Replay must reproduce
+the pieces, not merely the total. Halving an integral 5 does not imply the
+true first-half count was 2; repeating over the two equal-measure halves of
+the uniform draw gives 2 and 3 with equal probability.
+
+For an ordinary histogram with bucket counts `[5,3]`, use draws `1/4` and
+`3/4` respectively. The two ten-second panes get `[2,2]` and `[3,1]`;
+each count is 4, and the merged buckets recover `[5,3]`. A known sum is
+shared proportionally; split extrema are absent. An aligned whole cell
+needs no draw. Under `reject`, the unaligned input is reported as incomplete,
+not a recorded zero. A gauge sampled at 5 is held at 10 if still eligible;
+its level is not halved.
+
+## Region retry
+
+Disconnect west; its one-minute commits still contain `service=api, +7`.
+East contributes +5 to the same aligned five-minute window. Drop west's ACK
+after the region has durably accepted its commit; restart the region or the
+sender and resend. With contiguous progress from both writers (including
+empty minutes), the regional result is **12**. A duplicate cannot make it
+19. Before all required positions arrive, a cutoff may produce only an
+explicitly incomplete result. A conflicting retry within retained evidence
+is a protocol error. An expired reader position is a gap, not a resnapshot.
+
+## Refinement
+
+A capable writer publishes a provisional 90 followed by a sealed correction
+of +8. Deliver the later commit first: the region cannot certify 8 as the
+sealed value. After both commits are durable the complete result is 98.
+A late +2 makes a negotiated capable read return 100; an unaware projection
+retains the originally sealed 98. If the next window adds 3, its unaware
+cumulative output is **101**, not 103; count the withheld correction. Lose
+an unaware delta exporter's ACK: retry may duplicate the delta remotely and
+must increment the possible-duplicate-delivery counter. No exactly-once
+claim can be inferred from a local exporter ACK.
+
+## Sampling
+
+Run both optional samplers on identical input in four modes (each, both,
+neither). The recorded metric must not change.
+
+- **Series.** Hosts A, B and C contribute `(+8,-2,+1)`. With `k=2` and
+  draws `(1/4,1/2,1/2)`, keep A and B; the first excluded rank is `ln(2)`.
+  The rank-conditioned estimate for B is `-8/3`; integrating over B's draw
+  gives its true -2. `k=3` gives -2 on every draw. Repeat on split reports,
+  net-zero changes and skew. When exact total weight 11 is available, check
+  subset conditioning independently by enumerating the three possible
+  winner sets, as described in [series attribution](series-attribution.md).
+- **Temporal merge counterexample.** Use five minutes, `k=1`, all draws 1/2.
+  In minute `j` (1 to 5), H contributes 4, and two single-minute hosts give
+  `9+j` and `4+j`. H appears in neither the winners nor runner-up ranks. In
+  five minutes H has weight 20, exceeding the largest competitor's 14.
+  The exact total is 115 in both paths; claiming to recover the direct winner
+  from the five sketches must fail.
+- **Trace links.** Take three distinct valid trace IDs with fixed ordered
+  prefixes `01,02,03` and 56-bit randomness values `0xf0000000000000`,
+  `0x80000000000000`, `0x80000000000000`. With capacity 2, keep 01 then 02
+  by the full-ID tiebreaker. Multiply 03's metric value by 100; the selected
+  links stay unchanged. With a trusted explicit `rv` of `ff000000000000` for
+  03, keep 03 and 01. Retry, restart and disjoint edge placement must not
+  change the winners. An unverified source of randomness is ineligible.
+
+## Durability and progress
+
+At commit `P`, read a snapshot and register a follower; publish `P+1` during
+handoff. The view remains at `P` and the follower sees `P+1`. Exercise the
+[retention](retention.md) suffix fixture and [commit](commits.md) crash
+matrix under pressure: an input budget at capacity must leave room for its
+checkpoint; after a crash readers see either complete commit, never a mix.
+Across a rule edit, `P` keeps increasing and a prior generation's cells
+retain their original meanings. An invalid required group section prevents
+the whole instance from silently resuming at a later cut.

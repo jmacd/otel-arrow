@@ -1,6 +1,7 @@
-# G2. Keep trace links that survive higher sampling thresholds
+# Trace drill-down: keep links that survive higher sampling thresholds
 
-[Worklist](../metrics-transducer-worklist.md) | [Checkpoint and merge](g3.md)
+[Worklist](../metrics-integrator-worklist.md) (G2-G4) |
+[Reference fixtures](fixtures.md#sampling)
 
 The population is the **distinct traces in supplied, eligible measurement
 exemplars** for a rule group and interval. A large measurement must not
@@ -26,9 +27,9 @@ unsigned 56-bit randomness `R` used by the trace's consistent sampler:
    infer randomness from how the hex string looks.
 3. Without either contract, omit the link and count the reason. Reject
    malformed explicit context rather than silently falling back. An empty
-   G2 reservoir with a populated [G1 sketch](g1.md) is normal. Whether to
-   offer a separately labeled best-effort link list is an open policy; it
-   must not claim consistent sampling.
+   reservoir with a populated [series sketch](series-attribution.md) is
+   normal. A separate best-effort link list would need a different name
+   and contract.
 
 ## Fixed threshold versus fixed space
 
@@ -57,16 +58,27 @@ two ranks for the same trace conflict, the source contract is broken; do
 not merge them as two traces. A correction or withdrawal may require a
 rebuild, not just another heap insertion.
 
-## Acceptance fixture
+## Merge and recovery
 
-Three trace IDs have distinct nine-byte prefixes `01`, `02`, `03` (each
-left-padded to nine bytes) and seven-byte suffixes `f0000000000000`,
-`80000000000000`, `80000000000000` respectively. With valid ID-based
-randomness and `m = 2`, keep IDs 01 and 02; 03 loses the tie. A fixed
-`T = 0x80000000000000` admits all three, `T = 0xc0000000000000` only 01.
-Retry 02 and multiply 03's metric value by 100: neither changes membership.
-In a separate run, give 03 trusted `ot=rv:ff000000000000`: 03 and 01 win.
-As an ordinary exemplar from an unverified ID source, 03 is ineligible.
+For compatible eligibility and tie rules, merge by trace ID and take the
+parent's top `m`. Each child must have room for at least that many, or
+be keep-all. A trace that wins globally must win in every child containing
+it, since any better distinct IDs there would also beat it globally.
+Choose the same representative after merging. Unlike value-weighted series
+attribution, the trace's rank does not change between panes. For the merged
+keep-all flag, account for child truncation as well as the distinct IDs in
+the union; a list of exactly `m` items alone cannot certify keep-all.
+
+Attach versioned public support rows to the same `(P, cell)` as the metric.
+Record eligibility profile, `m`, cutoff pair and keep-all flag. Preserve the
+actual exemplar fields, source key and provenance of `R` for each winner.
+Ordinary peers can receive real exemplars without the merge metadata. Bound
+the trace reservoir's memory independently of the series sketch, including
+source keys and attribute bytes. Use the same [commit](commits.md) and
+[retention](retention.md) mechanisms as the metric. A withdrawal within the
+refinement horizon may require replay to find the next eligible trace;
+publish the replacement with the corrected cell, or explicitly mark the
+summary unavailable. Never change the exact aggregate to fit this budget.
 
 See [OTel consistent sampling][sampling] for `R` and `T`, and
 [Ting's adaptive thresholds][ting] for the fixed-space distinction.

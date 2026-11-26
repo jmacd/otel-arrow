@@ -1,0 +1,95 @@
+# Running one durable metrics integrator
+
+[Worklist](../metrics-integrator-worklist.md) | Work item: D1
+
+`processor:metrics_integrator` is a proposed metrics-only node with one
+evaluator and one ordered writer on a local pipeline core. Input admits
+observations; a timer drives evaluation even with no next packet. Each
+instance owns two stores: `quiver_ingest` (the accepted input log) and
+`metrics_checkpoints` ([published results and recovery state](commits.md)).
+Neither a pull nor a push reader opens another writer or evaluates a rule.
+
+## Instance ownership
+
+Configure a stable instance ID, not a PID, core index or deployment order.
+Bind it, `(WriterId, Incarnation)` and both store IDs in a durable namespace
+under the [engine state directory][root]. Edge A and region B have distinct
+namespaces and writer identities. Hold an exclusive OS lock through recovery,
+operation and shutdown. On Linux, use the [validated directory descriptor][cap]
+with constrained, no-follow descendant opens; Quiver's pathname opens need
+adaptation. Reject an absent capability, unsupported platform, duplicate
+writer or partial namespace. Only initialize a proved fresh namespace; never
+provision a replacement for lost state as part of ordinary startup.
+
+## Input admission and acknowledgement
+
+1. Serialize metric bundles, child [publications](publication.md) and ordered
+   control records into a single sequence of store-scoped `InputOrdinal`s.
+   Reuse the [durable buffer's OTAP bundle adapter][adapter], not its forwarding
+   queue or a third buffer node. Preserve the original point timestamps,
+   writer attributes, dependent tables and any negotiated publication header
+   through WAL replay and segment finalization. [StatsD](statsd.md) arrives
+   as **native OTAP**: the receiver already formed per-sender UTC cells with
+   ingress-time semantics and `network.peer.address`. There is no raw StatsD
+   datagram envelope to replay. Validate the rule grid against the receiver
+   grid at bind time.
+2. Give control metadata a versioned, reserved bundle slot, outside ordinary
+   metric payloads. The [WAL reader][wal-reader] accepts record bundles, not
+   arbitrary entry types; reserve/validate the slot against the adapter's
+   64-slot map. Persist the ordinal, record kind and provenance with the
+   payload. A seal decision is a record even when it carries no metric rows.
+3. Expose a bounded group-sync receipt. Sync the group's complete WAL frames
+   and new directory entries, then durably record `A`, the inclusive highest
+   **contiguous accepted** ordinal, using the [registry primitive](retention.md).
+   Only then ACK covered inputs or make them eligible for finalization and
+   evaluation. A buffered `ingest` or queued sync is not the [WAL writer's
+   durability barrier][wal]. An ambiguous receipt requires recovery, not an
+   optimistic ACK. A retry of unkeyed input has no deduplication guarantee.
+
+At B, the same admission operation covers a complete child commit's identity,
+digest, coverage and public contributions together. The durable raw record is
+the basis for its ACK; B need not wait for a regional evaluation. See
+[publication](publication.md) for prefix checks and rebuilding the index.
+
+## Space and progress on a full disk
+
+One hard instance ledger covers both stores, with **separate reservations**:
+raw admission; WAL rotation/segment finalization; a worst-case bounded next
+checkpoint alongside the current one; and control, head, cursor, inventory
+and directory updates. Charge retained history, leases, replay references,
+in-flight and temporary files, and files awaiting unlink. Reserve against the
+**next** operation before accepting it. Enforce the configured quota against
+provisioned capacity/free space; never count a future bookmark advance as
+space available now. Quiver's [DiskBudget][budget] is a soft watermark, not a
+filesystem reservation: applying one shared soft gate to every write would
+also block the checkpoint that can release input. Require at least Quiver's
+`wal_max + 2 * segment_target_size` for its raw store plus the other admitted
+working sets and reserves. Reject an infeasible configuration at bind/open.
+
+Arm the timer at startup; flush short segments and process [idle progress or
+cutoff decisions](windows.md) without inventing a sample. Bound bytes, rows,
+pending I/O and sync delay; offload blocking filesystem work and yield between
+chunks without reordering writes ([runtime guidance][async]). At the raw ceiling
+pause intake, not ACK processing, catch-up or a reserved checkpoint. Stop
+intake on shutdown, finish bounded sync/commit work, and release the lock only
+after no I/O can still mutate either store. At deadline leave the durable head
+and accepted WAL for recovery; do not report pending ACKs.
+
+## Acceptance
+
+ACK the delta of 7 in the [edge-count fixture](fixtures.md#edge-count),
+interrupt before segment finalization and reopen A. A second writer cannot
+open A. With no further input, a controlled timer cut seals the recovered 7
+once.
+Fill the raw reservation: the next raw batch is backpressured but the bounded
+checkpoint, registry updates and catch-up can still complete. Crash on either
+side of the acceptance barrier: no ACKed input disappears and an unaccepted
+suffix cannot leak into published output.
+
+[root]: ../state-directory.md
+[cap]: ../../crates/engine/src/state_dir.rs
+[adapter]: ../../crates/core-nodes/src/processors/durable_buffer_processor/bundle_adapter.rs
+[wal-reader]: ../../crates/quiver/src/wal/reader.rs
+[wal]: ../../crates/quiver/src/wal/writer.rs
+[budget]: ../../crates/quiver/src/budget.rs
+[async]: ../async-best-practices.md

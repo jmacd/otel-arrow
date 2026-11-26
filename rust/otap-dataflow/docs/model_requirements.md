@@ -129,7 +129,7 @@ first in order to develop OpenTelemetry specifications. The following
 are limitations a query-engine designer might face.
 
 For an implementation plan that exercises these ideas on metrics, see the
-[persistent metrics transducer work list](metrics-transducer-worklist.md).
+[metrics integrator worklist](metrics-integrator-worklist.md).
 
 ### Two-dimensional time axis
 
@@ -184,6 +184,11 @@ Counter's value into new points on either side. This makes sense
 because it preserves representivity, but this will not work for
 histogram values because there is not a histogram data type with
 fractional bucket counts.
+
+For the [metrics integrator](metrics-integrator/windows.md), keep each
+bucket integral by stochastic rounding at aligned boundaries. The pieces
+recover the original count exactly, but the timing of individual observations
+inside the interval is estimated.
 
 As we know, it is common to compute metrics from span and log
 events. In a typical use-case, for example, we compute a histogram

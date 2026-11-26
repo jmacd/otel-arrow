@@ -1,0 +1,98 @@
+# One counter, read locally and forwarded to a region
+
+[Worklist](../metrics-integrator-worklist.md) | [Fixtures](fixtures.md) |
+[Operations](operations.md)
+
+These are delivery criteria for two runnable examples, not configuration that
+works in today's engine. Ship a one-core configuration per instance, a fixture
+driver, decoded expected output and restart instructions. Use the Linux
+[state directory](../state-directory.md) with stable writer identities and
+isolated namespaces; use separate loopback ports for UDP, HTTP, OTAP and admin.
+
+## F1: Did a packed count survive a scrape and a restart?
+
+```text
+fixture -> receiver:statsd (UDP, dogstatsd-v1.1) -> processor:metrics_integrator
+                                                          |
+                                                  cumulative reader
+                                                          |
+                                             GET /metrics or /snapshot/metrics
+```
+
+1. Start clean. Bind the [receiver](statsd.md) on its 10 s UTC grid and a
+   sealed-only rule on a one-minute grid with the same origin. Select the
+   nonnegative `requests` Sum; resolve each sender before retaining the
+   **point** attribute `service`. Choose cumulative temporality on the reader,
+   not in the rule. Document the translation to `requests_total`.
+2. Wait for readiness. Send the literal packed DogStatsD datagram from
+   [edge-count](fixtures.md#edge-count) in the designated interval. Wait for
+   the receiver cell to reach durable input admission and for the instance
+   commit `P` sealing the minute. A sender's successful `send` is not that
+   barrier; a GET cannot trigger it.
+3. At this `P`, parse two [text scrapes](http-pull.md). Both must show the
+   counter `requests_total{service="api"} 7`, not one datagram or two values.
+   Decode the OTLP bytes route at the same `P` and check its epoch, boundary
+   and value. Reads do not consume pending output for another reader.
+4. Restart with the same state namespace and rule generation. Wait for
+   recovery; do not resend. Read the same logical result and epoch. In a
+   fresh run use the fixture's single-value lines instead: the same accepted
+   increments must give the same series and `7`.
+
+For the typed extension, use the [resolver cases](fixtures.md#resolver):
+a non-monotonic cumulative Sum decreasing from 7 to 4 contributes `-3` in
+an unbroken epoch; a temperature Gauge ends at `4`. Supply explicitly typed
+input, not an inferred interpretation of `|g`. This comparison does not gate
+the first counter demo on general gauge aggregation or a StatsD exporter.
+
+Try **one equivalent OPL recording rule early**, once the fixed rule works.
+Select `requests` from `sums` and `aggregate every 1m` by the point's
+`service` attribute. Bind the same descriptor and envelope, inspect the
+[lowered plan](queries.md), then run edge-count with the same accepted input
+and seal. Require the same output series, value and restart behavior; this
+is not a requirement for broader OPL, KQL or PromQL support.
+
+## F2: Did retrying a minute count it twice?
+
+```text
+each edge: receiver:statsd -> processor:metrics_integrator -> cumulative pull
+                                      |
+                                  delta follow
+                                      v
+west exporter:otap --+-> receiver:otap -> regional integrator -> cumulative pull
+east exporter:otap --+
+```
+
+Give each edge and the region its own raw store, checkpoint store, writer
+and incarnation. One instance has one head `P`, one keep-from bookmark `K`
+and an independent cursor per follower; `P` is not comparable across edges.
+Read locally and forward from the **same edge commits**. Use
+[`exporter:otap`][otap] on a negotiated [capable link](publication.md);
+the region must durably accept the commit before the edge advances that
+follower. Do not substitute an ordinary exporter's pipeline ACK.
+
+Use [region-retry](fixtures.md#region-retry). Project away `host` at the
+edges; retain the designated edge writer for reconciliation, not as a final
+service label. Combine sealed one-minute child deltas into a five-minute
+parent on the shared origin. Fix the required child writers and generations
+for this cut. Calculate the direct reference from the accepted edge inputs;
+sending duplicate UDP to another process would change receipt times and loss.
+
+1. Disconnect west before forwarding its minute. Its local pull still sees
+   `7`; its delta follower remains behind. Let east publish independently.
+   A numeric result from east does not prove west's minutes were empty.
+2. Reconnect within retention. Drop the ACK **after** regional durable
+   acceptance of west's commit. Restart the region before a retry; separately
+   restart the edge before its cursor update is durable. A retry in a new
+   gRPC stream has the original writer, incarnation and `P`, not an identity
+   derived from the transport batch ID. It has no second numeric effect.
+3. Wait for the contiguous input positions of both writers through their
+   seals, including seal-only commits for empty minutes. Compare at the same
+   boundary and cut with aligned output epoch starts: the regional cumulative
+   result is `12` for `service=api`, equal to the direct result. Additional
+   GETs or retries do not change it.
+4. Separately let the configured cutoff pass with west missing, or request
+   history after explicit retirement and expiry. Expect recorded incomplete
+   coverage or a reader gap, respectively. Neither is evidence of equality;
+   the [runbook](operations.md) distinguishes them from recoverable lag.
+
+[otap]: ../../crates/core-nodes/src/exporters/otap_exporter/README.md

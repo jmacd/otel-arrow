@@ -1,0 +1,104 @@
+# Metrics integrator: design and implementation worklist
+
+The proposed `processor:metrics_integrator` records selected metrics at
+aligned event-time boundaries. A local scrape, a historical read and a
+regional follower read the same committed evaluations. A reader chooses
+delta or cumulative output without changing the rule or resetting another
+reader. This is a design worklist, not an inventory of shipped components.
+
+```text
+StatsD / DogStatsD --UDP--> receiver:statsd --10 s OTAP cells--> edge A
+    A: 1 min rules ---- committed snapshot ---- HTTP GET /metrics
+                   \--- committed changes ----- OTAP ----> region B
+    B: 5 min rules ---- committed snapshot ---- HTTP GET /metrics
+```
+
+**Why "integrator"?** Adding successive deltas is discrete integration;
+differencing cumulative observations within an epoch recovers deltas. For
+aligned sums, the useful DSP analogy is a first-order cascaded integrator-comb
+(CIC) decimator: integrate at the input rate, sample on the coarser grid,
+then difference successive sampled totals. Summing a pane and resetting is
+the equivalent *integrate-and-dump* operation. An edge and a region can apply
+these operations in succession. A gauge instead behaves like sample-and-hold
+within its lookback. Unaligned interval splitting estimates the timing of
+events; it is a separate policy, not a property of the CIC filter.
+
+Proposed node URN: `urn:otel:processor:metrics_integrator`. Primary telemetry
+metric set: `processor.metrics_integrator`.
+
+## Design decisions
+
+1. **StatsD ingress:** UDP only. Parse at receipt into native OTAP Arrow
+   metrics and aggregate per sender and series on a UTC grid (default 10 s).
+   Bind integrator rule periods to whole receiver cells on that grid.
+2. **StatsD egress:** ship `exporter:statsd` and the plain StatsD and
+   DogStatsD v1.1 encode-only codecs after F1. Round trips preserve metric
+   meaning; ingress does not promise to retain the original wire bytes.
+3. **Window boundaries:** sample gauges at the boundary. Prorate straddling
+   sums and histogram buckets by overlap, using reproducible stochastic
+   rounding for counts. Totals are conserved; time attribution is estimated.
+   Strict rules may reject a straddle. Keep the original units.
+4. **Metric identity and temporality:** designate the writer by entity and
+   configured resource or scope attributes. Accept mixed input temporality;
+   each reader chooses its own output temporality.
+5. **Commit scope:** one sequence per instance incarnation survives rule
+   edits. Each changed rule group publishes its own generation and seal
+   under that head; one bookmark protects the oldest required input.
+6. **Peers without the commit protocol:** deliver sealed points at least
+   once, advancing on the exporter ACK. Recommend cumulative output; count
+   possible duplicate delta deliveries. Withhold and count post-seal
+   corrections on that path.
+7. **Component name:** use **metrics integrator** for the operator and its
+   documentation. The architecture below describes the proposed component.
+
+## Design map
+
+Each contract has one owner. The original work-item IDs below still identify
+the same deliverables; a chapter may cover several related items.
+
+| Work items | Design | What it owns |
+| --- | --- | --- |
+| A1 | [Identity and coordinates](metrics-integrator/identity.md) | Writer entities, contributors, rule generations, cells and progress positions. |
+| A2 | [Windows and finality](metrics-integrator/windows.md) | Boundaries, split arithmetic, late input and durable seal decisions. |
+| A3, F3, G4 | [Reference fixtures](metrics-integrator/fixtures.md) | Independent expected results shared by all implementations and demos. |
+| B1-B3 | [Retention](metrics-integrator/retention.md) | Quiver bookmarks, deletion gates, old-segment and crash fixtures. |
+| C1-C2, E3 | [Contributor resolution](metrics-integrator/resolution.md) | One ledger for epochs, baselines, resets, relative changes and source staleness. |
+| C2-C4, E6a | [Accumulator contracts](metrics-integrator/accumulators.md) | Partial state, spatial and temporal merge, replacement and rebuild. |
+| C5 | [State limits](metrics-integrator/limits.md) | Admission, eviction and retaining enough state for exact recovery. |
+| D1 | [Instance runtime](metrics-integrator/runtime.md) | Single writer, two stores, durable admission and working-space reserves. |
+| D2-D3 | [Commit and recovery](metrics-integrator/commits.md) | One instance head, public results and private recovery state. |
+| D4 | [Readers](metrics-integrator/readers.md) | As-of snapshots, history, durable follow cursors and temporality. |
+| E1 | [StatsD ingress and egress](metrics-integrator/statsd.md) | UDP ingestion into aligned Arrow metrics; paired exporter after F1. |
+| E2 | [HTTP pull](metrics-integrator/http-pull.md) | Read-only codec-aware serving, including Prometheus and OpenMetrics. |
+| E4-E5 | [Commit-stream publication](metrics-integrator/publication.md) | Regional durable acceptance, seal coverage, refinement and unaware peers. |
+| E6, E6a-E6d | [Query-defined rules](metrics-integrator/queries.md) | One typed plan, OPL, PromQL/KQL semantics and verification boundaries. |
+| G1, G3-G4 | [Series attribution](metrics-integrator/series-attribution.md) | Weighted original-series samples and valid subset estimates. |
+| G2-G4 | [Trace links](metrics-integrator/trace-links.md) | Independent bounded selection of genuine trace-linked exemplars. |
+| F1-F2 | [Local and regional examples](metrics-integrator/examples.md) | Runnable topologies and operator procedures at a known commit. |
+| F3 | [Operations](metrics-integrator/operations.md) | Capacity, fault injection, progress diagnostics and recovery actions. |
+
+## Delivery order
+
+- [ ] **Define the rule and its oracle (A).** Start with a fixed service
+  counter. Bind writer identity and window policy before dropping dimensions.
+  Drive development with timestamped inputs and recorded seal decisions.
+- [ ] **Protect replayable input (B), independently of metrics.** Reopen a
+  store under expiry and pressure; a pinned segment must still be readable.
+- [ ] **Record and recover sums (C1-C2, C5, D).** Keep one contributor ledger
+  and one commit stream per instance. Prove a checkpoint can complete under
+  pressure and readers see either side of a commit, never part of it.
+- [ ] **Ship F1 (E1 ingress, E2).** Parse UDP StatsD into Arrow at receipt;
+  start with counters. Scrape 7 twice and again after restart. Run the same
+  fixture with a fixed rule and then an OPL aggregate as the first query
+  milestone. After F1 add the UDP exporter and encode-only dialect codecs;
+  check a semantic round trip with a fresh receiver.
+- [ ] **Ship F2 (E4).** Send sealed instance commits to the region; compare a
+  direct and a staged result at the same input cut, including after a lost
+  ACK. Keep F3's pressure and recovery checks alongside these examples.
+- [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
+  [recording-rule front ends][rfc] and the independent Prometheus ingress
+  start-time fix. Negotiate progressive refinement, gauge histograms and
+  both sampling modes separately. An ad hoc query service, multi-core routing
+  and Parquet export are outside the first delivery.
+
+[rfc]: ../rfcs/0000-query-defined-metric-rules.md
