@@ -1,0 +1,364 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+use otel_arrow_dfe_quiver::segment::SegmentSeq;
+use otel_arrow_dfe_quiver::{
+    BundleIndex, BundleRef, DiskBudget, DurabilityMode, QuiverConfig, QuiverEngine,
+    QuiverEngineBuilder, RetentionPolicy, SegmentProvider,
+};
+
+use super::{InputOrdinal, JournalError, LocalInput};
+
+const OWNER: &str = "metrics_integrator";
+
+fn storage(config: QuiverConfig, raw_capacity: u64) -> Result<QuiverEngineBuilder, JournalError> {
+    if config.durability != DurabilityMode::Wal {
+        return Err(JournalError::Invalid(
+            "the input journal requires WAL durability",
+        ));
+    }
+    if raw_capacity == u64::MAX {
+        return Err(JournalError::Invalid(
+            "the input journal requires a finite raw capacity",
+        ));
+    }
+    let budget = DiskBudget::for_config(raw_capacity, &config, RetentionPolicy::Backpressure)?;
+    Ok(QuiverEngine::builder(config).with_budget(Arc::new(budget)))
+}
+
+fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalError> {
+    accepted
+        .map_or(Some(InputOrdinal::FIRST), InputOrdinal::next)
+        .ok_or(JournalError::Invalid("input ordinal space exhausted"))
+}
+
+/// Sole writer of a fixed local rule's raw stream. Until a checkpoint can
+/// replace the prefix, its Quiver bookmark stays at segment zero.
+pub struct InputJournal {
+    engine: Arc<QuiverEngine>,
+    position: Position,
+}
+
+enum Position {
+    Confirmed(Option<InputOrdinal>),
+    NeedsRecovery,
+}
+
+impl InputJournal {
+    /// Provision a fresh store. Persist the incarnation outside the journal;
+    /// ordinary startup must use [`Self::resume`] with the same identity.
+    pub async fn create(
+        config: QuiverConfig,
+        incarnation: u128,
+        raw_capacity: u64,
+    ) -> Result<Self, JournalError> {
+        let engine = storage(config, raw_capacity)?
+            .create_replay_bookmark(OWNER, incarnation)
+            .build()
+            .await?;
+        Ok(Self {
+            engine,
+            position: Position::Confirmed(None),
+        })
+    }
+
+    /// Reopen an existing store and verify all accepted input, including a
+    /// tail that only reached the WAL. Never infer an ordinal from the WAL
+    /// length, the number of bundles or the last surviving header.
+    pub async fn resume(
+        config: QuiverConfig,
+        incarnation: u128,
+        raw_capacity: u64,
+    ) -> Result<Self, JournalError> {
+        let engine = storage(config, raw_capacity)?
+            .resume_replay_bookmark(OWNER, incarnation)
+            .build()
+            .await?;
+        if engine.replay_keep_from() != Some(SegmentSeq::new(0)) {
+            return Err(JournalError::Invalid(
+                "cannot resume a released prefix without a checkpoint",
+            ));
+        }
+        // Quiver has rebuilt the admitted WAL tail. Publish any remainder
+        // so finalized records and WAL-only records use the same decoder.
+        engine.flush().await?;
+        let mut accepted = None;
+        // Quiver verified a dense segment inventory starting at zero. No
+        // other caller has the writer. Scan a segment at a time off-core.
+        for raw in 0..engine.segment_store().segment_count() as u64 {
+            let store = Arc::clone(engine.segment_store());
+            accepted = tokio::task::spawn_blocking(move || {
+                let seq = SegmentSeq::new(raw);
+                let count = store.bundle_count(seq)?;
+                for index in 0..count {
+                    let ordinal = successor(accepted)?;
+                    let record = store.read_bundle(BundleRef::new(seq, BundleIndex::new(index)))?;
+                    let _ = LocalInput::replay(record, ordinal)?;
+                    accepted = Some(ordinal);
+                }
+                Ok::<_, JournalError>(accepted)
+            })
+            .await??;
+        }
+        Ok(Self {
+            engine,
+            position: Position::Confirmed(accepted),
+        })
+    }
+
+    /// Highest contiguous confirmed ordinal, or `None` for an empty journal.
+    pub fn accepted_through(&self) -> Result<Option<InputOrdinal>, JournalError> {
+        match self.position {
+            Position::Confirmed(ordinal) => Ok(ordinal),
+            Position::NeedsRecovery => Err(JournalError::RecoveryRequired),
+        }
+    }
+
+    /// Assign consecutive ordinals in submission order and durably admit
+    /// the entire group. Only the returned inclusive range may be ACKed.
+    /// A confirmed rejection consumes no ordinals. If the future is dropped
+    /// during submission, resume the journal before issuing another group.
+    pub async fn admit(
+        &mut self,
+        inputs: Vec<LocalInput>,
+    ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
+        let accepted = self.accepted_through()?;
+        if inputs.is_empty() || inputs.len() > QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
+            return Err(JournalError::Invalid(
+                "input group outside the Quiver bundle count limit",
+            ));
+        }
+        let first = successor(accepted)?;
+        let mut last = first;
+        let mut bundles = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if !bundles.is_empty() {
+                last = successor(Some(last))?;
+            }
+            bundles.push(input.into_bundle(last)?);
+        }
+        let before = self.engine.replay_wal_accepted_end()?;
+        // No await between fencing this writer and submitting. Dropping
+        // our future cannot cancel a WAL worker that already owns the group.
+        self.position = Position::NeedsRecovery;
+        match self.engine.ingest_group(&bundles).await {
+            Ok(_) => {
+                self.position = Position::Confirmed(Some(last));
+                Ok(first..=last)
+            }
+            Err(error) => {
+                if self
+                    .engine
+                    .replay_wal_accepted_end()
+                    .is_ok_and(|end| end == before)
+                {
+                    self.position = Position::Confirmed(accepted);
+                    Err(error.into())
+                } else {
+                    Err(JournalError::UncertainAdmission(error))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_quiver::SegmentConfig;
+    use std::time::Duration;
+
+    const CAP: u64 = 256 << 20;
+    const INCARNATION: u128 = 27;
+
+    fn config(parent: &std::path::Path) -> QuiverConfig {
+        QuiverConfig::builder()
+            .data_dir(parent.join("input"))
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .expect("config")
+    }
+
+    fn cutoff(boundary_unix_nano: u64) -> LocalInput {
+        LocalInput::Cutoff { boundary_unix_nano }
+    }
+
+    /// Scenario: A group is backpressured after segment publication; a later admission reaches only the WAL before restart.
+    /// Guarantees: Rejection consumes no ordinals and the next writer continues after both the segment and WAL records.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn continues_after_segment_and_wal_input() {
+        let parent = tempfile::tempdir().expect("parent");
+        let config = config(parent.path());
+        let mut writer = InputJournal::create(config.clone(), INCARNATION, CAP)
+            .await
+            .expect("create");
+        let first = InputOrdinal::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        assert_eq!(writer.accepted_through().unwrap(), None);
+        assert_eq!(writer.admit(vec![cutoff(60)]).await.unwrap(), first..=first);
+        writer.engine.flush().await.expect("finalize first segment");
+        let budget = Arc::clone(writer.engine.budget());
+        let other_usage = budget.soft_cap_headroom();
+        budget.add(other_usage);
+        assert!(
+            matches!(writer.admit(vec![cutoff(120), cutoff(180)]).await, Err(JournalError::Storage(e)) if e.is_at_capacity())
+        );
+        assert_eq!(writer.accepted_through().unwrap(), Some(first));
+        budget.remove(other_usage);
+        assert_eq!(
+            writer.admit(vec![cutoff(120), cutoff(180)]).await.unwrap(),
+            second..=third
+        );
+        assert_eq!(writer.engine.segment_store().segment_count(), 1);
+        drop(writer);
+
+        let mut writer = InputJournal::resume(config, INCARNATION, CAP)
+            .await
+            .expect("recover full prefix");
+        assert_eq!(writer.accepted_through().unwrap(), Some(third));
+        let fourth = third.next().unwrap();
+        assert_eq!(
+            writer.admit(vec![cutoff(240)]).await.unwrap(),
+            fourth..=fourth
+        );
+    }
+
+    /// Scenario: A physically valid retained prefix has ordinals 1,3,3; both the bundle count and last ordinal are three.
+    /// Guarantees: Resume refuses the interior gap before permitting writes, even when the last record alone looks correct.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn refuses_interior_gap() {
+        let parent = tempfile::tempdir().expect("parent");
+        let config = config(parent.path());
+        let engine = storage(config.clone(), CAP)
+            .unwrap()
+            .create_replay_bookmark(OWNER, INCARNATION)
+            .build()
+            .await
+            .unwrap();
+        let first = InputOrdinal::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        let malformed =
+            [first, third, third].map(|ordinal| cutoff(60).into_bundle(ordinal).unwrap());
+        let _bytes = engine.ingest_group(&malformed).await.unwrap();
+        drop(engine);
+        assert!(
+            matches!(InputJournal::resume(config, INCARNATION, CAP).await,
+            Err(JournalError::Ordinal { expected, found: 3 }) if expected == second)
+        );
+    }
+
+    /// Scenario: A store's first segment was released and reclaimed before the integrator had a checkpoint.
+    /// Guarantees: Resume rejects the lost prefix even when the remaining inventory looks like a fresh, empty journal.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn released_prefix_is_not_an_empty_journal() {
+        let parent = tempfile::tempdir().expect("parent");
+        let config = config(parent.path());
+        let mut writer = InputJournal::create(config.clone(), INCARNATION, CAP)
+            .await
+            .unwrap();
+        let _first = writer.admit(vec![cutoff(60)]).await.unwrap();
+        writer.engine.flush().await.unwrap();
+        writer
+            .engine
+            .advance_replay_bookmark(SegmentSeq::new(1))
+            .await
+            .unwrap();
+        assert_eq!(writer.engine.cleanup_completed_segments().unwrap(), 1);
+        drop(writer);
+        assert!(matches!(
+            InputJournal::resume(config, INCARNATION, CAP).await,
+            Err(JournalError::Invalid(_))
+        ));
+    }
+
+    /// Scenario: WAL rotation fails after the admission record is durable, so the caller receives an error instead of its range.
+    /// Guarantees: The writer reports an uncertain outcome and resume discovers the accepted ordinal rather than assigning it again.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn recovers_admission_after_rotation_error() {
+        let parent = tempfile::tempdir().expect("parent");
+        let mut config = config(parent.path());
+        config.wal.rotation_target_bytes = std::num::NonZeroU64::MIN;
+        let target = config.data_dir.join("wal").join("quiver.wal.1");
+        let mut writer = InputJournal::create(config.clone(), INCARNATION, CAP)
+            .await
+            .unwrap();
+        std::fs::create_dir(&target).expect("prevent WAL rename");
+        assert!(matches!(
+            writer.admit(vec![cutoff(60)]).await,
+            Err(JournalError::UncertainAdmission(_))
+        ));
+        assert!(matches!(
+            writer.accepted_through(),
+            Err(JournalError::RecoveryRequired)
+        ));
+        drop(writer);
+        std::fs::remove_dir(target).expect("remove rotation fault");
+        let mut writer = InputJournal::resume(config, INCARNATION, CAP)
+            .await
+            .unwrap();
+        let first = InputOrdinal::FIRST;
+        assert_eq!(writer.accepted_through().unwrap(), Some(first));
+        let second = first.next().unwrap();
+        assert_eq!(
+            writer.admit(vec![cutoff(120)]).await.unwrap(),
+            second..=second
+        );
+    }
+
+    /// Scenario: A caller drops its submission future while a group may still be owned by Quiver.
+    /// Guarantees: The live writer issues no new ordinals; after quiescence, resume assigns the next ordinal after the durable group or its predecessor.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn cancelled_admission_requires_recovery() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        let parent = tempfile::tempdir().expect("parent");
+        let config = config(parent.path());
+        let mut writer = InputJournal::create(config.clone(), INCARNATION, CAP)
+            .await
+            .unwrap();
+        {
+            let mut in_flight = std::pin::pin!(writer.admit(vec![cutoff(60), cutoff(120)]));
+            poll_fn(|cx| {
+                assert!(in_flight.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(matches!(
+            writer.accepted_through(),
+            Err(JournalError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            writer.admit(vec![cutoff(180)]).await,
+            Err(JournalError::RecoveryRequired)
+        ));
+        // Join any transferred admission through Quiver's publication gate.
+        writer.engine.flush().await.unwrap();
+        let store = writer.engine.segment_store();
+        let count = if store.segment_count() == 0 {
+            0
+        } else {
+            store.bundle_count(SegmentSeq::new(0)).unwrap()
+        };
+        assert!(matches!(count, 0 | 2));
+        drop(writer);
+        let mut writer = InputJournal::resume(config, INCARNATION, CAP)
+            .await
+            .unwrap();
+        let next = writer.admit(vec![cutoff(180)]).await.unwrap();
+        assert_eq!(next.start().0.get(), u64::from(count) + 1);
+    }
+}

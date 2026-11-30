@@ -63,8 +63,20 @@ IDs. A local cutoff instead records the chosen Unix-nanosecond boundary and
 covers the input prefix immediately before its ordinal, even if the prefix
 is empty. It makes no claim about remote writers. Replay requires the next
 expected ordinal and rejects a gap, a repeat, or an unsupported header.
-The instance writer still needs to recover the accepted ordinal before
-assigning new ones; a cutoff becomes visible to readers only through a commit.
+
+`InputJournal::create` starts at ordinal one in a fresh incarnation.
+`resume` reopens the same bookmarked WAL, finalizes any recovered tail, and
+checks each record in segment and bundle order before assigning another
+ordinal. Until there is a checkpoint, the writer keeps segment zero pinned
+and requires a finite raw-store budget. Recovery work is linear in retained
+input; it decodes one bundle at a time.
+
+`admit` returns the inclusive range of logical ordinals only after the whole
+group is durable. A confirmed rejection (including backpressure) leaves the
+next ordinal available. If a submission is cancelled or the outcome is
+uncertain, drop the writer and resume; do not ACK or infer the outcome from
+the number of records submitted. A recorded cutoff becomes visible to
+readers only through an evaluation commit.
 
 [journal]: ../../crates/core-nodes/src/processors/metrics_integrator.rs
 

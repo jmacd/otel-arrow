@@ -5,6 +5,9 @@
 //! cutoff closes the input prefix immediately before its own ordinal. It
 //! records an event-time boundary, not a claim of upstream completeness.
 
+mod journal;
+pub use journal::InputJournal;
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
@@ -50,7 +53,7 @@ pub enum LocalInput {
     },
 }
 
-/// A malformed record or a discontinuity in a required input prefix.
+/// Failure to admit or recover a contiguous stream of local inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
     /// The record shape or version is unsupported.
@@ -70,6 +73,24 @@ pub enum JournalError {
     /// OTAP rejected a restored metrics table.
     #[error(transparent)]
     Metrics(#[from] otel_arrow_dfe_pdata::error::Error),
+    /// A Quiver admission, open or finalization failed.
+    #[error(transparent)]
+    Storage(#[from] otel_arrow_dfe_quiver::QuiverError),
+    /// Storage failed without confirming that the submitted ordinals remain free.
+    #[error("uncertain input admission; resume the journal before retrying: {0}")]
+    UncertainAdmission(#[source] otel_arrow_dfe_quiver::QuiverError),
+    /// The retained segment or bundle could not be read.
+    #[error(transparent)]
+    Read(#[from] otel_arrow_dfe_quiver::SubscriberError),
+    /// The reserved raw space cannot accommodate the configured WAL and segments.
+    #[error(transparent)]
+    Budget(#[from] otel_arrow_dfe_quiver::BudgetConfigError),
+    /// The blocking replay scan did not finish.
+    #[error("integrator journal scan failed: {0}")]
+    Scan(#[from] tokio::task::JoinError),
+    /// A submitted group may already have reached durable storage.
+    #[error("uncertain integrator input position; drop the writer and resume the journal")]
+    RecoveryRequired,
 }
 
 static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {

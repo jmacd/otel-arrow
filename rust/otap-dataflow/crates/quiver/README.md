@@ -159,9 +159,12 @@ any rotation, before admission. Oversize groups must be split by the caller;
 a single bundle retains its existing `ingest` limits. These barriers apply
 irrespective of `wal.flush_interval`.
 
-On restart, either the whole group is accepted or none of it is. A caller
-that did not receive the receipt cannot infer which happened; use
-application-level IDs to deduplicate retries.
+On restart, either the whole group is accepted or none of it is. A sole
+writer that gets an error can compare `replay_wal_accepted_end()` before
+submission and after the call returns. If both reads succeed and are equal,
+the group was rejected. If the waiting future was cancelled, reopen to learn
+the outcome: the storage worker can outlive that future. Use application-level
+IDs to deduplicate source retries.
 
 Publishing a segment atomically records the WAL byte end it covers along
 with its segment sequence. On resume, Quiver verifies and replays only the

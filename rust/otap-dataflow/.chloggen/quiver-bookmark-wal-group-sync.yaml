@@ -18,4 +18,4 @@ issues: [1951, 4137]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Submit up to 256 ready bundles with ingest_group. Recovery accepts the entire group or none of it; bundles remain independently readable in their original order.
+subtext: Submit up to 256 ready bundles with ingest_group. Recovery accepts all or none and preserves bundle order. A sole writer can compare the accepted WAL end before submission and after an error to identify a rejected group.

@@ -662,6 +662,23 @@ impl QuiverEngine {
         self.segment_store.replay_floor()
     }
 
+    /// The published, exclusive WAL byte end of a writable bookmarked store.
+    /// A sole writer can compare this before and after a *completed* failed
+    /// admission to distinguish rejection from an accepted group. This is
+    /// not a barrier for an admission whose calling future was cancelled.
+    pub fn replay_wal_accepted_end(&self) -> Result<u64> {
+        let bookmark = self.segment_store.replay.as_ref().ok_or_else(|| {
+            QuiverError::invalid_config("WAL admission position requires a replay bookmark")
+        })?;
+        bookmark.check_writable()?;
+        bookmark
+            .wal_coverage()
+            .map(|wal| wal.accepted)
+            .ok_or_else(|| {
+                QuiverError::invalid_config("WAL admission position requires WAL durability")
+            })
+    }
+
     /// Durably release the prefix below `keep_from`. It is the owner's
     /// responsibility to checkpoint its work first. This cannot rewind the
     /// bookmark or release segments that have not yet finalized.
@@ -6267,7 +6284,10 @@ mod tests {
             .build()
             .expect("config");
         let path = wal_path(&config);
-        let budget = Arc::new(DiskBudget::new(1 << 20, 0, RetentionPolicy::Backpressure));
+        let budget = Arc::new(
+            DiskBudget::for_config(256 << 20, &config, RetentionPolicy::Backpressure)
+                .expect("valid WAL and segment headroom"),
+        );
         let engine = QuiverEngine::builder(config)
             .with_budget(Arc::clone(&budget))
             .create_replay_bookmark("owner", 25)
