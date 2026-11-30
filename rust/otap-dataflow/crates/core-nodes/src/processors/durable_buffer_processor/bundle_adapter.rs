@@ -32,6 +32,7 @@
 //! - Slot 60: OTLP Logs
 //! - Slot 61: OTLP Traces
 //! - Slot 62: OTLP Metrics
+//! - Slot 63: metrics integrator raw input header (integrator stores only)
 //!
 //! Note: Slots identify payload *types*, not schemas. Within each slot, Quiver
 //! supports many different schemas via `(slot_id, schema_fingerprint)` pairs
@@ -119,7 +120,7 @@ macro_rules! define_arrow_wal_slots {
             wal_slot(raw)
         }
 
-        const fn slot_to_payload_type(slot: SlotId) -> Option<ArrowPayloadType> {
+        pub(in crate::processors) const fn slot_to_payload_type(slot: SlotId) -> Option<ArrowPayloadType> {
             match slot.raw() {
                 $($slot => Some(ArrowPayloadType::$payload),)+
                 _ => None,
@@ -183,6 +184,12 @@ const fn is_otlp_slot(slot: SlotId) -> Option<SignalType> {
         _ => None,
     }
 }
+
+pub(in crate::processors) const INTEGRATOR_INPUT_SLOT: SlotId = wal_slot(63);
+const _: () = assert!(
+    slot_to_payload_type(INTEGRATOR_INPUT_SLOT).is_none()
+        && is_otlp_slot(INTEGRATOR_INPUT_SLOT).is_none()
+);
 
 /// Determine signal type from a slot ID (works for both Arrow and OTLP slots).
 ///
@@ -319,6 +326,12 @@ impl OtapRecordBundleAdapter {
     #[must_use]
     pub fn into_inner(self) -> OtapArrowRecords {
         self.records
+    }
+
+    /// The wrapping RecordBundle supplies the payload for this additional slot.
+    pub(in crate::processors) fn with_extra_slot(mut self, slot: SlotDescriptor) -> Self {
+        self.descriptor.slots.push(slot);
+        self
     }
 
     /// Build the bundle descriptor from the OTAP payload.

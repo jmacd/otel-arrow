@@ -20,6 +20,10 @@ pub mod content_router;
 #[cfg(feature = "durable-buffer")]
 pub mod durable_buffer_processor;
 
+/// Local input journal for the metrics integrator.
+#[cfg(feature = "durable-buffer")]
+pub mod metrics_integrator;
+
 /// Partition processor.
 #[cfg(feature = "partition")]
 pub mod partition_processor;

@@ -1,0 +1,366 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Raw journal records for the first, single-rule local integrator. A local
+//! cutoff closes the input prefix immediately before its own ordinal. It
+//! records an event-time boundary, not a claim of upstream completeness.
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
+
+use arrow::array::{Array, AsArray, RecordBatch, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
+use otel_arrow_dfe_pdata::otap::{Metrics, OtapBatchStore};
+use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+use otel_arrow_dfe_quiver::record_bundle::{
+    BundleDescriptor, PayloadRef, RecordBundle, SchemaFingerprint, SlotDescriptor, SlotId,
+};
+use otel_arrow_dfe_quiver::segment::ReconstructedBundle;
+
+use super::durable_buffer_processor::bundle_adapter::{
+    INTEGRATOR_INPUT_SLOT, OtapRecordBundleAdapter, slot_to_payload_type,
+};
+
+/// One-based position in one store incarnation's logical input stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputOrdinal(pub NonZeroU64);
+
+impl InputOrdinal {
+    /// The first input of a newly created incarnation.
+    pub const FIRST: Self = Self(NonZeroU64::MIN);
+
+    /// Position of the next record, or `None` when the ordinal space is exhausted.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+/// An observation batch or a clock decision for the fixed local rule.
+#[derive(Debug, PartialEq)]
+pub enum LocalInput {
+    /// Native OTAP metrics, including their dependent tables.
+    Metrics(Metrics),
+    /// An evaluation cutoff chosen at admission and reused verbatim on replay.
+    Cutoff {
+        /// Event-time boundary in Unix nanoseconds.
+        boundary_unix_nano: u64,
+    },
+}
+
+/// A malformed record or a discontinuity in a required input prefix.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    /// The record shape or version is unsupported.
+    #[error("invalid integrator input: {0}")]
+    Invalid(&'static str),
+    /// Missing, repeated or reordered logical input.
+    #[error("expected integrator input ordinal {expected:?}, found {found}")]
+    Ordinal {
+        /// Next position required by the reader.
+        expected: InputOrdinal,
+        /// Position found in the raw record.
+        found: u64,
+    },
+    /// A table is outside the native metrics slot map.
+    #[error("unexpected integrator metric slot {0:?}")]
+    UnexpectedSlot(SlotId),
+    /// OTAP rejected a restored metrics table.
+    #[error(transparent)]
+    Metrics(#[from] otel_arrow_dfe_pdata::error::Error),
+}
+
+static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
+    Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("input_ordinal", DataType::UInt64, false),
+            Field::new("local_cutoff_unix_nano", DataType::UInt64, true),
+        ],
+        HashMap::from([("metrics_integrator.input.version".into(), "1".into())]),
+    ))
+});
+static HEADER_FINGERPRINT: LazyLock<SchemaFingerprint> =
+    LazyLock::new(|| *blake3::hash(b"metrics_integrator.local_input.v1").as_bytes());
+static CUTOFF_DESCRIPTOR: LazyLock<BundleDescriptor> =
+    LazyLock::new(|| BundleDescriptor::new(vec![header_slot()]));
+
+fn header_slot() -> SlotDescriptor {
+    SlotDescriptor::new(INTEGRATOR_INPUT_SLOT, "IntegratorInput")
+}
+
+fn require_metric_table(metrics: &Metrics) -> Result<(), JournalError> {
+    if metrics.get(ArrowPayloadType::UnivariateMetrics).is_none()
+        && metrics.get(ArrowPayloadType::MultivariateMetrics).is_none()
+    {
+        return Err(JournalError::Invalid("missing primary metrics table"));
+    }
+    Ok(())
+}
+
+/// A raw record ready for [`otel_arrow_dfe_quiver::QuiverEngine::ingest_group`].
+pub struct InputBundle {
+    data: Option<OtapRecordBundleAdapter>,
+    header: RecordBatch,
+    ingestion_time: SystemTime,
+}
+
+impl LocalInput {
+    /// Attach the writer-assigned ordinal. All metric slots and the header
+    /// travel in the same WAL frame and segment manifest entry.
+    pub fn into_bundle(self, ordinal: InputOrdinal) -> Result<InputBundle, JournalError> {
+        let (data, cutoff) = match self {
+            Self::Metrics(metrics) => {
+                require_metric_table(&metrics)?;
+                let adapter = OtapRecordBundleAdapter::new(metrics.into());
+                (Some(adapter.with_extra_slot(header_slot())), None)
+            }
+            Self::Cutoff { boundary_unix_nano } => (None, Some(boundary_unix_nano)),
+        };
+        let header = RecordBatch::try_new(
+            Arc::clone(&HEADER_SCHEMA),
+            vec![
+                Arc::new(UInt64Array::from_iter_values([ordinal.0.get()])),
+                Arc::new(UInt64Array::from_iter([cutoff])),
+            ],
+        )
+        .expect("one ordinal and one optional cutoff match the static header schema");
+        let ingestion_time = data
+            .as_ref()
+            .map_or_else(SystemTime::now, RecordBundle::ingestion_time);
+        Ok(InputBundle {
+            data,
+            header,
+            ingestion_time,
+        })
+    }
+
+    /// Read exactly the next required input; reject a missing or unknown
+    /// header, a gap, or metric tables attached to a cutoff.
+    pub fn replay(
+        bundle: ReconstructedBundle,
+        expected: InputOrdinal,
+    ) -> Result<Self, JournalError> {
+        Self::from_tables(bundle.into_payloads(), expected)
+    }
+
+    fn from_tables(
+        mut tables: HashMap<SlotId, RecordBatch>,
+        expected: InputOrdinal,
+    ) -> Result<Self, JournalError> {
+        let header = tables
+            .remove(&INTEGRATOR_INPUT_SLOT)
+            .ok_or(JournalError::Invalid("missing input header"))?;
+        if header.schema_ref() != &*HEADER_SCHEMA || header.num_rows() != 1 {
+            return Err(JournalError::Invalid(
+                "unsupported input header schema or row count",
+            ));
+        }
+        let ordinal = header.column(0).as_primitive::<UInt64Type>();
+        let found = ordinal.value(0);
+        if found != expected.0.get() {
+            return Err(JournalError::Ordinal { expected, found });
+        }
+        let cutoff = header.column(1).as_primitive::<UInt64Type>();
+        if cutoff.is_valid(0) {
+            if !tables.is_empty() {
+                return Err(JournalError::Invalid("local cutoff contains metric tables"));
+            }
+            return Ok(Self::Cutoff {
+                boundary_unix_nano: cutoff.value(0),
+            });
+        }
+        let mut metrics = Metrics::default();
+        for (slot, batch) in tables {
+            let payload = slot_to_payload_type(slot)
+                .filter(|kind| Metrics::allowed_payload_types().contains(kind))
+                .ok_or(JournalError::UnexpectedSlot(slot))?;
+            metrics.set(payload, batch)?;
+        }
+        require_metric_table(&metrics)?;
+        Ok(Self::Metrics(metrics))
+    }
+}
+
+impl RecordBundle for InputBundle {
+    fn descriptor(&self) -> &BundleDescriptor {
+        self.data
+            .as_ref()
+            .map_or(&CUTOFF_DESCRIPTOR, RecordBundle::descriptor)
+    }
+
+    fn ingestion_time(&self) -> SystemTime {
+        self.ingestion_time
+    }
+
+    fn payload(&self, slot: SlotId) -> Option<PayloadRef<'_>> {
+        if slot == INTEGRATOR_INPUT_SLOT {
+            return Some(PayloadRef {
+                schema_fingerprint: *HEADER_FINGERPRINT,
+                batch: &self.header,
+            });
+        }
+        self.data.as_ref()?.payload(slot)
+    }
+
+    fn item_count(&self) -> u64 {
+        self.data.as_ref().map_or(0, RecordBundle::item_count)
+    }
+
+    fn byte_count(&self) -> Option<u64> {
+        self.data.as_ref().map_or(Some(0), RecordBundle::byte_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
+    use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
+    use otel_arrow_dfe_pdata::{metrics, record_batch};
+    use otel_arrow_dfe_quiver::segment::SegmentSeq;
+    use otel_arrow_dfe_quiver::{
+        BundleIndex, BundleRef, QuiverConfig, QuiverEngine, SegmentConfig, SegmentProvider,
+    };
+
+    fn counter() -> Metrics {
+        metrics!(
+            (
+                UnivariateMetrics,
+                ("id", UInt16, [0]),
+                ("resource.id", UInt16, [0]),
+                ("scope.id", UInt16, [0]),
+                ("metric_type", UInt8, [MetricType::Sum as u8]),
+                ("name", Utf8, ["requests"]),
+                ("aggregation_temporality", Int32, [1]),
+                ("is_monotonic", Boolean, [true])
+            ),
+            (
+                NumberDataPoints,
+                ("parent_id", UInt16, [0]),
+                ("start_time_unix_nano", TimestampNs, [0]),
+                ("time_unix_nano", TimestampNs, [10_000_000_000]),
+                ("int_value", Int64, [7])
+            ),
+            (
+                ResourceAttrs,
+                ("parent_id", UInt16, [0]),
+                ("key", Utf8, ["network.peer.address"]),
+                ("type", UInt8, [AttributeValueType::Str as u8]),
+                ("str", Utf8, ["192.0.2.1"])
+            )
+        )
+    }
+
+    /// Scenario: A local counter and its later clock cutoff share a WAL admission; the writer exits before segment flush.
+    /// Guarantees: Recovery returns the original metric tables and recorded boundary at successive logical ordinals, independent of WAL bytes.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn replays_counter_and_idle_cutoff() {
+        let parent = tempfile::tempdir().expect("store parent");
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("input"))
+            .segment(SegmentConfig {
+                max_open_duration: std::time::Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .expect("config");
+        let open = || QuiverEngine::builder(config.clone());
+        let first = InputOrdinal::FIRST;
+        let second = first.next().expect("second ordinal");
+        let boundary = 60_000_000_000;
+        let metrics = counter();
+        {
+            let engine = open()
+                .create_replay_bookmark("fixed-counter", 1)
+                .build()
+                .await
+                .expect("create");
+            let entries = [
+                LocalInput::Metrics(metrics.clone())
+                    .into_bundle(first)
+                    .expect("data"),
+                LocalInput::Cutoff {
+                    boundary_unix_nano: boundary,
+                }
+                .into_bundle(second)
+                .expect("cutoff"),
+            ];
+            let _receipt = engine.ingest_group(&entries).await.expect("durable group");
+            assert_eq!(engine.segment_store().segment_count(), 0);
+        }
+        let engine = open()
+            .resume_replay_bookmark("fixed-counter", 1)
+            .build()
+            .await
+            .expect("resume");
+        engine.flush().await.expect("finalize recovered tail");
+        let read = |index| {
+            engine
+                .segment_store()
+                .read_bundle(BundleRef::new(SegmentSeq::new(0), BundleIndex::new(index)))
+                .expect("read retained record")
+        };
+        assert_eq!(
+            LocalInput::replay(read(0), first).expect("data"),
+            LocalInput::Metrics(metrics)
+        );
+        assert_eq!(
+            LocalInput::replay(read(1), second).expect("cutoff"),
+            LocalInput::Cutoff {
+                boundary_unix_nano: boundary
+            }
+        );
+        assert!(matches!(
+            LocalInput::replay(read(1), first),
+            Err(JournalError::Ordinal { found: 2, .. })
+        ));
+        assert!(matches!(
+            LocalInput::replay(read(0), second),
+            Err(JournalError::Ordinal { found: 1, .. })
+        ));
+    }
+
+    /// Scenario: A raw record has an unknown header version, a cutoff with data, or a data header without its metrics.
+    /// Guarantees: Replay reports malformed input rather than silently dropping tables or treating an incomplete record as a seal.
+    #[test]
+    fn rejects_inconsistent_record_shapes() {
+        let ordinal = InputOrdinal::FIRST;
+        let cutoff = LocalInput::Cutoff {
+            boundary_unix_nano: 0,
+        }
+        .into_bundle(ordinal)
+        .expect("cutoff");
+        let metrics = LocalInput::Metrics(counter())
+            .into_bundle(ordinal)
+            .expect("metrics");
+        let future = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                HEADER_SCHEMA.fields().clone(),
+                HashMap::from([("metrics_integrator.input.version".into(), "2".into())]),
+            )),
+            cutoff.header.columns().to_vec(),
+        )
+        .expect("unrecognized header");
+        let metric_slot = SlotId::new(10);
+        let primary = metrics
+            .payload(metric_slot)
+            .expect("primary metric table")
+            .batch
+            .clone();
+        let missing = HashMap::from([(INTEGRATOR_INPUT_SLOT, metrics.header)]);
+        let mixed = HashMap::from([
+            (INTEGRATOR_INPUT_SLOT, cutoff.header),
+            (metric_slot, primary),
+        ]);
+        let unknown = HashMap::from([(INTEGRATOR_INPUT_SLOT, future)]);
+        for malformed in [missing, mixed, unknown] {
+            assert!(matches!(
+                LocalInput::from_tables(malformed, ordinal),
+                Err(JournalError::Invalid(_))
+            ));
+        }
+    }
+}

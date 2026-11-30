@@ -55,6 +55,19 @@ input, and assigning integrator ordinals remains the integrator's job.
 
 [group]: ../../crates/quiver/README.md#retain-finalized-segments-for-replay
 
+The [local input journal][journal] implements the raw record format for the
+fixed local rule. Each record has a one-row, versioned Arrow header in
+reserved Quiver slot 63 and a one-based ordinal in this store incarnation.
+A metric record carries its original native tables under their existing slot
+IDs. A local cutoff instead records the chosen Unix-nanosecond boundary and
+covers the input prefix immediately before its ordinal, even if the prefix
+is empty. It makes no claim about remote writers. Replay requires the next
+expected ordinal and rejects a gap, a repeat, or an unsupported header.
+The instance writer still needs to recover the accepted ordinal before
+assigning new ones; a cutoff becomes visible to readers only through a commit.
+
+[journal]: ../../crates/core-nodes/src/processors/metrics_integrator.rs
+
 At B, the same admission operation covers a complete child commit's identity,
 digest, coverage and public contributions together. The durable raw record is
 the basis for its ACK; B need not wait for a regional evaluation. See

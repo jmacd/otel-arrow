@@ -76,7 +76,7 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.processor.durable_buffer",
 );
 
-mod bundle_adapter;
+pub(super) mod bundle_adapter;
 mod config;
 mod deferred_retry_state;
 mod metrics;
