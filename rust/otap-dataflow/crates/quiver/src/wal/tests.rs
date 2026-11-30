@@ -3236,6 +3236,43 @@ async fn failed_cursor_update_is_not_cached_as_durable() {
     assert!(!rotated.exists());
 }
 
+/// Scenario: A durable bookmark requires the last frame, but that frame is missing or fails its CRC.
+/// Guarantees: Writable recovery fails without treating the required bytes as a discardable partial append.
+#[tokio::test]
+async fn required_wal_tail_damage_is_not_repaired_as_speculation() {
+    for truncated in [false, true] {
+        let (_dir, path) = temp_wal("required-tail.wal");
+        let mut options = WalWriterOptions::new(path.clone(), [0xA5; 16], FlushPolicy::Immediate);
+        let mut writer = WalWriter::open(options.clone()).await.expect("create");
+        let bundle = single_slot_bundle(&logs_descriptor(), 1, &[20]);
+        let first = writer.append_bundle(&bundle).await.expect("covered");
+        let last = writer.append_bundle(&bundle).await.expect("admitted");
+        drop(writer);
+        let mut damaged = std::fs::read(&path).expect("data");
+        if truncated {
+            damaged.truncate((test_header_size() + first.next_offset) as usize);
+        } else {
+            *damaged.last_mut().expect("frame checksum") ^= 1;
+        }
+        std::fs::write(&path, &damaged).expect("inject damage");
+        options.replay = Some(super::WalCoverage {
+            covered: first.next_offset,
+            accepted: last.next_offset,
+        });
+        let err = WalWriter::open(options)
+            .await
+            .expect_err("required frame damaged");
+        assert!(
+            matches!(
+                err,
+                WalError::InvalidConsumerCursor(_) | WalError::CrcMismatch { .. }
+            ),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(path).expect("preserved WAL"), damaged);
+    }
+}
+
 /// Verifies that multiple rotation-cursor-purge cycles maintain
 /// correct WAL positions throughout.
 #[tokio::test]

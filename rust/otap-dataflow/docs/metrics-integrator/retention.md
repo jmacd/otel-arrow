@@ -10,13 +10,15 @@ segment still needed by **any** rule group or to resume unprocessed input.
 Quiver itself only knows named owners and segment positions.
 
 **Implemented slice:** [Quiver's replay bookmark][api] supports one named
-owner of a fresh `SegmentOnly` store on Unix. It restores the checksummed
+owner of a fresh `SegmentOnly` or `Wal` store on Unix. It restores the checksummed
 `(owner, incarnation, K, finalized end)` before retention. Subscribers may
 ACK ahead; the owner may still read those bundles by reference. Reopening
 verifies every segment in the required suffix, including the last one.
-Multiple owners, explicit individual retirement and WAL coverage below are
-later steps. In particular, this is not yet a durable admission receipt for
-the integrator's open WAL tail.
+In WAL mode the same record carries the accepted WAL end and the end
+already covered by finalized segments. A successful `ingest` is a durable
+bundle admission; restart rebuilds the unfinalized tail without duplicating
+finalized data. Source-level deduplication, integrator input ordinals,
+group sync across bundles and retirement of multiple owners are separate work.
 
 ## One atomic registry primitive
 
@@ -53,10 +55,10 @@ bookmark or cursor implementation.
    reclamation: load the segment inventory and restore subscriber progress
    before deleting expired files. For finalized segments, the persisted
    exclusive end prevents sequence reuse even after the whole suffix is
-   released. WAL-mode recovery additionally needs a durable inventory mapping
-   finalized segments to accepted ordinals/WAL ranges. Validate required
-   names, ranges and files before admission,
-   subscriber reconciliation, startup expiry or WAL cleanup. A listing
+   released. WAL-mode recovery uses the contiguous segment prefix's recorded
+   WAL coverage; the integrator must still associate its own input ordinals
+   with those bundles. Validate required names, ranges and files before
+   admission, subscriber reconciliation, startup expiry or WAL cleanup. A listing
    cannot distinguish a missing last file from a legitimately empty tail.
 2. A policy must permit deletion **and** no bookmark or active scan lease
    may protect the segment. A bounded read lease ends on completion,
@@ -71,12 +73,14 @@ bookmark or cursor implementation.
 3. A bookmark pins the segment, not the WAL forever. Quiver's ordinary WAL
    now restores absolute byte ranges after older rotations have been purged;
    this preserves the coordinate needed to identify an unfinalized tail.
-   For bookmarked WAL stores, still to be implemented: sync the complete
-   segment, its directory entry and its verified coverage before persisting
-   a truncation cursor and purging rotated WAL. Replay the accepted,
-   unfinalized tail regardless of age. Do not treat a scan error as empty,
-   start fresh on damaged required progress, skip an undecodable accepted
-   record, or clamp an inconsistent cursor to EOF.
+   A bookmarked WAL store synchronizes the segment and its directory entry,
+   then publishes the segment end and covered WAL position together. Only
+   then may rotation cleanup reclaim covered files. Admission records the
+   accepted end after syncing the frame and before rotation; an interrupted
+   admission can therefore leave speculative bytes only in the active file.
+   Validate the entire required tail before trimming, deleting an unpublished
+   segment or running expiry. Do not infer the accepted cut from file size
+   or replay the finalized prefix when cleanup lags publication.
 
 At capacity with no eligible reclaim, backpressure; never busy-retry, force
 an ACK or advance a pin. Reject storage/configurations that cannot honor the

@@ -106,18 +106,20 @@ match engine.ingest(&bundle).await {
 
 ### Retain finalized segments for replay
 
-On Unix, an embedder can create a **new segment-only store** with one named
-replay bookmark. Use a trusted local filesystem that supports directory locks,
-atomic rename, and file and directory fsync. The parent of the data directory
+On Unix, an embedder can create a **new store** with one named replay
+bookmark in `Wal` or `SegmentOnly` mode. Use a trusted local filesystem with
+directory locks, atomic rename, and file and directory fsync.
+The parent of the data directory
 must already exist. Persist the owner's name and a unique store incarnation
 outside Quiver. Create once; on restart use `resume_replay_bookmark` with the
-same identity. Creation refuses to replace an existing directory. Ordinary
-open cannot silently opt a bookmarked store out of protection.
+same identity and durability mode. Creation refuses to replace an existing
+directory. Ordinary open cannot silently opt a bookmarked store out of
+protection.
 
 ```rust,ignore
 let config = QuiverConfig::builder()
     .data_dir(data_dir)
-    .durability(DurabilityMode::SegmentOnly)
+    .durability(DurabilityMode::Wal)
     .build()?;
 let engine = QuiverEngine::builder(config.clone())
     .create_replay_bookmark("integrator", store_incarnation)
@@ -139,11 +141,25 @@ Age expiry and `DropOldest` can reclaim below the floor; when only protected
 data remains, intake applies backpressure. Treat any failed durable update
 as a reason to reopen before writing again.
 
-This initial API protects **successfully finalized segments**, not
-unflushed observations. It rejects WAL-mode stores. There is one permanent
-owner per store incarnation; multi-owner registration, in-place retirement
-and WAL-tail recovery are not part of this API. Do not mix independent
-writers or directly mutate files using another `SegmentStore`.
+In `SegmentOnly` mode only successfully finalized segments are durable. In a
+bookmarked `Wal` store, each successful `ingest` also synchronizes the WAL
+bundle and records its accepted byte end. This costs a WAL sync and an atomic
+bookmark update per admitted bundle, irrespective of `wal.flush_interval`.
+Batch observations into bundles to amortize the cost. An interrupted or
+failed call may already have crossed the admission barrier; callers still
+need application-level IDs to deduplicate retries.
+
+Publishing a segment atomically records the WAL byte end it covers along
+with its segment sequence. On resume, Quiver verifies and replays only the
+accepted bytes **after** that end, even if they are older than `max_age`.
+Bytes written beyond the accepted end are speculative. They are trimmed
+after validation; missing or corrupt accepted bytes stop recovery. The
+ordinary WAL cursor sidecar is not authoritative for a bookmarked store.
+
+Existing segment-only bookmarks retain their original format. There is one
+permanent owner per incarnation; in-place mode changes, multi-owner
+registration and individual retirement are unsupported. Do not mix
+independent writers or mutate files using another `SegmentStore`.
 
 ## Cargo Features
 

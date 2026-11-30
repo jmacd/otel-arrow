@@ -136,6 +136,14 @@ pub(crate) const MAX_ROTATION_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(crate) type WalResult<T> = Result<T, WalError>;
 
+/// Exclusive absolute WAL ends read from a durable checkpoint. Only byte
+/// range `[covered, accepted)` belongs to the accepted, unfinalized tail.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WalCoverage {
+    pub(crate) covered: u64,
+    pub(crate) accepted: u64,
+}
+
 /// Errors produced while reading or writing WAL data.
 ///
 /// Most variants include context about where the failure occurred.

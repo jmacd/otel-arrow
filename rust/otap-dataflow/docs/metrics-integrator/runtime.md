@@ -46,6 +46,11 @@ provision a replacement for lost state as part of ordinary startup.
    durability barrier][wal]. An ambiguous receipt requires recovery, not an
    optimistic ACK. A retry of unkeyed input has no deduplication guarantee.
 
+Quiver's bookmarked WAL now supplies the single-bundle version of that
+barrier: `ingest` returns success after syncing the frame and persisting its
+accepted byte end. Integrator ordinals and batching several admissions under
+one sync are still separate work.
+
 At B, the same admission operation covers a complete child commit's identity,
 digest, coverage and public contributions together. The durable raw record is
 the basis for its ACK; B need not wait for a regional evaluation. See

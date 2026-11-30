@@ -426,9 +426,10 @@ impl SegmentStore {
     pub(crate) fn finalize_bookmarked(
         &self,
         bookmark: &ReplayBookmark,
-        permit: tokio::sync::OwnedMutexGuard<()>,
+        permit: &tokio::sync::OwnedMutexGuard<()>,
         writer: SegmentWriter,
         segment: OpenSegment,
+        wal_end: u64,
     ) -> crate::Result<u64> {
         let seq = writer.segment_seq();
         let path = self.segment_path(seq);
@@ -440,7 +441,7 @@ impl SegmentStore {
             let handle = self
                 .open_handle(seq)
                 .map_err(|e| SegmentError::io(&path, std::io::Error::other(e)))?;
-            bookmark.publish(seq, &permit)?;
+            bookmark.publish(seq, wal_end, permit)?;
             let _ = self.register_handle(Arc::new(handle));
             Ok(size)
         })();

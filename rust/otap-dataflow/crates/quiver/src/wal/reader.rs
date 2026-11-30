@@ -508,6 +508,10 @@ pub(crate) struct WalConsumerCursor {
 }
 
 impl WalConsumerCursor {
+    pub(crate) const fn position(self) -> u64 {
+        self.safe_offset
+    }
+
     /// Creates a cursor positioned immediately after the given bundle.
     ///
     /// This is equivalent to `WalConsumerCursor::default()` followed by
@@ -754,6 +758,42 @@ pub(crate) struct MultiFileWalReader {
 }
 
 impl MultiFileWalReader {
+    /// Read exactly the frames between two durable bookmark positions. The
+    /// ordinary recovery iterator may skip inaccessible files; a missing
+    /// byte, split boundary, or early EOF must be an error here.
+    pub(crate) fn required_tail(
+        self,
+        start: u64,
+        end: u64,
+    ) -> WalResult<impl Iterator<Item = WalResult<WalRecordBundle>>> {
+        if start > end || end > self.wal_end_position() {
+            return Err(WalError::InvalidConsumerCursor(
+                "required WAL tail is missing",
+            ));
+        }
+        let mut entries = self.iter_from(start)?;
+        let mut next = start;
+        Ok(std::iter::from_fn(move || {
+            if next == end {
+                return None;
+            }
+            let result = match entries.next() {
+                Some(Ok(entry))
+                    if entry.offset.position == next
+                        && entry.next_offset > next
+                        && entry.next_offset <= end =>
+                {
+                    next = entry.next_offset;
+                    return Some(Ok(entry));
+                }
+                Some(Err(e)) => e,
+                _ => WalError::InvalidEntry("gap or split frame in required WAL tail"),
+            };
+            next = end;
+            Some(Err(result))
+        }))
+    }
+
     /// Opens all WAL files (rotated + active) at the given base path.
     ///
     /// Discovers rotated files by scanning for `<base>.N` pattern and reads

@@ -136,7 +136,9 @@ pub struct QuiverEngine {
     /// Metrics for observability.
     metrics: PersistenceMetrics,
     /// Write-ahead log writer (uses tokio mutex for async lock across await points).
-    wal_writer: TokioMutex<WalWriter>,
+    // A bookmarked admission owns the writer until the durable update
+    // finishes, even when the caller drops its ingest future.
+    wal_writer: Arc<TokioMutex<WalWriter>>,
     /// Current open segment accumulator.
     open_segment: Mutex<OpenSegment>,
     /// Cursor representing all entries in the current open segment.
@@ -288,7 +290,7 @@ impl QuiverEngineBuilder {
         self
     }
 
-    /// Create a segment-only store with one durable, inclusive replay bookmark
+    /// Create a store with one durable, inclusive replay bookmark
     /// at segment zero. Requires a new data directory under an existing parent
     /// on a Unix filesystem supporting locks, atomic rename, and directory sync.
     /// Choose a unique incarnation for each new store; persist it with its owner.
@@ -303,8 +305,8 @@ impl QuiverEngineBuilder {
     }
 
     /// Reopen the named replay bookmark without resetting it. A missing
-    /// registry, different owner/incarnation, or missing required segment
-    /// fails recovery before retention runs.
+    /// registry, different owner/incarnation or durability mode, or a gap
+    /// in required segment or WAL history fails recovery before retention runs.
     #[must_use]
     pub fn resume_replay_bookmark(mut self, owner: impl Into<String>, incarnation: u128) -> Self {
         self.replay = Some(BookmarkOpen {
@@ -325,14 +327,24 @@ impl QuiverEngineBuilder {
         let budget = self
             .budget
             .unwrap_or_else(|| Arc::new(crate::budget::DiskBudget::unlimited()));
-        QuiverEngine::open_inner(
+        let owns_wal_recovery =
+            self.replay.is_some() && self.config.durability == DurabilityMode::Wal;
+        let open = QuiverEngine::open_inner(
             self.config,
             budget,
             self.wal_item_counter,
             self.wal_byte_counter,
             self.replay,
-        )
-        .await
+        );
+        if owns_wal_recovery {
+            // A cancelled opener must not release the namespace lock while a
+            // required-tail trim or purge can still mutate a WAL pathname.
+            tokio::spawn(open)
+                .await
+                .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))?
+        } else {
+            open.await
+        }
     }
 }
 
@@ -429,11 +441,6 @@ impl QuiverEngine {
             )));
         }
 
-        if replay.is_some() && config.durability != DurabilityMode::SegmentOnly {
-            return Err(QuiverError::invalid_config(
-                "replay bookmarks currently require segment-only durability",
-            ));
-        }
         let segment_dir = segment_dir(&config);
         if replay.is_none() {
             // Claim the ordinary layout before checking its marker. A racing
@@ -450,9 +457,11 @@ impl QuiverEngine {
             })?;
         }
         let root = config.data_dir.clone();
-        let replay = tokio::task::spawn_blocking(move || ReplayBookmark::open(&root, replay))
-            .await
-            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))??;
+        let durability = config.durability;
+        let replay =
+            tokio::task::spawn_blocking(move || ReplayBookmark::open(&root, replay, durability))
+                .await
+                .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))??;
 
         // Probe whether the filesystem supports chmod/set_permissions.
         // Some filesystems (e.g., Azure Files SMB mounts, certain k8s
@@ -509,17 +518,19 @@ impl QuiverEngine {
         } else {
             discovered_next
         };
-        let wal_writer = initialize_wal_writer(&config, &budget, set_permissions_supported)
-            .await
-            .map_err(|e| {
-                otel_error!(
-                    "quiver.engine.init",
-                    error = %e,
-                    error_type = "io",
-                    reason = "wal_init_failed",
-                );
-                e
-            })?;
+        let wal_coverage = segment_store.replay.as_ref().and_then(|b| b.wal_coverage());
+        let wal_writer =
+            initialize_wal_writer(&config, &budget, set_permissions_supported, wal_coverage)
+                .await
+                .map_err(|e| {
+                    otel_error!(
+                        "quiver.engine.init",
+                        error = %e,
+                        error_type = "io",
+                        reason = "wal_init_failed",
+                    );
+                    e
+                })?;
         discovery
             .discard_unpublished_tail()
             .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
@@ -553,7 +564,7 @@ impl QuiverEngine {
         let engine = Arc::new(Self {
             config,
             metrics: PersistenceMetrics::new(),
-            wal_writer: TokioMutex::new(wal_writer),
+            wal_writer: Arc::new(TokioMutex::new(wal_writer)),
             open_segment: Mutex::new(OpenSegment::new()),
             segment_cursor: Mutex::new(WalConsumerCursor::default()),
             next_segment_seq: AtomicU64::new(next_segment_seq),
@@ -598,7 +609,37 @@ impl QuiverEngine {
 
         // Replay WAL entries that weren't finalized to segments before shutdown/crash
         // This uses the same ingest path as live ingestion (minus WAL writes)
-        let replayed = if engine.segment_store.replay.is_some() {
+        let replayed = if let Some(wal) = wal_coverage {
+            engine
+                .wal_writer
+                .lock()
+                .await
+                .reclaim_bookmarked(wal.covered)
+                .await?;
+            let entries = MultiFileWalReader::open(wal_path(&engine.config))?
+                .required_tail(wal.covered, wal.accepted)?;
+            let mut count = 0;
+            for entry in entries {
+                let entry = entry?;
+                let mut bundle = ReplayBundle::from_wal_entry(&entry).ok_or(
+                    crate::wal::WalError::InvalidEntry("undecodable accepted WAL bundle"),
+                )?;
+                recover_bundle_counts(
+                    &mut bundle,
+                    entry.sequence,
+                    wal_item_counter.as_ref(),
+                    wal_byte_counter.as_ref(),
+                );
+                engine
+                    .append_to_segment_and_maybe_finalize(
+                        &bundle,
+                        Some(WalConsumerCursor::after(&entry)),
+                    )
+                    .await?;
+                count += 1;
+            }
+            count
+        } else if engine.segment_store.replay.is_some() {
             0
         } else {
             engine
@@ -791,6 +832,8 @@ impl QuiverEngine {
     /// The bundle is first appended to the WAL for durability, then accumulated
     /// into the current open segment. If the segment exceeds the configured
     /// size or time threshold, it is finalized and written to disk.
+    /// In bookmarked WAL mode a successful call additionally guarantees the
+    /// frame and its accepted byte end have both crossed the durability barrier.
     ///
     /// # Budget gating
     ///
@@ -819,36 +862,12 @@ impl QuiverEngine {
     pub async fn ingest<B: RecordBundle>(&self, bundle: &B) -> Result<()> {
         self.metrics.record_ingest_attempt();
         if let Some(bookmark) = &self.segment_store.replay {
+            if self.config.durability == DurabilityMode::Wal {
+                return self.ingest_bookmarked_wal(bundle, bookmark).await;
+            }
             bookmark.check_writable()?;
         }
-
-        // Step 0: Check budget watermark before doing any work.
-        // This is a best-effort gate -- see "Budget gating" in the doc comment.
-        // If usage exceeds the soft cap, attempt cleanup before rejecting.
-        if self.budget.is_over_soft_cap() {
-            // Try cleaning up fully-consumed segments first (no data loss)
-            let _ = self.cleanup_completed_segments();
-
-            if self.budget.is_over_soft_cap() {
-                // For DropOldest: force-drop pending segments until under
-                // soft_cap or nothing left to drop.
-                if self.budget.policy() == RetentionPolicy::DropOldest {
-                    while self.budget.is_over_soft_cap() {
-                        if self.force_drop_oldest_pending_segments() == 0 {
-                            break; // nothing left to reclaim
-                        }
-                    }
-                }
-
-                // Re-check after cleanup attempts
-                if self.budget.is_over_soft_cap() {
-                    return Err(QuiverError::StorageAtCapacity {
-                        available: self.budget.soft_cap_headroom(),
-                        soft_cap: self.budget.soft_cap(),
-                    });
-                }
-            }
-        }
+        self.check_ingest_capacity()?;
 
         // Step 1: Append to WAL for durability (if enabled)
         // WAL bytes are tracked in the shared disk budget by the WalWriter/WalCoordinator.
@@ -872,6 +891,26 @@ impl QuiverEngine {
             .await
     }
 
+    fn check_ingest_capacity(&self) -> Result<()> {
+        if !self.budget.is_over_soft_cap() {
+            return Ok(());
+        }
+        let _ = self
+            .cleanup_completed_segments()
+            .map_err(|e| SegmentError::io(&self.config.data_dir, std::io::Error::other(e)))?;
+        if self.budget.policy() == RetentionPolicy::DropOldest {
+            while self.budget.is_over_soft_cap() && self.force_drop_oldest_pending_segments() != 0 {
+            }
+        }
+        if self.budget.is_over_soft_cap() {
+            return Err(QuiverError::StorageAtCapacity {
+                available: self.budget.soft_cap_headroom(),
+                soft_cap: self.budget.soft_cap(),
+            });
+        }
+        Ok(())
+    }
+
     /// Core ingest logic: appends a bundle to the open segment and finalizes if thresholds are met.
     ///
     /// This is the shared path used by both live ingestion and WAL replay.
@@ -889,43 +928,91 @@ impl QuiverEngine {
         bundle: &B,
         cursor: Option<WalConsumerCursor>,
     ) -> Result<()> {
-        // Update cursor if provided (tracks WAL position for segment finalization)
-        if let Some(c) = cursor {
-            let mut cp = self.segment_cursor.lock();
-            *cp = c;
-        }
-
-        // Append to open segment accumulator
-        let should_finalize = {
-            let mut segment = self.open_segment.lock();
-            let _manifest_entry = segment.append(bundle)?;
-
-            // Check if we should finalize based on size threshold
-            let estimated_size = segment.estimated_size_bytes();
-            let target_size = self.config.segment.target_size_bytes.get() as usize;
-            let size_exceeded = estimated_size >= target_size;
-
-            // Check if we should finalize based on time threshold
-            let max_duration = self.config.segment.max_open_duration;
-            let time_exceeded = segment
-                .opened_at()
-                .is_some_and(|opened_at| opened_at.elapsed() >= max_duration);
-
-            // Check if we should finalize based on stream count threshold
-            // (too many unique (slot, schema) pairs indicates schema evolution pressure)
-            let stream_count = segment.stream_count();
-            let max_streams = self.config.segment.max_stream_count as usize;
-            let streams_exceeded = stream_count >= max_streams;
-
-            size_exceeded || time_exceeded || streams_exceeded
-        };
-
-        // Finalize segment if threshold exceeded
-        if should_finalize {
+        if self.buffer_bundle(bundle, cursor)? {
             self.finalize_segment_impl().await?;
         }
-
         Ok(())
+    }
+
+    fn buffer_bundle<B: RecordBundle>(
+        &self,
+        bundle: &B,
+        cursor: Option<WalConsumerCursor>,
+    ) -> Result<bool> {
+        let mut segment = self.open_segment.lock();
+        let _manifest_entry = segment.append(bundle)?;
+        if let Some(c) = cursor {
+            *self.segment_cursor.lock() = c;
+        }
+
+        // Check if we should finalize based on size threshold
+        let estimated_size = segment.estimated_size_bytes();
+        let target_size = self.config.segment.target_size_bytes.get() as usize;
+        let size_exceeded = estimated_size >= target_size;
+
+        // Check if we should finalize based on time threshold
+        let max_duration = self.config.segment.max_open_duration;
+        let time_exceeded = segment
+            .opened_at()
+            .is_some_and(|opened_at| opened_at.elapsed() >= max_duration);
+
+        // Check if we should finalize based on stream count threshold
+        // (too many unique (slot, schema) pairs indicates schema evolution pressure)
+        let stream_count = segment.stream_count();
+        let max_streams = self.config.segment.max_stream_count as usize;
+        let streams_exceeded = stream_count >= max_streams;
+
+        Ok(size_exceeded || time_exceeded || streams_exceeded)
+    }
+
+    async fn ingest_bookmarked_wal<B: RecordBundle>(
+        &self,
+        bundle: &B,
+        bookmark: &Arc<ReplayBookmark>,
+    ) -> Result<()> {
+        let mut retried = false;
+        loop {
+            let permit = bookmark.lock_update().await?;
+            self.check_ingest_capacity()?;
+            let mut writer = Arc::clone(&self.wal_writer).lock_owned().await;
+            let entry = match writer.prepare_entry(bundle) {
+                Ok(entry) => entry,
+                Err(e) if e.is_at_capacity() && !retried => {
+                    drop(writer);
+                    drop(permit);
+                    self.finalize_segment_impl().await?;
+                    retried = true;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let cursor = WalConsumerCursor::from_offset(&entry.offset);
+            let admission = bookmark.begin_admission(permit);
+            let should_finalize = self.buffer_bundle(bundle, Some(cursor))?;
+            // Only one transaction owns the update permit. No borrowed input
+            // crosses the task boundary: IPC bytes are already in the writer.
+            let bytes = tokio::spawn(async move {
+                let offset = writer.write_prepared(entry).await?;
+                let admission = tokio::task::spawn_blocking(move || -> Result<_> {
+                    admission.accept(offset.position, offset.next_offset)?;
+                    Ok(admission)
+                })
+                .await
+                .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))??;
+                writer.finish_rotation().await?;
+                admission.finish();
+                Ok::<_, QuiverError>(offset.next_offset - offset.position)
+            })
+            .await
+            .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))??;
+            let _ = self
+                .cumulative_wal_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            if should_finalize {
+                self.finalize_segment_impl().await?;
+            }
+            return Ok(());
+        }
     }
 
     /// Replays WAL entries that weren't finalized to segments before shutdown/crash.
@@ -1197,34 +1284,12 @@ impl QuiverEngine {
                 }
             };
 
-            if let Some(counter) = wal_item_counter {
-                match counter(&bundle) {
-                    Some(item_count) => bundle.set_item_count(item_count),
-                    None => {
-                        otel_warn!(
-                            "quiver.wal.replay.accounting",
-                            sequence = entry.sequence,
-                            slot_count = entry.slots.len(),
-                            reason = "item_count_unavailable",
-                            message = "replaying WAL entry without an item count; future segment loss accounting may be incomplete",
-                        );
-                    }
-                }
-            }
-            if let Some(counter) = wal_byte_counter {
-                match counter(&bundle) {
-                    Some(byte_count) => bundle.set_byte_count(byte_count),
-                    None => {
-                        otel_warn!(
-                            "quiver.wal.replay.accounting",
-                            sequence = entry.sequence,
-                            slot_count = entry.slots.len(),
-                            reason = "byte_count_unavailable",
-                            message = "replaying WAL entry without a byte count; future segment loss accounting may be incomplete",
-                        );
-                    }
-                }
-            }
+            recover_bundle_counts(
+                &mut bundle,
+                entry.sequence,
+                wal_item_counter,
+                wal_byte_counter,
+            );
 
             // Replay through the normal ingest path (minus WAL write)
             let cursor = WalConsumerCursor::after(&entry);
@@ -1420,13 +1485,41 @@ impl QuiverEngine {
         let writer = SegmentWriter::new(seq, self.set_permissions_supported);
         if let Some((bookmark, permit)) = replay_update {
             // Do not cancel publication midway if the flush future is dropped.
-            // The one worker owns the store, namespace lock and update permit.
+            // Both the segment publication and any subsequent WAL retirement
+            // own the namespace lock and update permit until I/O completes.
             let store = Arc::clone(&self.segment_store);
-            let size = tokio::task::spawn_blocking(move || {
-                store.finalize_bookmarked(&bookmark, permit, writer, segment)
-            })
-            .await
-            .map_err(|e| SegmentError::io(&segment_path, std::io::Error::other(e)))?
+            let publication = tokio::task::spawn_blocking(move || -> Result<_> {
+                let size = store.finalize_bookmarked(
+                    &bookmark,
+                    &permit,
+                    writer,
+                    segment,
+                    cursor.position(),
+                )?;
+                Ok((size, bookmark, permit))
+            });
+            let size = if self.config.durability == DurabilityMode::Wal {
+                let wal = Arc::clone(&self.wal_writer);
+                tokio::spawn(async move {
+                    let (size, bookmark, _permit) = publication
+                        .await
+                        .map_err(std::io::Error::other)
+                        .map_err(SegmentError::io_no_path)??;
+                    wal.lock()
+                        .await
+                        .reclaim_bookmarked(cursor.position())
+                        .await
+                        .inspect_err(|_| bookmark.stop_writes())?;
+                    Ok::<_, QuiverError>(size)
+                })
+                .await
+                .map_err(|e| SegmentError::io(&segment_path, std::io::Error::other(e)))?
+            } else {
+                publication
+                    .await
+                    .map_err(|e| SegmentError::io(&segment_path, std::io::Error::other(e)))?
+                    .map(|(size, _, _)| size)
+            }
             .inspect_err(|_| self.metrics.record_flush_failure())?;
             let _ = self
                 .cumulative_segment_bytes
@@ -2098,6 +2191,38 @@ impl QuiverEngine {
     }
 }
 
+fn recover_bundle_counts(
+    bundle: &mut ReplayBundle,
+    sequence: u64,
+    items: Option<&WalItemCounter>,
+    bytes: Option<&WalByteCounter>,
+) {
+    if let Some(counter) = items {
+        match counter(bundle) {
+            Some(count) => bundle.set_item_count(count),
+            None => otel_warn!(
+                "quiver.wal.replay.accounting",
+                sequence,
+                slot_count = bundle.descriptor().slots.len(),
+                reason = "item_count_unavailable",
+                message = "replaying WAL entry without an item count; future segment loss accounting may be incomplete"
+            ),
+        }
+    }
+    if let Some(counter) = bytes {
+        match counter(bundle) {
+            Some(count) => bundle.set_byte_count(count),
+            None => otel_warn!(
+                "quiver.wal.replay.accounting",
+                sequence,
+                slot_count = bundle.descriptor().slots.len(),
+                reason = "byte_count_unavailable",
+                message = "replaying WAL entry without a byte count; future segment loss accounting may be incomplete"
+            ),
+        }
+    }
+}
+
 fn segment_dir(config: &QuiverConfig) -> PathBuf {
     config.data_dir.join("segments")
 }
@@ -2106,6 +2231,7 @@ async fn initialize_wal_writer(
     config: &QuiverConfig,
     budget: &Arc<crate::budget::DiskBudget>,
     set_permissions_supported: bool,
+    replay: Option<crate::wal::WalCoverage>,
 ) -> Result<WalWriter> {
     use crate::wal::FlushPolicy;
 
@@ -2115,12 +2241,13 @@ async fn initialize_wal_writer(
     } else {
         FlushPolicy::EveryDuration(config.wal.flush_interval)
     };
-    let options = WalWriterOptions::new(wal_path, segment_cfg_hash(config), flush_policy)
+    let mut options = WalWriterOptions::new(wal_path, segment_cfg_hash(config), flush_policy)
         .with_max_wal_size(config.wal.max_size_bytes.get())
         .with_max_rotated_files(config.wal.max_rotated_files as usize)
         .with_rotation_target(config.wal.rotation_target_bytes.get())
         .with_budget(budget.clone())
         .with_enforce_file_readonly(set_permissions_supported);
+    options.replay = replay;
     Ok(WalWriter::open(options).await?)
 }
 
@@ -5611,6 +5738,18 @@ mod tests {
         );
         drop(engine);
         assert!(builder().build().await.is_err());
+        let wal_config = QuiverConfig {
+            durability: DurabilityMode::Wal,
+            ..config.clone()
+        };
+        assert!(
+            QuiverEngine::builder(wal_config)
+                .resume_replay_bookmark("owner", 9)
+                .build()
+                .await
+                .is_err(),
+            "a segment-only registry has no WAL admission boundary"
+        );
         assert!(
             builder()
                 .create_replay_bookmark("owner", 9)
@@ -5746,6 +5885,214 @@ mod tests {
             engine.segment_store().segment_sequences(),
             vec![SegmentSeq::new(0)]
         );
+    }
+
+    /// Scenario: Recovery finds a covered rotation, an old unfinalized WAL bundle, and a complete segment whose publication failed.
+    /// Guarantees: Only the admitted tail is rebuilt, independent of max_age, and a second restart delivers no extra copy.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn bookmarked_wal_recovers_only_unfinalized_admissions() {
+        use crate::subscriber::BundleIndex;
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let config = QuiverConfig::builder()
+            .data_dir(&root)
+            .wal(WalConfig {
+                rotation_target_bytes: NonZeroU64::MIN,
+                ..Default::default()
+            })
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .retention(RetentionConfig {
+                max_age: Some(Duration::from_secs(60)),
+            })
+            .build()
+            .expect("config");
+        let builder = || QuiverEngine::builder(config.clone());
+        let engine = builder()
+            .create_replay_bookmark("owner", 21)
+            .build()
+            .await
+            .expect("create");
+        engine
+            .ingest(&DummyBundle::with_rows(3))
+            .await
+            .expect("admit first");
+        let first_rotation = root.join("wal").join("quiver.wal.1");
+        let covered_bytes = fs::read(&first_rotation).expect("retired WAL file");
+        engine.flush().await.expect("publish first segment");
+        engine
+            .ingest(&TimestampedBundle::with_rows_and_time(7, UNIX_EPOCH))
+            .await
+            .expect("admit old input");
+        let unfinished = engine.segment_path(SegmentSeq::new(1));
+        let temp = root.join("quiver.replay").join("bookmark.tmp");
+        fs::create_dir(&temp).expect("prevent segment coverage publication");
+        assert!(
+            engine.flush().await.is_err(),
+            "segment alone cannot advance coverage"
+        );
+        assert!(unfinished.is_file());
+        drop(engine);
+        fs::remove_dir(temp).expect("remove publication fault");
+        fs::write(first_rotation, covered_bytes).expect("simulate crash before purge");
+        let engine = builder()
+            .resume_replay_bookmark("owner", 21)
+            .build()
+            .await
+            .expect("recover");
+        assert_eq!(engine.open_segment.lock().bundle_count(), 1);
+        assert!(!unfinished.exists());
+        engine.flush().await.expect("publish recovered tail");
+        drop(engine);
+        let engine = builder()
+            .resume_replay_bookmark("owner", 21)
+            .build()
+            .await
+            .expect("second recovery");
+        assert_eq!(engine.open_segment.lock().bundle_count(), 0);
+        assert_eq!(
+            engine.segment_store().segment_sequences(),
+            [SegmentSeq::new(0), SegmentSeq::new(1)]
+        );
+        for (seq, rows) in [(0, 3), (1, 7)] {
+            let bundle = engine
+                .segment_store()
+                .read_bundle(BundleRef::new(SegmentSeq::new(seq), BundleIndex::new(0)))
+                .expect("read pinned bundle");
+            assert_eq!(
+                bundle.payload(SlotId::new(0)),
+                Some(&DummyBundle::with_rows(rows).batch)
+            );
+        }
+    }
+
+    /// Scenario: An append synced its WAL frame but could not publish the acceptance record.
+    /// Guarantees: The live store refuses further writes; restart trims the speculative frame and retains the preceding accepted frame.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn failed_wal_admission_never_leaks_into_replayed_segment() {
+        use crate::subscriber::BundleIndex;
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let config = QuiverConfig::builder()
+            .data_dir(&root)
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .expect("config");
+        let builder = || QuiverEngine::builder(config.clone());
+        let engine = builder()
+            .create_replay_bookmark("owner", 22)
+            .build()
+            .await
+            .expect("create");
+        engine
+            .ingest(&DummyBundle::with_rows(4))
+            .await
+            .expect("admit first");
+        let path = wal_path(&config);
+        let length = fs::metadata(&path).expect("WAL").len();
+        let temp = root.join("quiver.replay").join("bookmark.tmp");
+        fs::create_dir(&temp).expect("block metadata replacement");
+        assert!(engine.ingest(&DummyBundle::with_rows(8)).await.is_err());
+        assert!(
+            fs::metadata(&path)
+                .expect("WAL with speculative frame")
+                .len()
+                > length
+        );
+        assert!(
+            engine.flush().await.is_err(),
+            "cannot publish unaccepted bundle"
+        );
+        drop(engine);
+        fs::remove_dir(temp).expect("remove fault");
+        let segment_only = QuiverConfig {
+            durability: DurabilityMode::SegmentOnly,
+            ..config.clone()
+        };
+        assert!(
+            QuiverEngine::builder(segment_only)
+                .resume_replay_bookmark("owner", 22)
+                .build()
+                .await
+                .is_err(),
+            "a mode change cannot discard an accepted WAL tail"
+        );
+        let engine = builder()
+            .resume_replay_bookmark("owner", 22)
+            .build()
+            .await
+            .expect("recover");
+        assert_eq!(fs::metadata(&path).expect("trimmed WAL").len(), length);
+        engine.flush().await.expect("finalize recovered frame");
+        let store = engine.segment_store();
+        assert_eq!(
+            store
+                .bundle_count(SegmentSeq::new(0))
+                .expect("bundle count"),
+            1
+        );
+        let recovered = store
+            .read_bundle(BundleRef::new(SegmentSeq::new(0), BundleIndex::new(0)))
+            .expect("recovered frame");
+        assert_eq!(
+            recovered.payload(SlotId::new(0)),
+            Some(&DummyBundle::with_rows(4).batch)
+        );
+    }
+
+    /// Scenario: The caller drops an ingest future after it has handed the bundle to the WAL admission worker.
+    /// Guarantees: A concurrent flush waits for admission and recovery sees exactly one complete segment.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn cancelled_wait_does_not_cancel_wal_admission() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        let parent = tempdir().expect("store parent");
+        let config = QuiverConfig::default().with_data_dir(parent.path().join("store"));
+        let builder = || QuiverEngine::builder(config.clone());
+        let engine = builder()
+            .create_replay_bookmark("owner", 23)
+            .build()
+            .await
+            .expect("create");
+        {
+            let bundle = DummyBundle::with_rows(3);
+            let mut ingest = std::pin::pin!(engine.ingest(&bundle));
+            // On the current-thread runtime the first poll can enqueue the
+            // admission worker, but cannot run it before yielding.
+            poll_fn(|cx| {
+                assert!(ingest.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(engine.open_segment.lock().bundle_count(), 1);
+        }
+        engine
+            .flush()
+            .await
+            .expect("publish after the in-flight admission");
+        drop(engine);
+        let engine = builder()
+            .resume_replay_bookmark("owner", 23)
+            .build()
+            .await
+            .expect("recover");
+        assert_eq!(engine.open_segment.lock().bundle_count(), 0);
+        assert_eq!(
+            engine
+                .segment_store()
+                .bundle_count(SegmentSeq::new(0))
+                .expect("finalized bundle"),
+            1
+        );
+        assert_eq!(engine.segment_store().segment_count(), 1);
     }
 
     /// Scenario: A numeric segment path cannot be read as a regular file during startup.

@@ -121,6 +121,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use arrow_ipc::writer::StreamWriter;
 use crc32fast::Hasher;
 
+use super::WalCoverage;
 use crate::budget::DiskBudget;
 use crate::logging::{otel_debug, otel_error, otel_info, otel_warn};
 use crate::record_bundle::{PayloadRef, RecordBundle, SlotId};
@@ -210,6 +211,9 @@ pub(crate) enum FlushPolicy {
 /// ```
 #[derive(Debug, Clone)]
 pub(crate) struct WalWriterOptions {
+    /// For an explicitly resumed replay store, the bookmark is authoritative
+    /// for both segment coverage and the last durable admission.
+    pub(crate) replay: Option<WalCoverage>,
     /// Path to the active WAL file (e.g., `wal/quiver.wal`).
     pub path: PathBuf,
     /// Hash of segment configuration; mismatches reject existing files.
@@ -245,6 +249,7 @@ pub(crate) struct WalWriterOptions {
 impl WalWriterOptions {
     pub const fn new(path: PathBuf, segment_cfg_hash: [u8; 16], flush_policy: FlushPolicy) -> Self {
         Self {
+            replay: None,
             path,
             segment_cfg_hash,
             flush_policy,
@@ -449,19 +454,42 @@ pub(crate) struct WalOffset {
     pub sequence: u64,
 }
 
+pub(crate) struct PreparedEntry {
+    header: [u8; ENTRY_HEADER_LEN],
+    len: u32,
+    crc: u32,
+    pub(crate) offset: WalOffset,
+}
+
 impl WalWriter {
     pub async fn open(options: WalWriterOptions) -> WalResult<Self> {
         options.validate()?;
-        if let Some(parent) = options.path.parent() {
+        if options.replay.is_none()
+            && let Some(parent) = options.path.parent()
+        {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         let rotations = RotatedWalFile::load(&options).await?;
         let rotated_end = rotations.back().map(|f| f.positions.end);
         let sidecar_path = CursorSidecar::path_for(&options.path);
-        let cursor_state = load_cursor_state(&sidecar_path).await?;
+        let cursor_state = match options.replay {
+            Some(wal) => CursorSidecar::new(wal.covered),
+            None => load_cursor_state(&sidecar_path).await?,
+        };
+        if let Some(wal) = options.replay
+            && rotated_end.is_some_and(|end| end > wal.accepted)
+        {
+            return Err(WalError::InvalidConsumerCursor(
+                "rotated WAL exceeds recorded admission",
+            ));
+        }
         let mut file = OpenOptions::new()
-            .create(true)
+            .create(
+                options
+                    .replay
+                    .is_none_or(|wal| wal.accepted == rotated_end.unwrap_or(0)),
+            )
             .read(true)
             .write(true)
             .truncate(false)
@@ -505,7 +533,12 @@ impl WalWriter {
                 });
             }
             if let Some(end) = rotated_end {
-                check_wal_continuity(&options.path, end, header.wal_position_start)?;
+                check_wal_continuity(
+                    &options.path,
+                    end,
+                    header.wal_position_start,
+                    options.replay,
+                )?;
             }
             header
         };
@@ -523,6 +556,14 @@ impl WalWriter {
             });
         }
         if is_new_file {
+            if options
+                .replay
+                .is_some_and(|wal| wal.accepted != header.wal_position_start)
+            {
+                return Err(WalError::InvalidConsumerCursor(
+                    "required active WAL data is missing",
+                ));
+            }
             if cursor_state.wal_position > header.wal_position_start {
                 return Err(WalError::InvalidConsumerCursor(
                     "missing active WAL data before the saved cursor",
@@ -531,6 +572,38 @@ impl WalWriter {
             header.write_to(&mut file).await?;
             file.sync_all().await?;
             sync_parent_dir(&options.path).await?;
+        }
+        if let Some(wal) = options.replay {
+            // A previous rotation may have created this active file without
+            // finishing its directory sync. Repair that barrier before admission.
+            if !is_new_file {
+                file.sync_all().await?;
+                sync_parent_dir(&options.path).await?;
+            }
+            // Validate the required suffix before truncation, expiry or segment publication.
+            let path = options.path.clone();
+            tokio::task::spawn_blocking(move || -> WalResult<()> {
+                let tail = super::MultiFileWalReader::open(path)?
+                    .required_tail(wal.covered, wal.accepted)?;
+                for entry in tail {
+                    let _ = super::ReplayBundle::from_wal_entry(&entry?)
+                        .ok_or(WalError::InvalidEntry("undecodable accepted WAL bundle"))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            let accepted_len = wal
+                .accepted
+                .checked_sub(header.wal_position_start)
+                .and_then(|n| n.checked_add(header.encoded_len()))
+                .ok_or(WalError::InvalidConsumerCursor(
+                    "invalid active WAL admission boundary",
+                ))?;
+            if file.metadata().await?.len() > accepted_len {
+                file.set_len(accepted_len).await?;
+                file.sync_all().await?;
+            }
         }
         let buffer_decay_rate = options.buffer_decay_rate;
 
@@ -549,6 +622,11 @@ impl WalWriter {
         let current_file_len = file.metadata().await?.len();
 
         if valid_offset < current_file_len {
+            if coordinator.options.replay.is_some() {
+                return Err(WalError::InvalidEntry(
+                    "damaged WAL before the admission boundary",
+                ));
+            }
             // Truncate trailing garbage from a partial write (e.g., crash mid-write)
             file.set_len(valid_offset).await?;
             file.sync_all().await?;
@@ -591,6 +669,18 @@ impl WalWriter {
     /// internal counters so the next call knows when to flush, rotate, or apply
     /// global caps.
     pub async fn append_bundle<B: RecordBundle>(&mut self, bundle: &B) -> WalResult<WalOffset> {
+        let entry = self.prepare_entry(bundle)?;
+        let offset = self.write_prepared(entry).await?;
+        self.finish_rotation().await?;
+        Ok(offset)
+    }
+
+    /// Serialize and check capacity while the caller owns the writer. No I/O
+    /// or mutation of WAL positions occurs until `write_prepared`.
+    pub(crate) fn prepare_entry<B: RecordBundle>(
+        &mut self,
+        bundle: &B,
+    ) -> WalResult<PreparedEntry> {
         let descriptor = bundle.descriptor();
         let ingestion_time = bundle.ingestion_time();
         let ingestion_ts_nanos = system_time_to_nanos(ingestion_time)?;
@@ -610,6 +700,9 @@ impl WalWriter {
                 return Err(WalError::SlotOutOfRange(slot.id));
             }
             if let Some(payload) = bundle.payload(slot.id) {
+                if slot_bitmap & (1u64 << slot_index) != 0 {
+                    return Err(WalError::InvalidEntry("duplicate populated slot"));
+                }
                 slot_bitmap |= 1u64 << slot_index;
                 self.encode_slot_into_buffer(slot.id, payload)?;
             }
@@ -626,6 +719,9 @@ impl WalWriter {
         entry_header[cursor..cursor + 8].copy_from_slice(&slot_bitmap.to_le_bytes());
 
         let entry_body_len = ENTRY_HEADER_LEN + self.active_file.payload_buffer.len();
+        if entry_body_len > MAX_ROTATION_TARGET_BYTES as usize {
+            return Err(WalError::EntryTooLarge(entry_body_len));
+        }
         let entry_len =
             u32::try_from(entry_body_len).map_err(|_| WalError::EntryTooLarge(entry_body_len))?;
 
@@ -638,11 +734,29 @@ impl WalWriter {
         self.coordinator
             .preflight_append(&self.active_file, entry_total_bytes)?;
 
+        let position = self.coordinator.to_wal_position(self.active_file.len());
+        let next_offset = position
+            .checked_add(entry_total_bytes)
+            .ok_or(WalError::InvalidEntry("WAL position overflow"))?;
+        Ok(PreparedEntry {
+            header: entry_header,
+            len: entry_len,
+            crc,
+            offset: WalOffset {
+                position,
+                next_offset,
+                sequence,
+            },
+        })
+    }
+
+    pub(crate) async fn write_prepared(&mut self, entry: PreparedEntry) -> WalResult<WalOffset> {
+        let entry_total_bytes = entry.offset.next_offset - entry.offset.position;
         let mut payload_bytes = std::mem::take(&mut self.active_file.payload_buffer);
         let payload_len = payload_bytes.len();
         let entry_start = self
             .active_file
-            .write_entry(entry_len, &entry_header, &payload_bytes, crc)
+            .write_entry(entry.len, &entry.header, &payload_bytes, entry.crc)
             .await?;
         payload_bytes.clear();
         self.active_file.payload_buffer = payload_bytes;
@@ -657,26 +771,31 @@ impl WalWriter {
             .saturating_add(entry_total_bytes);
         self.coordinator
             .record_append(entry_end_offset, entry_total_bytes);
-        self.active_file
-            .maybe_flush(&self.coordinator.options().flush_policy, entry_total_bytes)
-            .await?;
+        if self.coordinator.options.replay.is_some() {
+            self.active_file.flush_now().await?;
+        } else {
+            self.active_file
+                .maybe_flush(&self.coordinator.options().flush_policy, entry_total_bytes)
+                .await?;
+        }
 
-        // Convert file offsets to WAL positions BEFORE rotation
-        // (rotation changes active_wal_position_start, which would corrupt the calculation)
-        let wal_position = self.coordinator.to_wal_position(entry_start);
-        let wal_next_position = self
-            .coordinator
-            .to_wal_position(entry_start.saturating_add(entry_total_bytes));
+        Ok(entry.offset)
+    }
 
+    pub(crate) async fn finish_rotation(&mut self) -> WalResult<()> {
         self.coordinator
             .maybe_rotate_after_append(&mut self.active_file)
-            .await?;
+            .await
+    }
 
-        Ok(WalOffset {
-            position: wal_position,
-            next_offset: wal_next_position,
-            sequence,
-        })
+    /// A replay store never advances a second durable cursor. The bookmark
+    /// already publishes this exact coverage with the segment; unlinking the
+    /// covered rotations may lag it across cancellation or restart.
+    pub(crate) async fn reclaim_bookmarked(&mut self, covered: u64) -> WalResult<()> {
+        debug_assert!(self.coordinator.options.replay.is_some());
+        self.coordinator.cursor_state = CursorSidecar::new(covered);
+        self.coordinator.prune_entry_boundaries(covered);
+        self.coordinator.purge_rotated_files().await
     }
 
     /// Establishes a durability barrier without finalizing the open segment.
@@ -1043,6 +1162,15 @@ impl WalCoordinator {
 
     async fn restore_cursor_offsets(&mut self, active_len: u64) -> WalResult<()> {
         let logical_end = self.to_wal_position(active_len);
+        if self
+            .options
+            .replay
+            .is_some_and(|wal| wal.accepted != logical_end)
+        {
+            return Err(WalError::InvalidConsumerCursor(
+                "WAL end differs from durable admission after recovery",
+            ));
+        }
         if self.cursor_state.wal_position > logical_end {
             // The ordinary WAL recovers a stale cursor by clamping it. Repair
             // the sidecar before any new append could be mistaken for consumed.
@@ -1406,7 +1534,11 @@ impl WalCoordinator {
             aggregate_bytes = self.aggregate_bytes,
         );
 
-        CursorSidecar::write_to(&self.sidecar_path, &self.cursor_state).await?;
+        if self.options.replay.is_none() {
+            CursorSidecar::write_to(&self.sidecar_path, &self.cursor_state).await?;
+        } else {
+            sync_parent_dir(&self.options.path).await?;
+        }
         Ok(())
     }
 
@@ -1465,7 +1597,12 @@ impl WalCoordinator {
     async fn write_cursor_sidecar(&mut self, cursor: &WalConsumerCursor) -> WalResult<()> {
         let wal_pos = cursor.safe_offset;
         self.record_wal_position(wal_pos).await?;
+        self.prune_entry_boundaries(wal_pos);
+        self.last_cursor_sequence = Some(cursor.safe_sequence);
+        self.purge_rotated_files().await
+    }
 
+    fn prune_entry_boundaries(&mut self, wal_pos: u64) {
         // Only update active_file_validated_entry_boundary if the cursor is in the active file
         let active_start = self.active_wal_position_start;
         if wal_pos > active_start {
@@ -1483,9 +1620,6 @@ impl WalCoordinator {
         } else if wal_pos == active_start {
             self.active_file_validated_entry_boundary = self.active_header_size;
         }
-
-        self.last_cursor_sequence = Some(cursor.safe_sequence);
-        self.purge_rotated_files().await
     }
 
     async fn record_wal_position(&mut self, wal_pos: u64) -> WalResult<()> {
@@ -1632,8 +1766,15 @@ fn rotated_wal_path(base_path: &Path, rotation_id: u64) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn check_wal_continuity(path: &Path, expected: u64, start: u64) -> WalResult<()> {
-    if expected != start {
+fn check_wal_continuity(
+    path: &Path,
+    expected: u64,
+    start: u64,
+    replay: Option<WalCoverage>,
+) -> WalResult<()> {
+    // A crash during unlink may leave a hole entirely within the already
+    // published prefix. No gap in the required suffix is permissible.
+    if expected != start && !replay.is_some_and(|wal| expected < start && start <= wal.covered) {
         return Err(WalError::DiscontinuousRange {
             path: path.to_owned(),
             expected,
@@ -1714,6 +1855,7 @@ impl RotatedWalFile {
                 &pair[1].path,
                 pair[0].positions.end,
                 pair[1].positions.start,
+                options.replay,
             )?;
         }
         Ok(files)
