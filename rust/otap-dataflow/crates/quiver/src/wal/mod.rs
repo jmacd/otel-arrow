@@ -148,6 +148,16 @@ pub enum WalError {
     /// File header contained unexpected bytes.
     #[error("invalid wal header: {0}")]
     InvalidHeader(&'static str),
+    /// Retained WAL files do not cover a contiguous suffix from the saved cursor.
+    #[error("noncontiguous WAL at {path}: expected position {expected}, found {found}")]
+    DiscontinuousRange {
+        /// File at the discontinuity.
+        path: std::path::PathBuf,
+        /// First required position, or exclusive end of the preceding file.
+        expected: u64,
+        /// Start position recorded in this file's header.
+        found: u64,
+    },
     /// Slot id exceeded the current bitmap encoding.
     #[error("slot id {0:?} is out of supported bitmap range (>= 64)")]
     SlotOutOfRange(SlotId),

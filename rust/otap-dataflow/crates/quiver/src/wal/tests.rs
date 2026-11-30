@@ -2410,6 +2410,17 @@ async fn wal_recovery_clamps_stale_sidecar_offset() {
     .await
     .expect("writer should recover from stale sidecar");
 
+    let tail = WalReader::open(&wal_path)
+        .expect("existing WAL")
+        .wal_position_end()
+        .expect("tail");
+    assert_eq!(
+        CursorSidecar::read_from_sync(&sidecar_path)
+            .expect("repaired cursor")
+            .wal_position,
+        tail
+    );
+
     // Writer should still be functional
     let bundle = single_slot_bundle(&descriptor, 0x02, &[4, 5, 6]);
     let offset = writer
@@ -2998,10 +3009,10 @@ async fn rotation_and_purge_counters() {
     assert_eq!(writer.rotation_count(), 5, "rotation count unchanged");
 }
 
-/// Verifies that recovery after restart with purged files correctly infers
-/// the purged cumulative offset from the cursor.
+/// Scenario: All rotations were purged and the active WAL is empty when the writer restarts.
+/// Guarantees: The next append continues from the header's absolute position without rewinding the durable cursor.
 #[tokio::test]
-async fn recovery_infers_purged_offset_from_cursor() {
+async fn recovery_preserves_offset_and_cursor_after_purge() {
     let (_dir, wal_path) = temp_wal("recovery_purged_offset.wal");
     let descriptor = logs_descriptor();
 
@@ -3059,7 +3070,170 @@ async fn recovery_infers_purged_offset_from_cursor() {
             "offset should continue from cursor: expected {}, got {}",
             final_offset.next_offset, new_offset.position
         );
+        let state = CursorSidecar::read_from_sync(&CursorSidecar::path_for(&wal_path))
+            .expect("sidecar after the new rotation");
+        assert_eq!(state.wal_position, final_offset.next_offset);
     }
+}
+
+/// Scenario: Only the first of three rotations is consumed and purged before restart.
+/// Guarantees: Retrying the saved cursor preserves the unread suffix; a new append and replay use the original coordinates.
+#[tokio::test]
+async fn partial_purge_preserves_unconsumed_rotations_across_restart() {
+    let (_dir, path) = temp_wal("partial-purge.wal");
+    let options = WalWriterOptions::new(path.clone(), [0xA1; 16], FlushPolicy::Immediate)
+        .with_rotation_target(1);
+    let bundle = single_slot_bundle(&logs_descriptor(), 1, &[10]);
+    let mut writer = WalWriter::open(options.clone()).await.expect("create");
+    let first = writer.append_bundle(&bundle).await.expect("first");
+    let second = writer.append_bundle(&bundle).await.expect("second");
+    let third = writer.append_bundle(&bundle).await.expect("third");
+    let saved = WalConsumerCursor::from_offset(&first);
+    writer.persist_cursor(&saved).await.expect("purge first");
+    drop(writer);
+
+    let mut writer = WalWriter::open(options).await.expect("reopen");
+    writer
+        .persist_cursor(&saved)
+        .await
+        .expect("retry same cursor");
+    assert_eq!(
+        writer.purge_count(),
+        0,
+        "the second rotation is still unread"
+    );
+    let fourth = writer.append_bundle(&bundle).await.expect("fourth");
+    assert_eq!(fourth.position, third.next_offset);
+    let tail: Vec<_> = MultiFileWalReader::open(&path)
+        .expect("recover rotations")
+        .iter_from(first.next_offset)
+        .expect("seek")
+        .map(|r| r.expect("read retained entry").offset)
+        .collect();
+    assert_eq!(tail, [second, third, fourth]);
+    writer
+        .persist_cursor(&WalConsumerCursor::from_offset(&second))
+        .await
+        .expect("consume second");
+    assert_eq!(
+        writer.purge_count(),
+        1,
+        "only the second rotation is newly covered"
+    );
+}
+
+/// Scenario: Rotation renamed a nonempty WAL and the process stopped before creating its successor.
+/// Guarantees: The replacement active header and its first entry start at the actual end of the retired file.
+#[tokio::test]
+async fn interrupted_rotation_restores_active_file_origin() {
+    let (_dir, path) = temp_wal("interrupted-rotation.wal");
+    let options = WalWriterOptions::new(path.clone(), [0xA2; 16], FlushPolicy::Immediate);
+    let bundle = single_slot_bundle(&logs_descriptor(), 1, &[20]);
+    let mut writer = WalWriter::open(options.clone()).await.expect("create");
+    let first = writer
+        .append_bundle(&bundle)
+        .await
+        .expect("before rotation");
+    drop(writer);
+    std::fs::rename(&path, rotated_path_for(&path, 1)).expect("interrupt after rename");
+
+    let mut writer = WalWriter::open(options).await.expect("reopen");
+    let second = writer
+        .append_bundle(&bundle)
+        .await
+        .expect("append to replacement");
+    let entries = read_all_entries(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].offset, second);
+    assert_eq!(second.position, first.next_offset);
+}
+
+/// Scenario: An unconsumed rotation is missing in the middle or at the start of the retained WAL.
+/// Guarantees: Neither a later header nor the active file authorizes skipping the gap or purging the unread suffix.
+#[tokio::test]
+async fn recovery_rejects_discontinuous_rotation_ranges() {
+    let (_dir, path) = temp_wal("missing-rotation.wal");
+    let options = WalWriterOptions::new(path.clone(), [0xA3; 16], FlushPolicy::Immediate)
+        .with_rotation_target(1)
+        .with_enforce_file_readonly(false);
+    let bundle = single_slot_bundle(&logs_descriptor(), 1, &[30]);
+    let mut writer = WalWriter::open(options.clone()).await.expect("create");
+    let first = writer.append_bundle(&bundle).await.expect("first");
+    let _ = writer.append_bundle(&bundle).await.expect("second");
+    let third = writer.append_bundle(&bundle).await.expect("third");
+    drop(writer);
+    std::fs::remove_file(rotated_path_for(&path, 2)).expect("remove middle file");
+
+    let err = WalWriter::open(options)
+        .await
+        .expect_err("cannot bridge missing interval");
+    assert!(
+        matches!(err, WalError::DiscontinuousRange { expected, found, .. }
+        if expected == first.next_offset && found == third.position)
+    );
+    assert_eq!(
+        read_all_entries(&rotated_path_for(&path, 1))[0].offset,
+        first
+    );
+    assert_eq!(
+        read_all_entries(&rotated_path_for(&path, 3))[0].offset,
+        third
+    );
+
+    std::fs::remove_file(rotated_path_for(&path, 1)).expect("remove first rotation too");
+    let err = WalWriter::open(WalWriterOptions::new(
+        path.clone(),
+        [0xA3; 16],
+        FlushPolicy::Immediate,
+    ))
+    .await
+    .expect_err("the saved cursor does not cover the missing prefix");
+    assert!(
+        matches!(err, WalError::DiscontinuousRange { expected: 0, found, .. } if found == third.position)
+    );
+    assert_eq!(
+        read_all_entries(&rotated_path_for(&path, 3))[0].offset,
+        third
+    );
+}
+
+/// Scenario: A cursor update fails just before replacing the sidecar, then the same cursor is retried.
+/// Guarantees: The WAL stays available on failure and is purged only after the retry persists its new position.
+#[tokio::test]
+async fn failed_cursor_update_is_not_cached_as_durable() {
+    let (_dir, path) = temp_wal("cursor-retry.wal");
+    let mut writer =
+        open_test_writer_with(path.clone(), [0xA4; 16], |o| o.with_rotation_target(1)).await;
+    let offset = writer
+        .append_bundle(&single_slot_bundle(&logs_descriptor(), 1, &[10]))
+        .await
+        .expect("append");
+    let cursor = WalConsumerCursor::from_offset(&offset);
+    let sidecar = CursorSidecar::path_for(&path);
+    let rotated = rotated_path_for(&path, 1);
+    writer_test_support::inject_crash(writer_test_support::CrashInjection::BeforeSidecarRename);
+    assert!(matches!(
+        writer.persist_cursor(&cursor).await,
+        Err(WalError::InjectedCrash(_))
+    ));
+    assert!(rotated.is_file());
+    assert_eq!(
+        CursorSidecar::read_from(&sidecar)
+            .await
+            .expect("old cursor")
+            .wal_position,
+        0
+    );
+
+    writer.persist_cursor(&cursor).await.expect("retry");
+    assert_eq!(
+        CursorSidecar::read_from(&sidecar)
+            .await
+            .expect("durable cursor")
+            .wal_position,
+        offset.next_offset
+    );
+    assert!(!rotated.exists());
 }
 
 /// Verifies that multiple rotation-cursor-purge cycles maintain
@@ -3574,8 +3748,10 @@ async fn multi_file_reader_fails_when_no_wal_files_exist() {
     assert!(result.is_err(), "should fail when no WAL files exist");
 }
 
+/// Scenario: The rotated WAL byte ranges are intact but their numeric filenames are out of logical order.
+/// Guarantees: Replay orders entries by absolute position and the writer continues from that same tail without reusing a filename.
 #[tokio::test]
-async fn multi_file_reader_discovers_files_in_correct_order() {
+async fn recovery_orders_rotations_by_logical_position() {
     // Test that files with out-of-order names (wal.5, wal.2, wal.8, wal.1) are
     // read in the correct order based on wal_position_start, not filename.
     let (_dir, wal_path) = temp_wal("order_test.wal");
@@ -3636,4 +3812,17 @@ async fn multi_file_reader_discovers_files_in_correct_order() {
             entries[i - 1].offset.position
         );
     }
+
+    let tail = entries.last().expect("last rotated entry");
+    let mut writer = open_test_writer_with(wal_path.clone(), [0xB1; 16], |opts| {
+        opts.with_rotation_target(1).with_max_rotated_files(10)
+    })
+    .await;
+    let next = writer
+        .append_bundle(&single_slot_bundle(&descriptor, 4, &[4]))
+        .await
+        .expect("append");
+    assert_eq!(next.position, tail.next_offset);
+    assert_eq!(next.sequence, tail.sequence + 1);
+    assert!(rotated_path_for(&wal_path, 21).is_file());
 }

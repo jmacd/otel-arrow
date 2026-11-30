@@ -104,8 +104,16 @@ WAL entries belonging to:
   `wal_position_start` records the WAL stream position at the start of this
   file; on rotation the new file's header captures the previous file's
   `wal_position_end` so that positions remain stable even after older rotated
-  files are purged. We
-  treat operational knobs such as `segment.target_size`, flush cadence, or
+  files are purged. On restart the writer restores each surviving rotation's
+  absolute end from its header and data length. It checks that adjacent ranges
+  meet before accepting appends or purging anything; gaps in numeric filename
+  suffixes alone do not indicate missing bytes. If rotation was interrupted
+  after the rename, the replacement active file starts at the last rotated
+  file's end. An unread prefix missing between the saved cursor and the
+  first surviving file also stops startup. Disk accounting counts only files
+  still present. A failed cursor write leaves the previous position in force;
+  retry must persist the cursor before it can release a rotated file.
+  We treat operational knobs such as `segment.target_size`, flush cadence, or
   retention caps as *out of scope* for the hash so mundane tuning never
   invalidates an otherwise healthy WAL. On replay a hash mismatch is treated the
   same as an unknown format version: Quiver refuses to ingest the WAL and asks

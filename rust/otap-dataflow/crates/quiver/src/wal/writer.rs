@@ -90,14 +90,14 @@
 //!
 //! 1. Read `quiver.wal.cursor` sidecar -> recover `wal_position`.
 //! 2. Scan for rotated files (`wal.N`) and rebuild the `rotated_files` queue
-//!    with WAL positions, sorted by rotation id (oldest first).
+//!    with WAL positions, ordered by the ranges recorded in their headers.
 //! 3. Convert `wal_position` -> per-file offset inside the active WAL.
 //! 4. Detect the highest sequence number across all files; resume from
 //!    `highest + 1`.
 //! 5. Position the file cursor at EOF and accept new appends.
 //!
-//! If the sidecar is missing or corrupt, we fall back to starting from offset
-//! zero and scanning all entries.
+//! A missing or corrupt sidecar falls back to offset zero only if the
+//! retained files still cover the beginning of the stream.
 //!
 //! ## Testing hooks
 //!
@@ -127,7 +127,7 @@ use crate::record_bundle::{PayloadRef, RecordBundle, SlotId};
 
 use super::cursor_sidecar::CursorSidecar;
 use super::header::{WAL_HEADER_MIN_LEN, WalHeader};
-use super::reader::WalReader;
+use super::reader::{WalReader, discover_rotated_wal_files};
 use super::{
     ENTRY_HEADER_LEN, ENTRY_TYPE_RECORD_BUNDLE, MAX_ROTATION_TARGET_BYTES, WalConsumerCursor,
     WalError, WalResult,
@@ -411,8 +411,7 @@ struct WalCoordinator {
     /// WAL stream position at the start of the active file.
     /// Initialized from the active file's header `wal_position_start` at startup,
     /// and updated on each rotation to match the new active file's start position.
-    /// Used as a fallback in `active_wal_position_start()` when no rotated files exist.
-    wal_position_start: u64,
+    active_wal_position_start: u64,
     /// Next rotation id to use when rotating (initialized to max existing + 1).
     next_rotation_id: u64,
     /// Header size of the active WAL file in bytes.
@@ -452,10 +451,15 @@ pub(crate) struct WalOffset {
 
 impl WalWriter {
     pub async fn open(options: WalWriterOptions) -> WalResult<Self> {
+        options.validate()?;
         if let Some(parent) = options.path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        let rotations = RotatedWalFile::load(&options).await?;
+        let rotated_end = rotations.back().map(|f| f.positions.end);
+        let sidecar_path = CursorSidecar::path_for(&options.path);
+        let cursor_state = load_cursor_state(&sidecar_path).await?;
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -468,11 +472,10 @@ impl WalWriter {
         let is_new_file = metadata.len() == 0;
 
         // Read or create header, extracting wal_position_start and header_size
-        let (active_wal_start, active_header_size) = if is_new_file {
-            let header = WalHeader::new(options.segment_cfg_hash);
-            header.write_to(&mut file).await?;
-            file.flush().await?;
-            (0, header.encoded_len()) // New file starts at WAL position 0
+        let header = if is_new_file {
+            // A crash during rotation can leave the old file renamed but the
+            // replacement missing or empty. Its origin is the retained tail.
+            WalHeader::with_base_offset(options.segment_cfg_hash, rotated_end.unwrap_or(0))
         } else if metadata.len() < WAL_HEADER_MIN_LEN as u64 {
             otel_error!(
                 "quiver.wal.init",
@@ -501,13 +504,34 @@ impl WalWriter {
                     found: header.segment_cfg_hash,
                 });
             }
-            (header.wal_position_start, header.encoded_len())
+            if let Some(end) = rotated_end {
+                check_wal_continuity(&options.path, end, header.wal_position_start)?;
+            }
+            header
         };
 
-        options.validate()?;
-
-        let sidecar_path = CursorSidecar::path_for(&options.path);
-        let cursor_state = load_cursor_state(&sidecar_path).await?;
+        let (first_path, retained_start) = rotations
+            .front()
+            .map_or((options.path.as_path(), header.wal_position_start), |f| {
+                (f.path.as_path(), f.positions.start)
+            });
+        if cursor_state.wal_position < retained_start {
+            return Err(WalError::DiscontinuousRange {
+                path: first_path.to_owned(),
+                expected: cursor_state.wal_position,
+                found: retained_start,
+            });
+        }
+        if is_new_file {
+            if cursor_state.wal_position > header.wal_position_start {
+                return Err(WalError::InvalidConsumerCursor(
+                    "missing active WAL data before the saved cursor",
+                ));
+            }
+            header.write_to(&mut file).await?;
+            file.sync_all().await?;
+            sync_parent_dir(&options.path).await?;
+        }
         let buffer_decay_rate = options.buffer_decay_rate;
 
         // Create coordinator first to scan for valid entries
@@ -515,10 +539,10 @@ impl WalWriter {
             options,
             sidecar_path,
             cursor_state,
-            active_header_size,
-            active_wal_start,
+            header.encoded_len(),
+            header.wal_position_start,
+            rotations,
         );
-        coordinator.reload_rotated_files(metadata.len()).await?;
 
         // Scan to find the last valid entry and truncate any trailing garbage
         let (next_sequence, valid_offset) = coordinator.detect_next_sequence().await?;
@@ -534,7 +558,9 @@ impl WalWriter {
         let _ = file.seek(SeekFrom::Start(valid_offset)).await?;
 
         let active_file = ActiveWalFile::new(file, valid_offset, buffer_decay_rate);
-        coordinator.restore_cursor_offsets(active_file.len());
+        coordinator
+            .restore_cursor_offsets(active_file.len())
+            .await?;
         coordinator.recalculate_aggregate_bytes(active_file.len());
 
         // Record existing WAL bytes in the shared disk budget (if provided)
@@ -979,24 +1005,29 @@ struct ScanResult {
 }
 
 impl WalCoordinator {
-    const fn new(
+    fn new(
         options: WalWriterOptions,
         sidecar_path: PathBuf,
         cursor_state: CursorSidecar,
         active_header_size: u64,
         active_wal_start: u64,
+        rotated_files: VecDeque<RotatedWalFile>,
     ) -> Self {
+        let next_rotation_id = rotated_files
+            .iter()
+            .map(|f| f.rotation_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         Self {
             options,
             sidecar_path,
             cursor_state,
             aggregate_bytes: active_header_size,
             cumulative_bytes_written: 0,
-            rotated_files: VecDeque::new(),
-            // The active file's header tells us the WAL position at the start
-            // of this file, which represents data from prior rotated files.
-            wal_position_start: active_wal_start,
-            next_rotation_id: 1,
+            rotated_files,
+            active_wal_position_start: active_wal_start,
+            next_rotation_id,
             active_header_size,
             active_file_validated_entry_boundary: active_header_size,
             entry_boundaries: Vec::new(),
@@ -1006,41 +1037,30 @@ impl WalCoordinator {
         }
     }
 
-    /// Returns the WAL stream position at the start of the active file.
-    /// This is the sum of data bytes from all rotated files (including purged ones).
-    fn active_wal_position_start(&self) -> u64 {
-        self.rotated_files
-            .back()
-            .map_or(self.wal_position_start, |f| f.wal_position_end)
-    }
-
     const fn options(&self) -> &WalWriterOptions {
         &self.options
     }
 
-    fn restore_cursor_offsets(&mut self, active_len: u64) {
-        let active_data = active_len.saturating_sub(self.active_header_size);
-
-        // Get the WAL position at the end of rotated files
-        let rotated_end = self.rotated_files.back().map_or(0, |f| f.wal_position_end);
-
-        // Total logical bytes currently on disk (rotated + active data)
-        let total_on_disk = rotated_end.saturating_add(active_data);
-
-        // Handle cursor position beyond what's on disk
-        if self.cursor_state.wal_position > total_on_disk {
-            // The cursor claims more data was consumed than currently exists.
-            // This means the cursor is stale (from before a crash, data never written).
-            // Since wal_position_start is correctly initialized from the
-            // active file's header, we only need to handle stale
-            // cursors by clamping to actual data.
-            self.cursor_state.wal_position = total_on_disk;
+    async fn restore_cursor_offsets(&mut self, active_len: u64) -> WalResult<()> {
+        let logical_end = self.to_wal_position(active_len);
+        if self.cursor_state.wal_position > logical_end {
+            // The ordinary WAL recovers a stale cursor by clamping it. Repair
+            // the sidecar before any new append could be mistaken for consumed.
+            otel_warn!(
+                "quiver.wal.cursor.load",
+                cursor_position = self.cursor_state.wal_position,
+                wal_end = logical_end,
+                reason = "clamped",
+                message = "repairing stale cursor beyond the WAL end",
+            );
+            self.record_wal_position(logical_end).await?;
         }
 
         // Initialize validated boundary to match the cursor position in the active file,
         // so entry boundary scanning can start from there.
         self.active_file_validated_entry_boundary =
             self.to_file_offset(self.cursor_state.wal_position, active_len);
+        Ok(())
     }
 
     fn record_append(&mut self, entry_end_offset: u64, entry_total_bytes: u64) {
@@ -1173,12 +1193,12 @@ impl WalCoordinator {
 
     fn to_wal_position(&self, file_offset: u64) -> u64 {
         let data_offset = file_offset.saturating_sub(self.active_header_size);
-        self.active_wal_position_start().saturating_add(data_offset)
+        self.active_wal_position_start.saturating_add(data_offset)
     }
 
     fn to_file_offset(&self, wal_position: u64, active_len: u64) -> u64 {
         let active_data_len = active_len.saturating_sub(self.active_header_size);
-        let active_start = self.active_wal_position_start();
+        let active_start = self.active_wal_position_start;
 
         if wal_position <= active_start {
             return self.active_header_size;
@@ -1266,8 +1286,13 @@ impl WalCoordinator {
             return Ok((seq.wrapping_add(1), scan.last_valid_offset));
         }
 
-        // Active file is empty - check the most recent rotated file (highest rotation_id)
-        if let Some(most_recent) = self.rotated_files.iter().max_by_key(|f| f.rotation_id) {
+        // The last nonempty rotated range precedes this empty active file.
+        if let Some(most_recent) = self
+            .rotated_files
+            .iter()
+            .rev()
+            .find(|f| !f.positions.is_empty())
+        {
             let rotated_scan = self.scan_file_for_entries(&most_recent.path)?;
             if let Some(s) = rotated_scan.last_sequence {
                 return Ok((s.wrapping_add(1), scan.last_valid_offset));
@@ -1276,45 +1301,6 @@ impl WalCoordinator {
 
         // No entries anywhere - start at sequence 0
         Ok((0, scan.last_valid_offset))
-    }
-
-    async fn reload_rotated_files(&mut self, active_len: u64) -> WalResult<()> {
-        let discovered = discover_rotated_wal_files(&self.options.path)?;
-        if discovered.is_empty() {
-            self.aggregate_bytes = active_len;
-            self.rotated_files.clear();
-            self.next_rotation_id = 1;
-            return Ok(());
-        }
-
-        // Files are returned sorted oldest-to-newest by rotation_id
-        let mut files = VecDeque::with_capacity(discovered.len());
-        let mut aggregate = active_len;
-        let mut wal_position = 0u64;
-        let mut max_rotation_id = 0u64;
-
-        for (rotation_id, len) in &discovered {
-            let path = rotated_wal_path(&self.options.path, *rotation_id);
-            // Read header to get actual header size for this file
-            let mut file = File::open(&path).await?;
-            let header_size = WalHeader::read_header_size(&mut file).await? as u64;
-
-            aggregate = aggregate.saturating_add(*len);
-            let data_bytes = len.saturating_sub(header_size);
-            wal_position = wal_position.saturating_add(data_bytes);
-            files.push_back(RotatedWalFile {
-                path,
-                rotation_id: *rotation_id,
-                file_bytes: *len,
-                wal_position_end: wal_position,
-            });
-            max_rotation_id = max_rotation_id.max(*rotation_id);
-        }
-
-        self.rotated_files = files;
-        self.aggregate_bytes = aggregate;
-        self.next_rotation_id = max_rotation_id.saturating_add(1);
-        Ok(())
     }
 
     async fn maybe_rotate_after_append(
@@ -1381,19 +1367,19 @@ impl WalCoordinator {
         sync_parent_dir(&self.options.path).await?;
 
         let data_bytes = old_len.saturating_sub(self.active_header_size);
-        let new_wal_position_end = self.active_wal_position_start().saturating_add(data_bytes);
+        let new_wal_position_end = self.active_wal_position_start.saturating_add(data_bytes);
         self.rotated_files.push_back(RotatedWalFile {
             path: new_rotated_path,
             rotation_id,
             file_bytes: old_len,
-            wal_position_end: new_wal_position_end,
+            positions: self.active_wal_position_start..new_wal_position_end,
         });
         self.aggregate_bytes = self.aggregate_bytes.saturating_add(old_len);
 
         // New file's start position is the end of the last rotated file.
         // Update wal_position_start to match the new active file's header.
         let new_wal_start = new_wal_position_end;
-        self.wal_position_start = new_wal_start;
+        self.active_wal_position_start = new_wal_start;
         let mut file = reopen_wal_file(
             &self.options.path,
             self.options.segment_cfg_hash,
@@ -1450,7 +1436,7 @@ impl WalCoordinator {
             return Err(WalError::InvalidConsumerCursor("safe offset regressed"));
         }
 
-        let active_start = self.active_wal_position_start();
+        let active_start = self.active_wal_position_start;
 
         // If cursor is before or at the start of the active file, it's in a rotated file.
         // We trust that entry boundaries were validated when that file was active.
@@ -1481,7 +1467,7 @@ impl WalCoordinator {
         self.record_wal_position(wal_pos).await?;
 
         // Only update active_file_validated_entry_boundary if the cursor is in the active file
-        let active_start = self.active_wal_position_start();
+        let active_start = self.active_wal_position_start;
         if wal_pos > active_start {
             let data_within_active = wal_pos.saturating_sub(active_start);
             let file_offset = self.active_header_size.saturating_add(data_within_active);
@@ -1506,13 +1492,15 @@ impl WalCoordinator {
         if self.cursor_state.wal_position == wal_pos && self.sidecar_path.exists() {
             return Ok(());
         }
-        self.cursor_state.wal_position = wal_pos;
-        CursorSidecar::write_to(&self.sidecar_path, &self.cursor_state).await
+        let next = CursorSidecar::new(wal_pos);
+        CursorSidecar::write_to(&self.sidecar_path, &next).await?;
+        self.cursor_state = next;
+        Ok(())
     }
 
     async fn purge_rotated_files(&mut self) -> WalResult<()> {
         while let Some(front) = self.rotated_files.front() {
-            if front.wal_position_end <= self.cursor_state.wal_position {
+            if front.positions.end <= self.cursor_state.wal_position {
                 // On non-Unix platforms, read-only files cannot be deleted directly.
                 // Only attempt to clear the read-only flag when we actually set it
                 // during rotation; otherwise we may hit errors on filesystems that
@@ -1609,10 +1597,12 @@ async fn sync_file_data(file: &File) -> WalResult<()> {
 pub(super) async fn sync_parent_dir(path: &Path) -> WalResult<()> {
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent() {
-            let dir = File::open(parent).await?;
-            dir.sync_all().await?;
-        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = File::open(parent).await?;
+        dir.sync_all().await?;
     }
     #[cfg(not(unix))]
     let _ = path; // silence unused warning
@@ -1642,54 +1632,15 @@ fn rotated_wal_path(base_path: &Path, rotation_id: u64) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Discovers rotated WAL files by scanning the directory for files matching
-/// `<base>.N` pattern. Returns a list of (rotation_id, file_size) tuples
-/// sorted by rotation_id (oldest first).
-fn discover_rotated_wal_files(base_path: &Path) -> WalResult<Vec<(u64, u64)>> {
-    let parent = base_path.parent().ok_or_else(|| {
-        WalError::Io(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "WAL path has no parent directory",
-        ))
-    })?;
-    let base_name = base_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            WalError::Io(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "WAL path has invalid filename",
-            ))
-        })?;
-
-    let prefix = format!("{base_name}.");
-    let mut discovered = Vec::new();
-
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(discovered),
-        Err(err) => return Err(WalError::Io(err)),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        let Some(suffix) = name_str.strip_prefix(&prefix) else {
-            continue;
-        };
-        let Ok(rotation_id) = suffix.parse::<u64>() else {
-            continue;
-        };
-        let metadata = entry.metadata()?;
-        discovered.push((rotation_id, metadata.len()));
+fn check_wal_continuity(path: &Path, expected: u64, start: u64) -> WalResult<()> {
+    if expected != start {
+        return Err(WalError::DiscontinuousRange {
+            path: path.to_owned(),
+            expected,
+            found: start,
+        });
     }
-
-    // Sort by rotation_id (oldest first)
-    discovered.sort_by_key(|(id, _)| *id);
-    Ok(discovered)
+    Ok(())
 }
 
 async fn reopen_wal_file(
@@ -1707,6 +1658,9 @@ async fn reopen_wal_file(
     WalHeader::with_base_offset(segment_hash, wal_position_start)
         .write_to(&mut file)
         .await?;
+    // The next cursor publication can release the last rotated file. Make
+    // the replacement header durable first; the sidecar sync covers its name.
+    file.sync_all().await?;
     Ok(file)
 }
 
@@ -1719,12 +1673,52 @@ struct RotatedWalFile {
     /// Monotonic rotation id for this file (extracted from the suffix, e.g., wal.5 has id=5).
     rotation_id: u64,
     file_bytes: u64,
-    /// WAL stream position at the *end* of this file. When `wal_position >= wal_position_end`
-    /// the file is fully consumed and can be deleted.
-    wal_position_end: u64,
+    /// Absolute, header-exclusive data range; a cursor at `end` covers the file.
+    positions: std::ops::Range<u64>,
 }
 
 impl RotatedWalFile {
+    async fn load(options: &WalWriterOptions) -> WalResult<VecDeque<Self>> {
+        let discovered = discover_rotated_wal_files(&options.path)?;
+        let mut files = VecDeque::with_capacity(discovered.len());
+        for (rotation_id, path) in discovered {
+            let mut file = File::open(&path).await?;
+            let header = WalHeader::read_from(&mut file).await?;
+            if header.segment_cfg_hash != options.segment_cfg_hash {
+                return Err(WalError::SegmentConfigMismatch {
+                    expected: options.segment_cfg_hash,
+                    found: header.segment_cfg_hash,
+                });
+            }
+            let file_bytes = file.metadata().await?.len();
+            let data_bytes = file_bytes
+                .checked_sub(header.encoded_len())
+                .ok_or(WalError::InvalidHeader("rotated file shorter than header"))?;
+            let wal_position_end = header
+                .wal_position_start
+                .checked_add(data_bytes)
+                .ok_or(WalError::InvalidHeader("rotated WAL end overflows"))?;
+            files.push_back(Self {
+                path,
+                rotation_id,
+                file_bytes,
+                positions: header.wal_position_start..wal_position_end,
+            });
+        }
+        let ordered = files.make_contiguous();
+        ordered.sort_unstable_by_key(|file| {
+            (file.positions.start, file.positions.end, file.rotation_id)
+        });
+        for pair in ordered.windows(2) {
+            check_wal_continuity(
+                &pair[1].path,
+                pair[0].positions.end,
+                pair[1].positions.start,
+            )?;
+        }
+        Ok(files)
+    }
+
     const fn total_bytes(&self) -> u64 {
         self.file_bytes
     }

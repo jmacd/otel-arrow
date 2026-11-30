@@ -831,7 +831,8 @@ impl MultiFileWalReader {
     /// Returns the end position of the WAL stream (exclusive).
     ///
     /// This is the position where the next entry would be written.
-    /// If the WAL is empty (header only), this returns 0.
+    /// A header-only WAL ends at its recorded start position, which may be
+    /// nonzero after rotation.
     pub fn wal_end_position(&self) -> u64 {
         self.files.last().map(|f| f.wal_position_end).unwrap_or(0)
     }
@@ -860,7 +861,7 @@ impl MultiFileWalReader {
 /// Discovers rotated WAL files by scanning the directory for files matching
 /// `<base>.N` pattern. Returns a list of (rotation_id, path) tuples
 /// sorted by rotation_id (oldest first).
-fn discover_rotated_wal_files(base_path: &Path) -> WalResult<Vec<(u64, PathBuf)>> {
+pub(super) fn discover_rotated_wal_files(base_path: &Path) -> WalResult<Vec<(u64, PathBuf)>> {
     let parent = match base_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

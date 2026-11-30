@@ -68,7 +68,10 @@ bookmark or cursor implementation.
    a loss. Below the bookmark floor the ordinary policy, including any
    declared losses, still applies. Prove a partial file was never published
    before removing it; charge bytes until physical reclamation.
-3. A bookmark pins the segment, not the WAL forever. Sync the complete
+3. A bookmark pins the segment, not the WAL forever. Quiver's ordinary WAL
+   now restores absolute byte ranges after older rotations have been purged;
+   this preserves the coordinate needed to identify an unfinalized tail.
+   For bookmarked WAL stores, still to be implemented: sync the complete
    segment, its directory entry and its verified coverage before persisting
    a truncation cursor and purging rotated WAL. Replay the accepted,
    unfinalized tail regardless of age. Do not treat a scan error as empty,
