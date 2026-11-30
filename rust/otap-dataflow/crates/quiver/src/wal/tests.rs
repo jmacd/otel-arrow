@@ -3236,6 +3236,82 @@ async fn failed_cursor_update_is_not_cached_as_durable() {
     assert!(!rotated.exists());
 }
 
+/// Scenario: Three bundles in an explicit group cross the WAL rotation target on their first frame.
+/// Guarantees: One data sync covers all frames; replay reads contiguous sequence numbers, byte positions, and original values.
+#[tokio::test]
+async fn group_shares_one_sync_and_keeps_independent_frames() {
+    let (_dir, path) = temp_wal("group.wal");
+    let mut options = WalWriterOptions::new(path.clone(), [23; 16], FlushPolicy::Immediate)
+        .with_rotation_target(1);
+    options.replay = Some(super::WalCoverage::default());
+    let mut writer = WalWriter::open(options).await.expect("open");
+    let descriptor = logs_descriptor();
+    let bundles = [31, 7, 29].map(|v| single_slot_bundle(&descriptor, 1, &[v]));
+    let group = writer
+        .prepare_group(&bundles, 1024 * 1024)
+        .await
+        .expect("prepare");
+    let range = group.start..group.last.next_offset;
+    writer_test_support::reset_flush_notifications();
+    writer
+        .write_prepared(group)
+        .await
+        .expect("write all frames");
+    assert_eq!(
+        writer.rotation_count(),
+        0,
+        "rotation must wait for acceptance"
+    );
+    writer
+        .finish_rotation()
+        .await
+        .expect("rotate the complete group");
+    assert_eq!(writer.rotation_count(), 1);
+    assert_eq!(
+        writer_test_support::take_sync_data_count(),
+        1,
+        "one data sync, including rotation"
+    );
+    let entries: Vec<_> = MultiFileWalReader::open(&path)
+        .expect("reader")
+        .required_tail(range.start, range.end)
+        .expect("receipt range")
+        .collect::<Result<_, _>>()
+        .expect("valid frames");
+    assert_eq!(entries.len(), bundles.len());
+    let mut next = range.start;
+    for (i, (entry, bundle)) in entries.iter().zip(&bundles).enumerate() {
+        assert_eq!(entry.offset.position, next);
+        assert_eq!(entry.sequence, i as u64);
+        assert_eq!(read_batch(&entry.slots[0].payload), bundle.slots[0].batch);
+        next = entry.next_offset;
+    }
+    assert_eq!(next, range.end);
+}
+
+/// Scenario: A WAL group fits its byte limit except for the final byte of the last frame.
+/// Guarantees: Preparation rejects the complete group without consuming bytes or sequence numbers; the exact-size retry fits.
+#[tokio::test]
+async fn group_byte_limit_counts_all_frame_overhead() {
+    let (_dir, path) = temp_wal("group-limit.wal");
+    let mut writer = open_test_writer(path.clone(), [24; 16]).await;
+    let bundles = [1, 2].map(|v| single_slot_bundle(&logs_descriptor(), 3, &[v]));
+    let group = writer
+        .prepare_group(&bundles, 1024 * 1024)
+        .await
+        .expect("measure frames");
+    let bytes = (group.last.next_offset - group.start) as usize;
+    assert!(writer.prepare_group(&bundles, bytes - 1).await.is_err());
+    assert!(read_all_entries(&path).is_empty());
+    let group = writer
+        .prepare_group(&bundles, bytes)
+        .await
+        .expect("retry from original position");
+    assert_eq!((group.start, group.last.sequence), (0, 1));
+    writer.write_prepared(group).await.expect("write retry");
+    assert_eq!(read_all_entries(&path).len(), 2);
+}
+
 /// Scenario: A durable bookmark requires the last frame, but that frame is missing or fails its CRC.
 /// Guarantees: Writable recovery fails without treating the required bytes as a discardable partial append.
 #[tokio::test]

@@ -46,10 +46,14 @@ provision a replacement for lost state as part of ordinary startup.
    durability barrier][wal]. An ambiguous receipt requires recovery, not an
    optimistic ACK. A retry of unkeyed input has no deduplication guarantee.
 
-Quiver's bookmarked WAL now supplies the single-bundle version of that
-barrier: `ingest` returns success after syncing the frame and persisting its
-accepted byte end. Integrator ordinals and batching several admissions under
-one sync are still separate work.
+Quiver's bookmarked WAL supplies the storage barrier. Submit a ready group
+via [`ingest_group`][group]; acknowledge it only when the call returns its
+byte-range receipt. One WAL data sync and one acceptance update cover the
+whole group. Rotation happens afterward. Each bundle is still a separate
+input, and assigning integrator ordinals remains the integrator's job.
+`ingest` supplies the same guarantee for one bundle.
+
+[group]: ../../crates/quiver/README.md#retain-finalized-segments-for-replay
 
 At B, the same admission operation covers a complete child commit's identity,
 digest, coverage and public contributions together. The durable raw record is

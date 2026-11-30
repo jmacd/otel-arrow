@@ -359,6 +359,9 @@ impl std::fmt::Debug for QuiverEngine {
 }
 
 impl QuiverEngine {
+    /// Maximum number of independent bundles in one explicit WAL group admission.
+    pub const MAX_INGEST_GROUP_BUNDLES: usize = 256;
+
     /// Creates a builder for constructing a `QuiverEngine`.
     ///
     /// This provides a cleaner interface with sensible defaults
@@ -863,11 +866,14 @@ impl QuiverEngine {
         self.metrics.record_ingest_attempt();
         if let Some(bookmark) = &self.segment_store.replay {
             if self.config.durability == DurabilityMode::Wal {
-                return self.ingest_bookmarked_wal(bundle, bookmark).await;
+                return self
+                    .ingest_bookmarked_wal(std::slice::from_ref(bundle), bookmark)
+                    .await
+                    .map(|_| ());
             }
             bookmark.check_writable()?;
         }
-        self.check_ingest_capacity()?;
+        self.check_ingest_capacity(0)?;
 
         // Step 1: Append to WAL for durability (if enabled)
         // WAL bytes are tracked in the shared disk budget by the WalWriter/WalCoordinator.
@@ -891,18 +897,61 @@ impl QuiverEngine {
             .await
     }
 
-    fn check_ingest_capacity(&self) -> Result<()> {
-        if !self.budget.is_over_soft_cap() {
+    /// Durably admit one caller-supplied group to a bookmarked WAL. The
+    /// receipt is its absolute WAL byte range `[start, end)` in this store
+    /// incarnation, not a segment number or a deduplication key. Every input
+    /// remains an independently readable bundle in the original order.
+    ///
+    /// Submit one to [`Self::MAX_INGEST_GROUP_BUNDLES`] bundles. For multiple
+    /// bundles the framed byte limit is the segment target size or 256 MiB,
+    /// whichever is smaller, and their Arrow buffers must fit the segment
+    /// target. There is no timer or implicit waiting for peers.
+    /// A singleton retains the ordinary `ingest` limit.
+    ///
+    /// # Errors
+    ///
+    /// Requires WAL mode and a replay bookmark. The group must fit the
+    /// configured storage budgets. After cancellation or an I/O failure the
+    /// caller may not know the outcome; recovery admits all or none.
+    pub async fn ingest_group<B: RecordBundle>(
+        &self,
+        bundles: &[B],
+    ) -> Result<std::ops::Range<u64>> {
+        self.metrics.record_ingest_attempt();
+        let bookmark = self
+            .segment_store
+            .replay
+            .as_ref()
+            .filter(|_| self.config.durability == DurabilityMode::Wal)
+            .ok_or_else(|| {
+                QuiverError::invalid_config("group admission requires a bookmarked WAL store")
+            })?;
+        if bundles.is_empty() || bundles.len() > Self::MAX_INGEST_GROUP_BUNDLES {
+            return Err(QuiverError::invalid_config(format!(
+                "WAL admission group must contain 1 to {} bundles",
+                Self::MAX_INGEST_GROUP_BUNDLES
+            )));
+        }
+        self.ingest_bookmarked_wal(bundles, bookmark).await
+    }
+
+    fn check_ingest_capacity(&self, required: u64) -> Result<()> {
+        let fits = || self.budget.used().saturating_add(required) <= self.budget.soft_cap();
+        if fits() {
             return Ok(());
+        }
+        if required > self.budget.soft_cap() {
+            return Err(QuiverError::invalid_config(
+                "WAL admission group exceeds the disk budget",
+            ));
         }
         let _ = self
             .cleanup_completed_segments()
             .map_err(|e| SegmentError::io(&self.config.data_dir, std::io::Error::other(e)))?;
         if self.budget.policy() == RetentionPolicy::DropOldest {
-            while self.budget.is_over_soft_cap() && self.force_drop_oldest_pending_segments() != 0 {
-            }
+            while !fits() && self.force_drop_oldest_pending_segments() != 0 {}
         }
-        if self.budget.is_over_soft_cap() {
+        if !fits() {
             return Err(QuiverError::StorageAtCapacity {
                 available: self.budget.soft_cap_headroom(),
                 soft_cap: self.budget.soft_cap(),
@@ -928,19 +977,21 @@ impl QuiverEngine {
         bundle: &B,
         cursor: Option<WalConsumerCursor>,
     ) -> Result<()> {
-        if self.buffer_bundle(bundle, cursor)? {
+        if self.buffer_group(std::slice::from_ref(bundle), cursor)? {
             self.finalize_segment_impl().await?;
         }
         Ok(())
     }
 
-    fn buffer_bundle<B: RecordBundle>(
+    fn buffer_group<B: RecordBundle>(
         &self,
-        bundle: &B,
+        bundles: &[B],
         cursor: Option<WalConsumerCursor>,
     ) -> Result<bool> {
         let mut segment = self.open_segment.lock();
-        let _manifest_entry = segment.append(bundle)?;
+        for bundle in bundles {
+            let _ = segment.append(bundle)?;
+        }
         if let Some(c) = cursor {
             *self.segment_cursor.lock() = c;
         }
@@ -967,16 +1018,38 @@ impl QuiverEngine {
 
     async fn ingest_bookmarked_wal<B: RecordBundle>(
         &self,
-        bundle: &B,
+        bundles: &[B],
         bookmark: &Arc<ReplayBookmark>,
-    ) -> Result<()> {
+    ) -> Result<std::ops::Range<u64>> {
+        let target = self.config.segment.target_size_bytes.get();
+        let byte_limit = if bundles.len() == 1 {
+            usize::MAX
+        } else {
+            target.min(crate::wal::MAX_ROTATION_TARGET_BYTES) as usize
+        };
         let mut retried = false;
         loop {
             let permit = bookmark.lock_update().await?;
-            self.check_ingest_capacity()?;
+            if bundles.len() == 1 {
+                self.check_ingest_capacity(0)?;
+            } else if !self.open_segment.lock().can_append_group(bundles, target)? {
+                drop(permit);
+                self.finalize_segment_impl().await?;
+                continue;
+            }
             let mut writer = Arc::clone(&self.wal_writer).lock_owned().await;
-            let entry = match writer.prepare_entry(bundle) {
-                Ok(entry) => entry,
+            let prepared = writer
+                .prepare_group(bundles, byte_limit)
+                .await
+                .map_err(QuiverError::from)
+                .and_then(|group| {
+                    if bundles.len() > 1 {
+                        self.check_ingest_capacity(group.disk_growth)?;
+                    }
+                    Ok(group)
+                });
+            let group = match prepared {
+                Ok(group) => group,
                 Err(e) if e.is_at_capacity() && !retried => {
                     drop(writer);
                     drop(permit);
@@ -984,34 +1057,36 @@ impl QuiverEngine {
                     retried = true;
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             };
-            let cursor = WalConsumerCursor::from_offset(&entry.offset);
+            let range = group.start..group.last.next_offset;
+            let cursor = WalConsumerCursor::from_offset(&group.last);
             let admission = bookmark.begin_admission(permit);
-            let should_finalize = self.buffer_bundle(bundle, Some(cursor))?;
+            let should_finalize = self.buffer_group(bundles, Some(cursor))?;
             // Only one transaction owns the update permit. No borrowed input
             // crosses the task boundary: IPC bytes are already in the writer.
-            let bytes = tokio::spawn(async move {
-                let offset = writer.write_prepared(entry).await?;
+            let (start, end) = (range.start, range.end);
+            tokio::spawn(async move {
+                writer.write_prepared(group).await?;
                 let admission = tokio::task::spawn_blocking(move || -> Result<_> {
-                    admission.accept(offset.position, offset.next_offset)?;
+                    admission.accept(start, end)?;
                     Ok(admission)
                 })
                 .await
                 .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))??;
                 writer.finish_rotation().await?;
                 admission.finish();
-                Ok::<_, QuiverError>(offset.next_offset - offset.position)
+                Ok::<_, QuiverError>(())
             })
             .await
             .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))??;
             let _ = self
                 .cumulative_wal_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
+                .fetch_add(end - start, Ordering::Relaxed);
             if should_finalize {
                 self.finalize_segment_impl().await?;
             }
-            return Ok(());
+            return Ok(range);
         }
     }
 
@@ -5969,8 +6044,8 @@ mod tests {
         }
     }
 
-    /// Scenario: An append synced its WAL frame but could not publish the acceptance record.
-    /// Guarantees: The live store refuses further writes; restart trims the speculative frame and retains the preceding accepted frame.
+    /// Scenario: A group synced both WAL frames but could not publish their single acceptance record.
+    /// Guarantees: The live store refuses further writes; restart trims the entire speculative group while retaining preceding admissions.
     #[tokio::test]
     #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
     async fn failed_wal_admission_never_leaks_into_replayed_segment() {
@@ -5999,7 +6074,8 @@ mod tests {
         let length = fs::metadata(&path).expect("WAL").len();
         let temp = root.join("quiver.replay").join("bookmark.tmp");
         fs::create_dir(&temp).expect("block metadata replacement");
-        assert!(engine.ingest(&DummyBundle::with_rows(8)).await.is_err());
+        let speculative = [DummyBundle::with_rows(8), DummyBundle::with_rows(2)];
+        assert!(engine.ingest_group(&speculative).await.is_err());
         assert!(
             fs::metadata(&path)
                 .expect("WAL with speculative frame")
@@ -6047,8 +6123,8 @@ mod tests {
         );
     }
 
-    /// Scenario: The caller drops an ingest future after it has handed the bundle to the WAL admission worker.
-    /// Guarantees: A concurrent flush waits for admission and recovery sees exactly one complete segment.
+    /// Scenario: The caller drops an ingest_group future after handing both bundles to the WAL worker.
+    /// Guarantees: A concurrent flush waits for the entire admission and recovery sees both bundles exactly once.
     #[tokio::test]
     #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
     async fn cancelled_wait_does_not_cancel_wal_admission() {
@@ -6063,8 +6139,8 @@ mod tests {
             .await
             .expect("create");
         {
-            let bundle = DummyBundle::with_rows(3);
-            let mut ingest = std::pin::pin!(engine.ingest(&bundle));
+            let bundles = [DummyBundle::with_rows(3), DummyBundle::with_rows(5)];
+            let mut ingest = std::pin::pin!(engine.ingest_group(&bundles));
             // On the current-thread runtime the first poll can enqueue the
             // admission worker, but cannot run it before yielding.
             poll_fn(|cx| {
@@ -6072,7 +6148,7 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
-            assert_eq!(engine.open_segment.lock().bundle_count(), 1);
+            assert_eq!(engine.open_segment.lock().bundle_count(), 2);
         }
         engine
             .flush()
@@ -6089,10 +6165,137 @@ mod tests {
             engine
                 .segment_store()
                 .bundle_count(SegmentSeq::new(0))
-                .expect("finalized bundle"),
-            1
+                .expect("finalized group"),
+            2
         );
         assert_eq!(engine.segment_store().segment_count(), 1);
+    }
+
+    /// Scenario: A group contains conflicting schemas or a duplicate slot, and valid groups are admitted before restart.
+    /// Guarantees: Validation leaves no partial group or receipt gap; the store stays writable and replays accepted bundles in order.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn group_receipts_cover_only_accepted_bundles() {
+        use crate::subscriber::BundleIndex;
+        let parent = tempdir().expect("store parent");
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .expect("config");
+        let builder = || QuiverEngine::builder(config.clone());
+        let engine = builder()
+            .create_replay_bookmark("owner", 24)
+            .build()
+            .await
+            .expect("create");
+        let mut conflict = DummyBundle::new();
+        conflict.batch = arrow_array::RecordBatch::new_empty(Arc::new(Schema::empty()));
+        assert!(matches!(
+            engine
+                .ingest_group(&[DummyBundle::with_rows(4), conflict])
+                .await,
+            Err(QuiverError::Segment {
+                source: SegmentError::InvalidFormat { .. }
+            })
+        ));
+        let first = engine
+            .ingest_group(&[DummyBundle::with_rows(3), DummyBundle::with_rows(7)])
+            .await
+            .expect("first group");
+        let mut bad = DummyBundle::with_rows(8);
+        bad.descriptor.slots.push(bad.descriptor.slots[0].clone());
+        assert!(
+            engine
+                .ingest_group(&[DummyBundle::with_rows(4), bad])
+                .await
+                .is_err()
+        );
+        assert!(engine.ingest_group::<DummyBundle>(&[]).await.is_err());
+        let second = engine
+            .ingest_group(&[DummyBundle::with_rows(2), DummyBundle::with_rows(5)])
+            .await
+            .expect("second group");
+        assert_eq!((first.start, first.end), (0, second.start));
+        assert!(second.end > second.start);
+        drop(engine);
+
+        let engine = builder()
+            .resume_replay_bookmark("owner", 24)
+            .build()
+            .await
+            .expect("recover");
+        engine.flush().await.expect("publish recovered groups");
+        let store = engine.segment_store();
+        let seq = SegmentSeq::new(0);
+        assert_eq!(store.bundle_count(seq).expect("bundle count"), 4);
+        for (i, n) in [3, 7, 2, 5].into_iter().enumerate() {
+            let recovered = store
+                .read_bundle(BundleRef::new(seq, BundleIndex::new(i as u32)))
+                .expect("read bundle");
+            assert_eq!(
+                recovered.payload(SlotId::new(0)),
+                Some(&DummyBundle::with_rows(n).batch)
+            );
+        }
+        let next = engine
+            .ingest_group(&[DummyBundle::with_rows(1)])
+            .await
+            .expect("continue after restart");
+        assert_eq!(next.start, second.end);
+    }
+
+    /// Scenario: The shared budget has room for both frames in a group but not the new WAL header required by rotation.
+    /// Guarantees: Rotation charges the actual growth; insufficient headroom backpressures the whole group until a gapless retry fits.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn group_budget_includes_rotation_header() {
+        let parent = tempdir().expect("store parent");
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .wal(WalConfig {
+                rotation_target_bytes: NonZeroU64::MIN,
+                ..Default::default()
+            })
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .expect("config");
+        let path = wal_path(&config);
+        let budget = Arc::new(DiskBudget::new(1 << 20, 0, RetentionPolicy::Backpressure));
+        let engine = QuiverEngine::builder(config)
+            .with_budget(Arc::clone(&budget))
+            .create_replay_bookmark("owner", 25)
+            .build()
+            .await
+            .expect("create");
+        let group = [DummyBundle::with_rows(2), DummyBundle::with_rows(5)];
+        let initial = budget.used();
+        let first = engine.ingest_group(&group).await.expect("admit and rotate");
+        let frames = first.end - first.start;
+        let header = fs::metadata(path).expect("replacement WAL").len();
+        assert_eq!(budget.used() - initial, frames + header);
+        engine.flush().await.expect("cover first group");
+        let other_usage = budget.soft_cap_headroom() - frames;
+        budget.add(other_usage);
+        assert!(
+            engine
+                .ingest_group(&group)
+                .await
+                .expect_err("needs header")
+                .is_at_capacity()
+        );
+        budget.remove(other_usage);
+        let retry = engine
+            .ingest_group(&group)
+            .await
+            .expect("freed shared budget");
+        assert_eq!(retry, first.end..first.end + frames);
     }
 
     /// Scenario: A numeric segment path cannot be read as a regular file during startup.

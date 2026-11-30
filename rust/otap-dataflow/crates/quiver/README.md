@@ -142,12 +142,26 @@ data remains, intake applies backpressure. Treat any failed durable update
 as a reason to reopen before writing again.
 
 In `SegmentOnly` mode only successfully finalized segments are durable. In a
-bookmarked `Wal` store, each successful `ingest` also synchronizes the WAL
-bundle and records its accepted byte end. This costs a WAL sync and an atomic
-bookmark update per admitted bundle, irrespective of `wal.flush_interval`.
-Batch observations into bundles to amortize the cost. An interrupted or
-failed call may already have crossed the admission barrier; callers still
-need application-level IDs to deduplicate retries.
+bookmarked `Wal` store, `ingest` synchronizes one bundle and durably records
+its accepted byte end before returning success. If several bundles are ready,
+call `engine.ingest_group(&bundles).await` to share **one WAL data sync and
+one atomic acceptance update**. Each bundle keeps its own sequence, checksum,
+and replay order; neither the WAL nor the bookmark format changes. The
+receipt is the group's absolute `[start, end)` byte range in this store
+incarnation. Admission is atomic; the receipt does not specify how replay
+will divide bundles into segments.
+
+Groups are caller-supplied (1 to 256 bundles), with no queue or timer.
+For a multi-bundle group, its framed WAL size must fit the smaller of the
+segment target and 256 MiB, and its accounted Arrow buffers must fit the
+segment target. The store checks capacity for the entire group, including
+any rotation, before admission. Oversize groups must be split by the caller;
+a single bundle retains its existing `ingest` limits. These barriers apply
+irrespective of `wal.flush_interval`.
+
+On restart, either the whole group is accepted or none of it is. A caller
+that did not receive the receipt cannot infer which happened; use
+application-level IDs to deduplicate retries.
 
 Publishing a segment atomically records the WAL byte end it covers along
 with its segment sequence. On resume, Quiver verifies and replays only the

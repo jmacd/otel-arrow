@@ -110,7 +110,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, SeekFrom};
+use std::io::{self, ErrorKind, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -119,7 +119,6 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use arrow_ipc::writer::StreamWriter;
-use crc32fast::Hasher;
 
 use super::WalCoverage;
 use crate::budget::DiskBudget;
@@ -372,22 +371,15 @@ struct ActiveWalFile {
     /// synchronous flush in `Drop` (where we convert to std::fs::File).
     /// Always `Some` during normal operation; only `None` transiently.
     file: Option<File>,
-    /// Scratch buffer used to serialize slot payloads before writing.
-    payload_buffer: Vec<u8>,
-    /// Scratch buffer for building complete WAL entries before writing.
-    /// This allows a single write syscall per entry instead of multiple small writes.
-    entry_buffer: Vec<u8>,
-    /// Rolling high-water mark for payload buffer size (bytes).
+    /// Reused staging area for complete frames. IPC is serialized directly
+    /// behind its frame header rather than copied into another write buffer.
+    frames: Vec<u8>,
+    /// Rolling high-water mark for the frame buffer size (bytes).
     ///
     /// Tracks typical peak usage over recent appends. Used to decide when
     /// shrinking is safe (capacity significantly exceeds high-water) without
     /// thrashing after one-off large bundles. Decays slowly each append.
-    payload_high_water: usize,
-    /// Rolling high-water mark for entry buffer size (bytes).
-    ///
-    /// Same adaptive sizing logic as `payload_high_water`, applied to the
-    /// entry serialization buffer to prevent unbounded growth.
-    entry_high_water: usize,
+    frame_high_water: usize,
     /// Decay rate for the high-water mark (numerator, denominator).
     buffer_decay_rate: (usize, usize),
     /// Timestamp of the most recent flush.
@@ -454,11 +446,38 @@ pub(crate) struct WalOffset {
     pub sequence: u64,
 }
 
-pub(crate) struct PreparedEntry {
-    header: [u8; ENTRY_HEADER_LEN],
-    len: u32,
-    crc: u32,
-    pub(crate) offset: WalOffset,
+pub(crate) struct PreparedGroup {
+    pub(crate) start: u64,
+    pub(crate) last: WalOffset,
+    pub(crate) disk_growth: u64,
+}
+
+// Limit the destination during IPC encoding, not after a large allocation.
+struct CappedBuffer<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for CappedBuffer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::new(
+                ErrorKind::FileTooLarge,
+                "encoded WAL frame or admission group exceeds its byte limit",
+            ));
+        }
+        if self.bytes.len() + buf.len() > self.bytes.capacity()
+            && self.bytes.capacity().saturating_mul(2) > self.limit
+        {
+            self.bytes.reserve_exact(self.limit - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl WalWriter {
@@ -592,7 +611,7 @@ impl WalWriter {
                 Ok(())
             })
             .await
-            .map_err(std::io::Error::other)??;
+            .map_err(io::Error::other)??;
             let accepted_len = wal
                 .accepted
                 .checked_sub(header.wal_position_start)
@@ -669,117 +688,103 @@ impl WalWriter {
     /// internal counters so the next call knows when to flush, rotate, or apply
     /// global caps.
     pub async fn append_bundle<B: RecordBundle>(&mut self, bundle: &B) -> WalResult<WalOffset> {
-        let entry = self.prepare_entry(bundle)?;
-        let offset = self.write_prepared(entry).await?;
+        let group = self
+            .prepare_group(std::slice::from_ref(bundle), usize::MAX)
+            .await?;
+        let offset = group.last;
+        self.write_prepared(group).await?;
         self.finish_rotation().await?;
         Ok(offset)
     }
 
     /// Serialize and check capacity while the caller owns the writer. No I/O
     /// or mutation of WAL positions occurs until `write_prepared`.
-    pub(crate) fn prepare_entry<B: RecordBundle>(
+    pub(crate) async fn prepare_group<B: RecordBundle>(
         &mut self,
-        bundle: &B,
-    ) -> WalResult<PreparedEntry> {
-        let descriptor = bundle.descriptor();
-        let ingestion_time = bundle.ingestion_time();
-        let ingestion_ts_nanos = system_time_to_nanos(ingestion_time)?;
-
-        self.active_file.payload_buffer.clear();
-
-        let sequence = self.next_sequence;
-
-        let mut slot_bitmap = 0u64;
-
-        // Single pass: validate slots and write directly to payload_buffer.
-        // The buffer is reused across calls, so after a few appends it stabilizes
-        // at a capacity that fits typical bundles without reallocation.
-        for slot in &descriptor.slots {
-            let slot_index = slot.id.0 as usize;
-            if slot_index >= 64 {
-                return Err(WalError::SlotOutOfRange(slot.id));
+        bundles: &[B],
+        byte_limit: usize,
+    ) -> WalResult<PreparedGroup> {
+        let start = self.coordinator.to_wal_position(self.active_file.len());
+        let frames = &mut self.active_file.frames;
+        frames.clear();
+        let mut last = None;
+        let mut position = start;
+        let mut turn_start = 0;
+        for (i, bundle) in bundles.iter().enumerate() {
+            // A group holds the admission gate, but need not monopolize the
+            // pipeline core while encoding successive Arrow bundles.
+            if i != 0 && (i.is_multiple_of(16) || frames.len() - turn_start >= 1024 * 1024) {
+                tokio::task::yield_now().await;
+                turn_start = frames.len();
             }
-            if let Some(payload) = bundle.payload(slot.id) {
-                if slot_bitmap & (1u64 << slot_index) != 0 {
-                    return Err(WalError::InvalidEntry("duplicate populated slot"));
-                }
-                slot_bitmap |= 1u64 << slot_index;
-                self.encode_slot_into_buffer(slot.id, payload)?;
-            }
-        }
-
-        let mut entry_header = [0u8; ENTRY_HEADER_LEN];
-        let mut cursor = 0;
-        entry_header[cursor] = ENTRY_TYPE_RECORD_BUNDLE;
-        cursor += 1;
-        entry_header[cursor..cursor + 8].copy_from_slice(&ingestion_ts_nanos.to_le_bytes());
-        cursor += 8;
-        entry_header[cursor..cursor + 8].copy_from_slice(&sequence.to_le_bytes());
-        cursor += 8;
-        entry_header[cursor..cursor + 8].copy_from_slice(&slot_bitmap.to_le_bytes());
-
-        let entry_body_len = ENTRY_HEADER_LEN + self.active_file.payload_buffer.len();
-        if entry_body_len > MAX_ROTATION_TARGET_BYTES as usize {
-            return Err(WalError::EntryTooLarge(entry_body_len));
-        }
-        let entry_len =
-            u32::try_from(entry_body_len).map_err(|_| WalError::EntryTooLarge(entry_body_len))?;
-
-        let mut hasher = Hasher::new();
-        hasher.update(&entry_header);
-        hasher.update(&self.active_file.payload_buffer);
-        let crc = hasher.finalize();
-
-        let entry_total_bytes = 4u64 + u64::from(entry_len) + 4;
-        self.coordinator
-            .preflight_append(&self.active_file, entry_total_bytes)?;
-
-        let position = self.coordinator.to_wal_position(self.active_file.len());
-        let next_offset = position
-            .checked_add(entry_total_bytes)
-            .ok_or(WalError::InvalidEntry("WAL position overflow"))?;
-        Ok(PreparedEntry {
-            header: entry_header,
-            len: entry_len,
-            crc,
-            offset: WalOffset {
+            let sequence = self.next_sequence.wrapping_add(i as u64);
+            Self::encode_frame(frames, byte_limit, sequence, bundle)?;
+            let next_offset = start
+                .checked_add(frames.len() as u64)
+                .ok_or(WalError::InvalidEntry("WAL position overflow"))?;
+            last = Some(WalOffset {
                 position,
                 next_offset,
                 sequence,
-            },
+            });
+            position = next_offset;
+        }
+        let last = last.ok_or(WalError::InvalidEntry("empty WAL group"))?;
+        let frame_bytes = last.next_offset - start;
+        if bundles.len() > 1 {
+            let header = WalHeader::new(self.coordinator.options.segment_cfg_hash).encoded_len();
+            let extra_header = if frame_bytes > self.coordinator.options.rotation_target_bytes {
+                header
+            } else {
+                0
+            };
+            if frame_bytes.saturating_add(header + extra_header)
+                > self.coordinator.options.max_wal_size
+            {
+                return Err(WalError::InvalidConfig(
+                    "admission group cannot fit even in an empty WAL",
+                ));
+            }
+        }
+        let disk_growth = self
+            .coordinator
+            .preflight_append(&self.active_file, frame_bytes)?;
+        Ok(PreparedGroup {
+            start,
+            last,
+            disk_growth,
         })
     }
 
-    pub(crate) async fn write_prepared(&mut self, entry: PreparedEntry) -> WalResult<WalOffset> {
-        let entry_total_bytes = entry.offset.next_offset - entry.offset.position;
-        let mut payload_bytes = std::mem::take(&mut self.active_file.payload_buffer);
-        let payload_len = payload_bytes.len();
-        let entry_start = self
-            .active_file
-            .write_entry(entry.len, &entry.header, &payload_bytes, entry.crc)
+    pub(crate) async fn write_prepared(&mut self, group: PreparedGroup) -> WalResult<()> {
+        let active = &mut self.active_file;
+        active
+            .file
+            .as_mut()
+            .ok_or(WalError::InternalError("file handle unavailable"))?
+            .write_all(&active.frames)
             .await?;
-        payload_bytes.clear();
-        self.active_file.payload_buffer = payload_bytes;
-        self.active_file.maybe_shrink_payload_buffer(payload_len);
-
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-
-        let entry_end_offset = entry_start.saturating_add(entry_total_bytes);
-        self.active_file.current_len = self
-            .active_file
-            .current_len
-            .saturating_add(entry_total_bytes);
-        self.coordinator
-            .record_append(entry_end_offset, entry_total_bytes);
+        let mut remaining = active.frames.as_slice();
+        while !remaining.is_empty() {
+            let body =
+                u32::from_le_bytes(remaining[..4].try_into().expect("prepared frame length"));
+            let size = u64::from(body) + 8;
+            active.current_len += size;
+            self.coordinator.record_append(active.current_len, size);
+            remaining = &remaining[size as usize..];
+        }
+        self.next_sequence = group.last.sequence.wrapping_add(1);
+        let size = active.frames.len();
+        active.frames.clear();
+        active.maybe_shrink_frame_buffer(size);
         if self.coordinator.options.replay.is_some() {
-            self.active_file.flush_now().await?;
+            active.flush_now().await?;
         } else {
-            self.active_file
-                .maybe_flush(&self.coordinator.options().flush_policy, entry_total_bytes)
+            active
+                .maybe_flush(&self.coordinator.options().flush_policy, size as u64)
                 .await?;
         }
-
-        Ok(entry.offset)
+        Ok(())
     }
 
     pub(crate) async fn finish_rotation(&mut self) -> WalResult<()> {
@@ -834,49 +839,81 @@ impl WalWriter {
         self.coordinator.cumulative_bytes_written
     }
 
-    /// Encodes a slot directly into `payload_buffer`, avoiding intermediate allocations.
-    ///
-    /// Writes the slot header (id, fingerprint, row_count, payload_len) followed by
-    /// the Arrow IPC-encoded payload bytes. The payload is written directly to the
-    /// buffer, and the length is patched in afterwards.
-    fn encode_slot_into_buffer(
-        &mut self,
+    fn encode_frame<B: RecordBundle>(
+        frames: &mut Vec<u8>,
+        limit: usize,
+        sequence: u64,
+        bundle: &B,
+    ) -> WalResult<()> {
+        let start = frames.len();
+        let limit = limit.min(start.saturating_add(MAX_ROTATION_TARGET_BYTES as usize + 8));
+        if limit.saturating_sub(start) < ENTRY_HEADER_LEN + 8 {
+            return Err(WalError::InvalidEntry("WAL group byte limit exceeded"));
+        }
+        let mut frame = CappedBuffer {
+            bytes: frames,
+            limit,
+        };
+        frame.write_all(&[0; 4])?; // frame length
+        let body = start + 4;
+        frame.write_all(&[ENTRY_TYPE_RECORD_BUNDLE])?;
+        frame.write_all(&system_time_to_nanos(bundle.ingestion_time())?.to_le_bytes())?;
+        frame.write_all(&sequence.to_le_bytes())?;
+        let bitmap_pos = frame.bytes.len();
+        frame.write_all(&[0; 8])?;
+        let mut bitmap = 0u64;
+        let slots = &bundle.descriptor().slots;
+        if slots.len() > u64::BITS as usize {
+            return Err(WalError::InvalidEntry(
+                "bundle exceeds WAL slot count limit",
+            ));
+        }
+        for slot in slots {
+            let bit = 1u64
+                .checked_shl(u32::from(slot.id.0))
+                .ok_or(WalError::SlotOutOfRange(slot.id))?;
+            if let Some(payload) = bundle.payload(slot.id) {
+                if bitmap & bit != 0 {
+                    return Err(WalError::InvalidEntry("duplicate populated slot"));
+                }
+                bitmap |= bit;
+                Self::encode_slot(&mut frame, slot.id, payload)?;
+            }
+        }
+        let len = (frame.bytes.len() - body) as u32; // frame fits in the reader's 256 MiB limit
+        frame.bytes[start..body].copy_from_slice(&len.to_le_bytes());
+        frame.bytes[bitmap_pos..bitmap_pos + 8].copy_from_slice(&bitmap.to_le_bytes());
+        frame.write_all(&crc32fast::hash(&frame.bytes[body..]).to_le_bytes())?;
+        Ok(())
+    }
+
+    fn encode_slot(
+        frame: &mut CappedBuffer<'_>,
         slot_id: SlotId,
         payload: PayloadRef<'_>,
     ) -> WalResult<()> {
         let row_count = u32::try_from(payload.batch.num_rows())
             .map_err(|_| WalError::RowCountOverflow(payload.batch.num_rows()))?;
 
-        // Write slot header with placeholder for payload_len
-        self.active_file
-            .payload_buffer
-            .extend_from_slice(&slot_id.0.to_le_bytes());
-        self.active_file
-            .payload_buffer
-            .extend_from_slice(&payload.schema_fingerprint);
-        self.active_file
-            .payload_buffer
-            .extend_from_slice(&row_count.to_le_bytes());
-        let payload_len_offset = self.active_file.payload_buffer.len();
-        self.active_file
-            .payload_buffer
-            .extend_from_slice(&0u32.to_le_bytes()); // placeholder
-
-        // Encode Arrow IPC directly into buffer
-        let payload_start = self.active_file.payload_buffer.len();
+        frame.write_all(&slot_id.0.to_le_bytes())?;
+        frame.write_all(&payload.schema_fingerprint)?;
+        frame.write_all(&row_count.to_le_bytes())?;
+        let payload_len_offset = frame.bytes.len();
+        frame.write_all(&[0; 4])?;
+        let payload_start = frame.bytes.len();
         {
             let schema = payload.batch.schema();
-            let mut writer = StreamWriter::try_new(&mut self.active_file.payload_buffer, &schema)
-                .map_err(WalError::Arrow)?;
+            let mut writer =
+                StreamWriter::try_new(&mut *frame, &schema).map_err(WalError::Arrow)?;
             writer.write(payload.batch).map_err(WalError::Arrow)?;
             writer.finish().map_err(WalError::Arrow)?;
         }
-        let payload_len = self.active_file.payload_buffer.len() - payload_start;
+        let payload_len = frame.bytes.len() - payload_start;
 
         // Patch the payload length
         let payload_len_u32 =
             u32::try_from(payload_len).map_err(|_| WalError::PayloadTooLarge(payload_len))?;
-        self.active_file.payload_buffer[payload_len_offset..payload_len_offset + 4]
+        frame.bytes[payload_len_offset..payload_len_offset + 4]
             .copy_from_slice(&payload_len_u32.to_le_bytes());
 
         Ok(())
@@ -887,10 +924,8 @@ impl ActiveWalFile {
     fn new(file: File, current_len: u64, buffer_decay_rate: (usize, usize)) -> Self {
         Self {
             file: Some(file),
-            payload_buffer: Vec::new(),
-            entry_buffer: Vec::new(),
-            payload_high_water: 0,
-            entry_high_water: 0,
+            frames: Vec::new(),
+            frame_high_water: 0,
             buffer_decay_rate,
             last_flush: Instant::now(),
             unflushed_bytes: 0,
@@ -931,81 +966,6 @@ impl ActiveWalFile {
         self.current_len = new_len;
         self.last_flush = Instant::now();
         self.unflushed_bytes = 0;
-    }
-
-    /// Writes a complete WAL entry to disk and returns the starting byte offset.
-    ///
-    /// Entry layout:
-    /// ```text
-    /// +----------+--------------+-----------------+----------+
-    /// | u32 len  | entry header |  payload bytes  | u32 crc  |
-    /// +----------+--------------+-----------------+----------+
-    /// ```
-    ///
-    /// Builds the complete entry in `entry_buffer` and writes with a single syscall.
-    /// The buffer is reused across calls with adaptive shrinking to balance memory
-    /// usage against reallocation overhead.
-    async fn write_entry(
-        &mut self,
-        entry_len: u32,
-        entry_header: &[u8; ENTRY_HEADER_LEN],
-        payload: &[u8],
-        crc: u32,
-    ) -> WalResult<u64> {
-        // Record entry start position before writing
-        let entry_start = self.current_len;
-
-        // Calculate total entry size: 4 (len) + header + payload + 4 (crc)
-        let total_size = 4 + ENTRY_HEADER_LEN + payload.len() + 4;
-
-        // Reuse the buffer: clear sets len=0 but preserves capacity.
-        // Only reserve additional capacity if needed (reserve is a no-op if
-        // capacity is already sufficient).
-        self.entry_buffer.clear();
-        self.entry_buffer.reserve(total_size);
-
-        // Build complete entry
-        self.entry_buffer
-            .extend_from_slice(&entry_len.to_le_bytes());
-        self.entry_buffer.extend_from_slice(entry_header);
-        self.entry_buffer.extend_from_slice(payload);
-        self.entry_buffer.extend_from_slice(&crc.to_le_bytes());
-
-        // Single write syscall for the complete entry
-        // Note: we access file.as_mut() directly here to avoid borrow checker issues
-        // with self.entry_buffer being borrowed.
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(WalError::InternalError("file handle unavailable"))?;
-        file.write_all(&self.entry_buffer).await?;
-
-        // Adaptive shrinking: keep buffer sized appropriately for typical usage
-        self.maybe_shrink_entry_buffer(total_size);
-
-        Ok(entry_start)
-    }
-
-    /// Updates the high-water mark and potentially shrinks the entry buffer.
-    ///
-    /// Uses the same adaptive algorithm as `maybe_shrink_payload_buffer`.
-    fn maybe_shrink_entry_buffer(&mut self, used_len: usize) {
-        // Update high-water with current usage
-        self.entry_high_water = self.entry_high_water.max(used_len);
-
-        // Apply decay so high-water adapts to reduced usage
-        let (numerator, denominator) = self.buffer_decay_rate;
-        self.entry_high_water = self.entry_high_water.saturating_mul(numerator) / denominator;
-
-        let capacity = self.entry_buffer.capacity();
-        let target = self.entry_high_water.saturating_add(SHRINK_HEADROOM);
-
-        // Only shrink if:
-        // - Capacity significantly exceeds the target (2x headroom)
-        // - Buffer is large enough to bother (> SHRINK_THRESHOLD)
-        if capacity > target.saturating_mul(2) && capacity > SHRINK_THRESHOLD {
-            self.entry_buffer.shrink_to(target);
-        }
     }
 
     async fn maybe_flush(&mut self, policy: &FlushPolicy, bytes_written: u64) -> WalResult<()> {
@@ -1085,7 +1045,7 @@ impl ActiveWalFile {
 
     /// Updates the high-water mark and potentially shrinks the payload buffer.
     ///
-    /// Call this after writing an entry (when `payload_buffer` has been cleared).
+    /// Call this after writing and clearing the frame buffer.
     /// The algorithm:
     /// 1. Update high-water to max(high_water, used_len)
     /// 2. Apply decay: high_water = high_water * numerator / denominator
@@ -1093,22 +1053,22 @@ impl ActiveWalFile {
     ///
     /// The decay ensures we eventually reclaim memory if usage drops permanently.
     /// The 2x threshold and headroom prevent thrashing on minor fluctuations.
-    fn maybe_shrink_payload_buffer(&mut self, used_len: usize) {
+    fn maybe_shrink_frame_buffer(&mut self, used_len: usize) {
         // Update high-water with current usage
-        self.payload_high_water = self.payload_high_water.max(used_len);
+        self.frame_high_water = self.frame_high_water.max(used_len);
 
         // Apply decay so high-water adapts to reduced usage
         let (numerator, denominator) = self.buffer_decay_rate;
-        self.payload_high_water = self.payload_high_water.saturating_mul(numerator) / denominator;
+        self.frame_high_water = self.frame_high_water.saturating_mul(numerator) / denominator;
 
-        let capacity = self.payload_buffer.capacity();
-        let target = self.payload_high_water.saturating_add(SHRINK_HEADROOM);
+        let capacity = self.frames.capacity();
+        let target = self.frame_high_water.saturating_add(SHRINK_HEADROOM);
 
         // Only shrink if:
         // - Capacity significantly exceeds the target (2x headroom)
         // - Buffer is large enough to bother (> SHRINK_THRESHOLD)
         if capacity > target.saturating_mul(2) && capacity > SHRINK_THRESHOLD {
-            self.payload_buffer.shrink_to(target);
+            self.frames.shrink_to(target);
         }
     }
 }
@@ -1228,7 +1188,7 @@ impl WalCoordinator {
         &mut self,
         active_file: &ActiveWalFile,
         entry_total_bytes: u64,
-    ) -> WalResult<()> {
+    ) -> WalResult<u64> {
         let will_rotate = active_file
             .len()
             .saturating_add(entry_total_bytes)
@@ -1275,7 +1235,7 @@ impl WalCoordinator {
         // This simpler approach avoids potential deadlocks from WAL trying to
         // trigger cleanup while holding locks.
 
-        Ok(())
+        Ok(projected - self.aggregate_bytes)
     }
 
     /// Validates that `target` is a valid entry boundary in the active WAL file.
@@ -1457,7 +1417,9 @@ impl WalCoordinator {
             ));
         }
 
-        active_file.flush_now().await?;
+        if active_file.unflushed_bytes != 0 {
+            active_file.flush_now().await?;
+        }
         let old_len = active_file.len();
         if old_len <= self.active_header_size {
             return Ok(());
@@ -1521,6 +1483,9 @@ impl WalCoordinator {
         self.active_header_size = new_header_size;
         active_file.replace_file(file, new_header_size);
         self.aggregate_bytes = self.aggregate_bytes.saturating_add(active_file.len());
+        if let Some(budget) = &self.options.budget {
+            budget.add(new_header_size);
+        }
         self.active_file_validated_entry_boundary = new_header_size;
         // Clear entry boundaries index - new file has no entries yet
         self.entry_boundaries.clear();
@@ -1872,7 +1837,7 @@ pub(super) mod test_support {
 
     thread_local! {
         static DROP_FLUSH_NOTIFIED: Cell<bool> = const { Cell::new(false) };
-        static SYNC_DATA_NOTIFIED: Cell<bool> = const { Cell::new(false) };
+        static SYNC_DATA_COUNT: Cell<usize> = const { Cell::new(0) };
         static NEXT_CRASH: Cell<Option<CrashInjection>> = const { Cell::new(None) };
     }
 
@@ -1895,20 +1860,20 @@ pub(super) mod test_support {
 
     pub fn reset_flush_notifications() {
         DROP_FLUSH_NOTIFIED.with(|cell| cell.set(false));
-        SYNC_DATA_NOTIFIED.with(|cell| cell.set(false));
+        SYNC_DATA_COUNT.set(0);
         NEXT_CRASH.with(|cell| cell.set(None));
     }
 
     pub fn record_sync_data() {
-        SYNC_DATA_NOTIFIED.with(|cell| cell.set(true));
+        SYNC_DATA_COUNT.set(SYNC_DATA_COUNT.get() + 1);
     }
 
     pub fn take_sync_data_notification() -> bool {
-        SYNC_DATA_NOTIFIED.with(|cell| {
-            let notified = cell.get();
-            cell.set(false);
-            notified
-        })
+        take_sync_data_count() != 0
+    }
+
+    pub fn take_sync_data_count() -> usize {
+        SYNC_DATA_COUNT.replace(0)
     }
 
     pub fn inject_crash(point: CrashInjection) {
@@ -1930,6 +1895,6 @@ pub(super) mod test_support {
     ///
     /// Used to test shrinking behavior.
     pub fn get_payload_buffer_capacity(writer: &super::WalWriter) -> usize {
-        writer.active_file.payload_buffer.capacity()
+        writer.active_file.frames.capacity()
     }
 }

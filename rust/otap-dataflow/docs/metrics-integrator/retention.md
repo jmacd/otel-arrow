@@ -16,9 +16,11 @@ ACK ahead; the owner may still read those bundles by reference. Reopening
 verifies every segment in the required suffix, including the last one.
 In WAL mode the same record carries the accepted WAL end and the end
 already covered by finalized segments. A successful `ingest` is a durable
-bundle admission; restart rebuilds the unfinalized tail without duplicating
-finalized data. Source-level deduplication, integrator input ordinals,
-group sync across bundles and retirement of multiple owners are separate work.
+bundle admission. `ingest_group` makes one such decision for a slice of
+bundles. Restart rebuilds the accepted tail without duplicating finalized
+data or accepting just the first frames of a speculative group. Source-level
+deduplication, integrator input ordinals and retirement of multiple owners
+are separate work.
 
 ## One atomic registry primitive
 
@@ -76,8 +78,8 @@ bookmark or cursor implementation.
    A bookmarked WAL store synchronizes the segment and its directory entry,
    then publishes the segment end and covered WAL position together. Only
    then may rotation cleanup reclaim covered files. Admission records the
-   accepted end after syncing the frame and before rotation; an interrupted
-   admission can therefore leave speculative bytes only in the active file.
+   accepted end after syncing all frames in a group and before rotation. An
+   interrupted admission can leave speculative bytes only in the active file.
    Validate the entire required tail before trimming, deleting an unpublished
    segment or running expiry. Do not infer the accepted cut from file size
    or replay the finalized prefix when cleanup lags publication.

@@ -118,6 +118,60 @@ impl OpenSegment {
         self.streams.values().map(|acc| acc.buffer_size()).sum()
     }
 
+    /// Validate a multi-frame WAL admission before staging any member. A
+    /// segment limit can be retried after finalization; a schema conflict
+    /// inside the group cannot. WAL frames have at most one chunk per slot.
+    pub(crate) fn can_append_group<B: RecordBundle>(
+        &self,
+        bundles: &[B],
+        target_bytes: u64,
+    ) -> Result<bool, SegmentError> {
+        let mut new_streams = HashMap::<StreamKey, SchemaRef>::new();
+        let mut group_bytes = 0u64;
+        for bundle in bundles {
+            let slots = &bundle.descriptor().slots;
+            if slots.len() > MAX_SLOTS_PER_BUNDLE {
+                return Err(SegmentError::InvalidFormat {
+                    message: format!("bundle exceeds {MAX_SLOTS_PER_BUNDLE} slots"),
+                });
+            }
+            for slot in slots {
+                let Some(payload) = bundle.payload(slot.id) else {
+                    continue;
+                };
+                group_bytes =
+                    group_bytes.saturating_add(payload.batch.get_array_memory_size() as u64);
+                if group_bytes > target_bytes {
+                    return Err(SegmentError::InvalidFormat {
+                        message: "WAL admission group's Arrow buffers exceed segment target size"
+                            .into(),
+                    });
+                }
+                let key = (slot.id, payload.schema_fingerprint);
+                let expected = match self.streams.get(&key) {
+                    Some(stream) => stream.schema(),
+                    None => new_streams
+                        .entry(key)
+                        .or_insert_with(|| payload.batch.schema()),
+                };
+                if expected.as_ref() != payload.batch.schema_ref().as_ref() {
+                    return Err(SegmentError::InvalidFormat {
+                        message: format!(
+                            "conflicting schemas for slot {} and fingerprint {:?}",
+                            slot.id.raw(),
+                            key.1
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(
+            (self.estimated_size_bytes() as u64).saturating_add(group_bytes) <= target_bytes
+                && self.manifest.len().saturating_add(bundles.len()) <= MAX_BUNDLES_PER_SEGMENT
+                && self.streams.len().saturating_add(new_streams.len()) <= MAX_STREAMS_PER_SEGMENT,
+        )
+    }
+
     /// Appends a `RecordBundle` to this open segment.
     ///
     /// Each populated slot in the bundle is routed to the appropriate stream
