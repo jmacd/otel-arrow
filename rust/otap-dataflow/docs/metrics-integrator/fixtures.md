@@ -17,6 +17,16 @@ and rejections as well as values. Match integer totals and bucket counts
 exactly; declare tolerances for floating reductions. Row order is immaterial.
 Use observable barriers to drive the [examples](examples.md).
 
+The [first executable oracle][counter-oracle] covers the fixed integer
+counter rule for whole-pane contributions. It accepts logical observations
+after ingress, without starting a pipeline. In two consecutive minutes, two
+senders contribute a combined 7 and then 2: the delta reader sees **7, 2**,
+the cumulative reader **7, 9**, and reading the first seal again still gives
+7. Its mixed-temporality case exercises the resolver examples below. Window
+splitting, durability and transport are later fixtures.
+
+[counter-oracle]: ../../crates/core-nodes/tests/metrics_integrator_reference.rs
+
 ## Edge count
 
 On a DogStatsD v1.1 UDP listener send `requests:3:4|c|#service:api` inside
