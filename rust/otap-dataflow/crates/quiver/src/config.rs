@@ -322,6 +322,7 @@ pub struct RetentionConfig {
     ///
     /// When set, segments older than this duration are automatically deleted
     /// during maintenance, regardless of whether subscribers have consumed them.
+    /// An explicit replay bookmark protects its suffix even from expiry.
     /// When `None` (the default), segments are retained indefinitely until
     /// consumed by all subscribers or evicted by size-based retention.
     pub max_age: Option<Duration>,

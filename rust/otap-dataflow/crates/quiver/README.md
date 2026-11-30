@@ -13,6 +13,7 @@ telemetry pipelines. See `ARCHITECTURE.md` for design details.
 - **Segment Storage**: Immutable Arrow IPC files with optional memory-mapped reads
 - **Multi-Subscriber**: Independent consumers with at-least-once delivery
 - **Progress Tracking**: Persistent progress files for subscriber state
+- **Replay Bookmark**: Optional single-owner retention of finalized segments
 - **Automatic Cleanup**: Delete segments after all subscribers complete
 
 ## Status
@@ -102,6 +103,47 @@ match engine.ingest(&bundle).await {
     Err(e) => return Err(e),  // Other errors are fatal
 }
 ```
+
+### Retain finalized segments for replay
+
+On Unix, an embedder can create a **new segment-only store** with one named
+replay bookmark. Use a trusted local filesystem that supports directory locks,
+atomic rename, and file and directory fsync. The parent of the data directory
+must already exist. Persist the owner's name and a unique store incarnation
+outside Quiver. Create once; on restart use `resume_replay_bookmark` with the
+same identity. Creation refuses to replace an existing directory. Ordinary
+open cannot silently opt a bookmarked store out of protection.
+
+```rust,ignore
+let config = QuiverConfig::builder()
+    .data_dir(data_dir)
+    .durability(DurabilityMode::SegmentOnly)
+    .build()?;
+let engine = QuiverEngine::builder(config.clone())
+    .create_replay_bookmark("integrator", store_incarnation)
+    .build().await?;
+// After shutdown, drop all handles to this store before resuming.
+drop(engine);
+let engine = QuiverEngine::builder(config)
+    .resume_replay_bookmark("integrator", store_incarnation)
+    .build().await?;
+```
+
+`replay_keep_from()` reports the first protected segment (initially zero).
+Use `SegmentProvider::read_bundle` on `engine.segment_store()` to read or
+reread by `BundleRef`; dropping the returned batch does not release the pin.
+Only after checkpointing recovery elsewhere should the owner call
+`advance_replay_bookmark(first_still_needed).await`. It can advance up to the
+exclusive finalized end, including when every earlier segment has been ACKed.
+Age expiry and `DropOldest` can reclaim below the floor; when only protected
+data remains, intake applies backpressure. Treat any failed durable update
+as a reason to reopen before writing again.
+
+This initial API protects **successfully finalized segments**, not
+unflushed observations. It rejects WAL-mode stores. There is one permanent
+owner per store incarnation; multi-owner registration, in-place retirement
+and WAL-tail recovery are not part of this API. Do not mix independent
+writers or directly mutate files using another `SegmentStore`.
 
 ## Cargo Features
 

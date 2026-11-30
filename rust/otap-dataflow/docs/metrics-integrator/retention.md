@@ -9,6 +9,15 @@ The metrics integrator owns one raw bookmark per instance: `K` is the minimum
 segment still needed by **any** rule group or to resume unprocessed input.
 Quiver itself only knows named owners and segment positions.
 
+**Implemented slice:** [Quiver's replay bookmark][api] supports one named
+owner of a fresh `SegmentOnly` store on Unix. It restores the checksummed
+`(owner, incarnation, K, finalized end)` before retention. Subscribers may
+ACK ahead; the owner may still read those bundles by reference. Reopening
+verifies every segment in the required suffix, including the last one.
+Multiple owners, explicit individual retirement and WAL coverage below are
+later steps. In particular, this is not yet a durable admission receipt for
+the integrator's open WAL tail.
+
 ## One atomic registry primitive
 
 Use the same small-file update for bookmarks, segment inventory, ordinal
@@ -42,10 +51,11 @@ bookmark or cursor implementation.
 
 1. [Engine open][engine] now separates segment discovery from startup
    reclamation: load the segment inventory and restore subscriber progress
-   before deleting expired files. The durable bookmark is still to be added.
-   Restore bookmark and store identities plus a durable inventory mapping finalized
-   segments to accepted ordinals/WAL ranges, and a non-reused sequence high
-   water mark. Validate required names, ranges and files before admission,
+   before deleting expired files. For finalized segments, the persisted
+   exclusive end prevents sequence reuse even after the whole suffix is
+   released. WAL-mode recovery additionally needs a durable inventory mapping
+   finalized segments to accepted ordinals/WAL ranges. Validate required
+   names, ranges and files before admission,
    subscriber reconciliation, startup expiry or WAL cleanup. A listing
    cannot distinguish a missing last file from a legitimately empty tail.
 2. A policy must permit deletion **and** no bookmark or active scan lease
@@ -97,3 +107,4 @@ destructive maintenance with the store, position and reason; preserve evidence.
 [engine]: ../../crates/quiver/src/engine.rs
 [store]: ../../crates/quiver/src/segment_store.rs
 [wal]: ../../crates/quiver/src/wal/writer.rs
+[api]: ../../crates/quiver/README.md#retain-finalized-segments-for-replay

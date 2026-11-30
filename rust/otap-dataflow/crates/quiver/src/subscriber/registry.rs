@@ -113,6 +113,11 @@ pub trait SegmentProvider: Send + Sync {
 
     /// Lists all available segment sequences.
     fn available_segments(&self) -> Vec<SegmentSeq>;
+
+    /// Inclusive replay protection, independent of delivery progress.
+    fn replay_keep_from(&self) -> Option<SegmentSeq> {
+        None
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -964,6 +969,7 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
     pub(crate) fn force_drop_oldest_pending_segments_with_unresolved(
         &self,
     ) -> (Vec<SegmentSeq>, BTreeMap<SegmentSeq, BTreeSet<BundleIndex>>) {
+        let keep_from = self.segment_provider.replay_keep_from();
         let subscribers = self.subscribers.read();
 
         // Build a set of all pending (incomplete) segments across all subscribers
@@ -975,9 +981,12 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
             let state = state_lock.read();
 
             // Collect all incomplete segments from progress entries
-            for entry in state.to_progress_entries() {
-                if !entry.is_complete() {
-                    let _ = pending_segments.insert(entry.seg_seq);
+            for (&seq, progress) in state.segments() {
+                if keep_from.is_some_and(|floor| seq >= floor) {
+                    break;
+                }
+                if !progress.is_complete() {
+                    let _ = pending_segments.insert(seq);
                 }
             }
 
@@ -990,18 +999,16 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
         }
 
         // Find segments with no active readers (in oldest-first order)
-        let droppable: Vec<SegmentSeq> = pending_segments
+        let Some(oldest) = pending_segments
             .into_iter()
-            .filter(|seg| !segments_with_readers.contains(seg))
-            .collect();
-
-        if droppable.is_empty() {
+            .find(|seg| !segments_with_readers.contains(seg))
+        else {
             return (Vec::new(), BTreeMap::new());
-        }
+        };
 
         // Take only the oldest segment to drop (be conservative)
-        let to_drop = vec![droppable[0]];
-        let mut unresolved = BTreeMap::from([(droppable[0], BTreeSet::new())]);
+        let to_drop = vec![oldest];
+        let mut unresolved = BTreeMap::from([(oldest, BTreeSet::new())]);
 
         // Force-complete these segments for all subscribers
         for state_lock in subscribers.values() {
@@ -1047,7 +1054,16 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
     /// Any bundles that were claimed but not yet resolved will be abandoned.
     /// Subscribers will see these segments as completed and move on.
     pub fn force_complete_segments(&self, segments: &[SegmentSeq]) {
-        let _ = self.force_complete_segments_with_unresolved(segments);
+        if let Some(floor) = self.segment_provider.replay_keep_from() {
+            let eligible: Vec<_> = segments
+                .iter()
+                .copied()
+                .filter(|seq| *seq < floor)
+                .collect();
+            let _ = self.force_complete_segments_with_unresolved(&eligible);
+        } else {
+            let _ = self.force_complete_segments_with_unresolved(segments);
+        }
     }
 
     /// Snapshots unresolved bundles, then force-completes the specified segments.

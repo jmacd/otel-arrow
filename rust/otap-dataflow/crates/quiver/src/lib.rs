@@ -122,6 +122,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod record_bundle;
+mod replay_bookmark;
 pub mod segment;
 pub mod segment_store;
 pub mod subscriber;

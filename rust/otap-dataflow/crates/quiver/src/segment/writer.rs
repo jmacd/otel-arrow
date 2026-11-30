@@ -115,7 +115,7 @@ const STREAM_ALIGNMENT: u64 = 64;
 /// all serialized IPC data in memory.
 ///
 /// [`OpenSegment`]: super::OpenSegment
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct SegmentWriter {
     /// Sequence number for this segment.
     segment_seq: SegmentSeq,
@@ -157,9 +157,8 @@ impl SegmentWriter {
     /// Writes an open segment to disk with streaming serialization.
     ///
     /// This method streams each stream's IPC data directly to disk, avoiding
-    /// the need to buffer all serialized data in memory. Uses async I/O for
-    /// fsync while Arrow IPC serialization runs synchronously (Arrow doesn't
-    /// support async I/O).
+    /// the need to buffer all serialized data in memory. Both IPC serialization
+    /// and the durability barriers run on the blocking I/O pool.
     ///
     /// # Arguments
     ///
@@ -181,77 +180,66 @@ impl SegmentWriter {
         segment: super::OpenSegment,
     ) -> Result<(u64, u32), SegmentError> {
         let path = path.as_ref().to_path_buf();
+        let writer = *self;
+        tokio::task::spawn_blocking(move || writer.write_segment_blocking(&path, segment, false))
+            .await
+            .map_err(|e| SegmentError::InvalidFormat {
+                message: format!("segment write task failed: {e}"),
+            })?
+    }
+
+    pub(crate) fn write_segment_blocking(
+        &self,
+        path: &Path,
+        segment: super::OpenSegment,
+        create_new: bool,
+    ) -> Result<(u64, u32), SegmentError> {
         let (accumulators, manifest) = segment.into_parts()?;
-
-        // Create the file asynchronously, then convert to std::fs::File for Arrow IPC.
-        let async_file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|e| SegmentError::io(path.clone(), e))?;
-        let std_file = async_file.into_std().await;
-
-        // Run the blocking Arrow IPC serialization on Tokio's blocking thread pool.
-        // Arrow IPC requires std::io::Write, so we can't use async I/O for
-        // serialization. Using spawn_blocking prevents blocking the async
-        // runtime's worker threads during file writes.
-        let (file, result) = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || -> Result<(File, (u64, u32)), SegmentError> {
-                let mut writer = BufWriter::new(std_file);
-
-                let result = Self::write_streaming(&mut writer, accumulators, manifest, &path)?;
-
-                // Extract the underlying file for fsync
-                let file = writer
-                    .into_inner()
-                    .map_err(|e| SegmentError::io(path.clone(), e.into_error()))?;
-
-                Ok((file, result))
-            }
-        })
-        .await
-        .map_err(|e| SegmentError::InvalidFormat {
-            message: format!("blocking task panicked: {e}"),
-        })??;
-
-        // Async fsync - convert back to tokio::fs::File for async I/O
-        tokio::fs::File::from_std(file)
-            .sync_all()
-            .await
-            .map_err(|e| SegmentError::io(path.clone(), e))?;
-
-        // Sync parent directory to ensure the new file entry is durable.
-        // Required on some filesystems (older ext3, NFS) for crash consistency.
-        sync_parent_dir(&path).await?;
+        let file = if create_new {
+            File::create_new(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(|e| SegmentError::io(path, e))?;
+        let mut writer = BufWriter::new(file);
+        let result = Self::write_streaming(&mut writer, accumulators, manifest, path)?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| SegmentError::io(path, e.into_error()))?;
+        file.sync_all().map_err(|e| SegmentError::io(path, e))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| SegmentError::io(parent, e))?;
+        }
 
         if self.enforce_file_readonly {
-            Self::set_readonly(&path).await?;
+            Self::set_readonly(path)?;
         }
 
         Ok(result)
     }
 
     /// Sets the file to read-only after writing to enforce immutability.
-    async fn set_readonly(path: &Path) -> Result<(), SegmentError> {
+    fn set_readonly(path: &Path) -> Result<(), SegmentError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // 0o440 = r--r----- (read-only for owner and group, no access for others)
             let permissions = std::fs::Permissions::from_mode(0o440);
-            tokio::fs::set_permissions(path, permissions)
-                .await
+            std::fs::set_permissions(path, permissions)
                 .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
         }
 
         #[cfg(not(unix))]
         {
             // On non-Unix platforms, use the portable read-only flag
-            let mut permissions = tokio::fs::metadata(path)
-                .await
+            let mut permissions = std::fs::metadata(path)
                 .map_err(|e| SegmentError::io(path.to_path_buf(), e))?
                 .permissions();
             permissions.set_readonly(true);
-            tokio::fs::set_permissions(path, permissions)
-                .await
+            std::fs::set_permissions(path, permissions)
                 .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
         }
 
@@ -606,30 +594,6 @@ impl<W: Write> Write for HashingWriter<'_, W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
-}
-
-/// Syncs the parent directory to ensure new file entries are durable.
-///
-/// On POSIX systems, file creation is atomic but not necessarily durable until
-/// the parent directory is fsynced. This matters on filesystems without automatic
-/// barriers (older ext3, NFS, non-default mount options).
-///
-/// On non-Unix platforms this is a no-op since directory sync semantics differ.
-async fn sync_parent_dir(path: &Path) -> Result<(), SegmentError> {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            let dir = tokio::fs::File::open(parent)
-                .await
-                .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-            dir.sync_all()
-                .await
-                .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path; // silence unused warning
-    Ok(())
 }
 
 // -----------------------------------------------------------------------------

@@ -32,6 +32,7 @@ use crate::config::{DurabilityMode, QuiverConfig, RetentionPolicy};
 use crate::error::{QuiverError, Result};
 use crate::logging::{otel_debug, otel_error, otel_info, otel_warn};
 use crate::record_bundle::RecordBundle;
+use crate::replay_bookmark::{BookmarkOpen, ReplayBookmark};
 use crate::segment::{OpenSegment, SegmentError, SegmentSeq, SegmentWriter};
 use crate::segment_store::SegmentStore;
 use crate::subscriber::{
@@ -226,6 +227,7 @@ pub struct QuiverEngineBuilder {
     budget: Option<Arc<crate::budget::DiskBudget>>,
     wal_item_counter: Option<WalItemCounter>,
     wal_byte_counter: Option<WalByteCounter>,
+    replay: Option<BookmarkOpen>,
 }
 
 impl std::fmt::Debug for QuiverEngineBuilder {
@@ -233,6 +235,7 @@ impl std::fmt::Debug for QuiverEngineBuilder {
         f.debug_struct("QuiverEngineBuilder")
             .field("config", &self.config)
             .field("budget", &self.budget)
+            .field("replay", &self.replay)
             .field(
                 "wal_item_counter",
                 &self.wal_item_counter.as_ref().map(|_| "<counter>"),
@@ -256,6 +259,7 @@ impl QuiverEngineBuilder {
             budget: None,
             wal_item_counter: None,
             wal_byte_counter: None,
+            replay: None,
         }
     }
 
@@ -284,6 +288,33 @@ impl QuiverEngineBuilder {
         self
     }
 
+    /// Create a segment-only store with one durable, inclusive replay bookmark
+    /// at segment zero. Requires a new data directory under an existing parent
+    /// on a Unix filesystem supporting locks, atomic rename, and directory sync.
+    /// Choose a unique incarnation for each new store; persist it with its owner.
+    #[must_use]
+    pub fn create_replay_bookmark(mut self, owner: impl Into<String>, incarnation: u128) -> Self {
+        self.replay = Some(BookmarkOpen {
+            create: true,
+            name: owner.into(),
+            incarnation,
+        });
+        self
+    }
+
+    /// Reopen the named replay bookmark without resetting it. A missing
+    /// registry, different owner/incarnation, or missing required segment
+    /// fails recovery before retention runs.
+    #[must_use]
+    pub fn resume_replay_bookmark(mut self, owner: impl Into<String>, incarnation: u128) -> Self {
+        self.replay = Some(BookmarkOpen {
+            create: false,
+            name: owner.into(),
+            incarnation,
+        });
+        self
+    }
+
     /// Builds the engine asynchronously, returning an `Arc<QuiverEngine>`.
     ///
     /// # Errors
@@ -294,11 +325,12 @@ impl QuiverEngineBuilder {
         let budget = self
             .budget
             .unwrap_or_else(|| Arc::new(crate::budget::DiskBudget::unlimited()));
-        QuiverEngine::open_with_wal_counters(
+        QuiverEngine::open_inner(
             self.config,
             budget,
             self.wal_item_counter,
             self.wal_byte_counter,
+            self.replay,
         )
         .await
     }
@@ -347,14 +379,15 @@ impl QuiverEngine {
         config: QuiverConfig,
         budget: Arc<crate::budget::DiskBudget>,
     ) -> Result<Arc<Self>> {
-        Self::open_with_wal_counters(config, budget, None, None).await
+        Self::open_inner(config, budget, None, None, None).await
     }
 
-    async fn open_with_wal_counters(
+    async fn open_inner(
         config: QuiverConfig,
         budget: Arc<crate::budget::DiskBudget>,
         wal_item_counter: Option<WalItemCounter>,
         wal_byte_counter: Option<WalByteCounter>,
+        replay: Option<BookmarkOpen>,
     ) -> Result<Arc<Self>> {
         config.validate()?;
 
@@ -396,18 +429,30 @@ impl QuiverEngine {
             )));
         }
 
-        // Ensure directories exist
+        if replay.is_some() && config.durability != DurabilityMode::SegmentOnly {
+            return Err(QuiverError::invalid_config(
+                "replay bookmarks currently require segment-only durability",
+            ));
+        }
         let segment_dir = segment_dir(&config);
-        fs::create_dir_all(&segment_dir).map_err(|e| {
-            otel_error!(
-                "quiver.engine.init",
-                path = %segment_dir.display(),
-                error = %e,
-                error_type = "io",
-                reason = "dir_create_failed",
-            );
-            SegmentError::io(segment_dir.clone(), e)
-        })?;
+        if replay.is_none() {
+            // Claim the ordinary layout before checking its marker. A racing
+            // replay creator must create this same directory exclusively.
+            fs::create_dir_all(&segment_dir).map_err(|e| {
+                otel_error!(
+                    "quiver.engine.init",
+                    path = %segment_dir.display(),
+                    error = %e,
+                    error_type = "io",
+                    reason = "dir_create_failed",
+                );
+                SegmentError::io(segment_dir.clone(), e)
+            })?;
+        }
+        let root = config.data_dir.clone();
+        let replay = tokio::task::spawn_blocking(move || ReplayBookmark::open(&root, replay))
+            .await
+            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))??;
 
         // Probe whether the filesystem supports chmod/set_permissions.
         // Some filesystems (e.g., Azure Files SMB mounts, certain k8s
@@ -416,13 +461,12 @@ impl QuiverEngine {
         let set_permissions_supported = probe_set_permissions_support(&config.data_dir);
 
         // Create segment store with configured read mode and budget
-        let segment_store = Arc::new(SegmentStore::with_budget(
-            &segment_dir,
-            config.read_mode,
-            budget.clone(),
-        ));
+        let mut segment_store =
+            SegmentStore::with_budget(&segment_dir, config.read_mode, budget.clone());
+        segment_store.replay = replay;
+        let segment_store = Arc::new(segment_store);
 
-        let discovery = segment_store
+        let mut discovery = segment_store
             .discover_existing(config.retention.max_age)
             .map_err(|e| SegmentError::io(segment_dir, std::io::Error::other(e)))?;
 
@@ -442,7 +486,7 @@ impl QuiverEngine {
         // Progress files may reference segments whose files were already
         // cleaned up. Reserve their sequence numbers as well as the ones seen
         // on disk, including candidates for reclamation.
-        let next_segment_seq = match discovery
+        let discovered_next = match discovery
             .highest_seen
             .max(registry.highest_progress_segment())
         {
@@ -455,6 +499,16 @@ impl QuiverEngine {
                 })?,
             None => 0,
         };
+        let next_segment_seq = if let Some(bookmark) = &segment_store.replay {
+            if discovered_next > bookmark.end() {
+                return Err(QuiverError::invalid_config(
+                    "subscriber progress beyond finalized replay end",
+                ));
+            }
+            bookmark.end()
+        } else {
+            discovered_next
+        };
         let wal_writer = initialize_wal_writer(&config, &budget, set_permissions_supported)
             .await
             .map_err(|e| {
@@ -466,6 +520,9 @@ impl QuiverEngine {
                 );
                 e
             })?;
+        discovery
+            .discard_unpublished_tail()
+            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
         let scan = discovery.activate();
         if !scan.found.is_empty() {
             otel_info!(
@@ -522,11 +579,15 @@ impl QuiverEngine {
         });
 
         // Wire segment store callback to notify registry of new segments
-        let registry_for_callback = registry;
+        // A strong callback would keep the store (and its writer lock) alive
+        // forever through registry -> store -> callback -> registry.
+        let registry_for_callback = Arc::downgrade(&registry);
         engine
             .segment_store
             .set_on_segment_registered(move |seq, bundle_count| {
-                registry_for_callback.on_segment_finalized(seq, bundle_count);
+                if let Some(registry) = registry_for_callback.upgrade() {
+                    registry.on_segment_finalized(seq, bundle_count);
+                }
             });
 
         // Apply startup max-age retention only after persisted subscriber
@@ -537,14 +598,36 @@ impl QuiverEngine {
 
         // Replay WAL entries that weren't finalized to segments before shutdown/crash
         // This uses the same ingest path as live ingestion (minus WAL writes)
-        let replayed = engine
-            .replay_wal(wal_item_counter.as_ref(), wal_byte_counter.as_ref())
-            .await?;
+        let replayed = if engine.segment_store.replay.is_some() {
+            0
+        } else {
+            engine
+                .replay_wal(wal_item_counter.as_ref(), wal_byte_counter.as_ref())
+                .await?
+        };
         if replayed > 0 {
             otel_info!("quiver.wal.replay", replayed,);
         }
 
         Ok(engine)
+    }
+
+    /// Inclusive first segment protected for replay, independently of subscriber ACKs.
+    #[must_use]
+    pub fn replay_keep_from(&self) -> Option<SegmentSeq> {
+        self.segment_store.replay_floor()
+    }
+
+    /// Durably release the prefix below `keep_from`. It is the owner's
+    /// responsibility to checkpoint its work first. This cannot rewind the
+    /// bookmark or release segments that have not yet finalized.
+    pub async fn advance_replay_bookmark(&self, keep_from: SegmentSeq) -> Result<()> {
+        self.segment_store
+            .replay
+            .as_ref()
+            .ok_or_else(|| QuiverError::invalid_config("no replay bookmark in this store"))?
+            .advance(keep_from)
+            .await
     }
 
     /// Returns the configuration backing this engine.
@@ -735,6 +818,9 @@ impl QuiverEngine {
     /// - Segment finalization fails
     pub async fn ingest<B: RecordBundle>(&self, bundle: &B) -> Result<()> {
         self.metrics.record_ingest_attempt();
+        if let Some(bookmark) = &self.segment_store.replay {
+            bookmark.check_writable()?;
+        }
 
         // Step 0: Check budget watermark before doing any work.
         // This is a best-effort gate -- see "Budget gating" in the doc comment.
@@ -1297,6 +1383,10 @@ impl QuiverEngine {
     /// guarantees that even if `used` was at the soft cap before finalization,
     /// the resulting `used` won't exceed `hard_cap`.
     async fn finalize_segment_impl(&self) -> Result<()> {
+        let replay_update = match &self.segment_store.replay {
+            Some(bookmark) => Some((Arc::clone(bookmark), bookmark.lock_update().await?)),
+            None => None,
+        };
         let (seq, segment, cursor) = {
             let mut segment_guard = self.open_segment.lock();
             if segment_guard.is_empty() {
@@ -1305,6 +1395,14 @@ impl QuiverEngine {
             // Reserve the sequence before taking buffered data. Wrapping here
             // could overwrite an existing segment after recovery.
             let raw = self.next_segment_seq.load(Ordering::SeqCst);
+            if let Some((bookmark, _)) = &replay_update
+                && (raw != bookmark.end() || raw >= u64::MAX - 1)
+            {
+                bookmark.stop_writes();
+                return Err(QuiverError::invalid_config(
+                    "cannot allocate contiguous replay segment; reopen the store",
+                ));
+            }
             let next = raw
                 .checked_add(1)
                 .ok_or_else(|| SegmentError::InvalidFormat {
@@ -1320,6 +1418,21 @@ impl QuiverEngine {
         // Write the segment file (streaming serialization - no intermediate buffer)
         let segment_path = self.segment_path(seq);
         let writer = SegmentWriter::new(seq, self.set_permissions_supported);
+        if let Some((bookmark, permit)) = replay_update {
+            // Do not cancel publication midway if the flush future is dropped.
+            // The one worker owns the store, namespace lock and update permit.
+            let store = Arc::clone(&self.segment_store);
+            let size = tokio::task::spawn_blocking(move || {
+                store.finalize_bookmarked(&bookmark, permit, writer, segment)
+            })
+            .await
+            .map_err(|e| SegmentError::io(&segment_path, std::io::Error::other(e)))?
+            .inspect_err(|_| self.metrics.record_flush_failure())?;
+            let _ = self
+                .cumulative_segment_bytes
+                .fetch_add(size, Ordering::Relaxed);
+            return Ok(());
+        }
         let (bytes_written, _checksum) = writer
             .write_segment(&segment_path, segment)
             .await
@@ -1547,20 +1660,24 @@ impl QuiverEngine {
                         // Delete segments up to and including it.
                         highest.next()
                     }
-                    None => return Ok(0), // No active subscribers tracking segments
+                    None => match self.replay_keep_from() {
+                        Some(floor) if self.registry.subscriber_count() == 0 => floor,
+                        _ => return Ok(0),
+                    },
                 }
             }
         };
+        let delete_boundary = self
+            .replay_keep_from()
+            .map_or(delete_boundary, |floor| delete_boundary.min(floor));
 
         // Delete segment files before the boundary
         let mut deleted = 0;
-        for seq in self.segment_store.segment_sequences() {
-            if seq < delete_boundary {
-                if let Err(e) = self.segment_store.delete_segment(seq) {
-                    otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, error_type = "io", reason = "completed");
-                } else {
-                    deleted += 1;
-                }
+        for seq in self.segment_store.segments_before(delete_boundary) {
+            if let Err(e) = self.segment_store.delete_segment(seq) {
+                otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, error_type = "io", reason = "completed");
+            } else {
+                deleted += 1;
             }
         }
 
@@ -1583,6 +1700,7 @@ impl QuiverEngine {
     /// Subscribers will see a gap in their segment sequence but can continue
     /// processing from the next available segment.
     ///
+    /// The replay bookmark, if present, takes precedence over this policy.
     /// Returns the number of segments force-dropped.
     pub fn force_drop_oldest_pending_segments(&self) -> usize {
         let (to_drop, unresolved_by_segment) = self
@@ -1708,7 +1826,7 @@ impl QuiverEngine {
 
     /// Deletes segments that have exceeded the configured maximum age.
     ///
-    /// This implements time-based retention: segments older than
+    /// This implements time-based retention: unprotected segments older than
     /// [`RetentionConfig::max_age`] are deleted regardless of whether
     /// subscribers have consumed them.
     ///
@@ -5285,6 +5403,348 @@ mod tests {
                 reclaimed_bytes: corrupt.len() as u64,
                 ..Default::default()
             }
+        );
+    }
+
+    /// Scenario: A subscriber ACKs ahead of a replay owner; recovery, expiry and DropOldest run at capacity.
+    /// Guarantees: The inclusive pinned suffix stays readable, only a durable advance releases its prefix, and protected obligations remain pending.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn replay_bookmark_survives_ack_pressure_and_restart() {
+        use crate::subscriber::BundleIndex;
+
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let mut config = QuiverConfig::builder()
+            .data_dir(&root)
+            .durability(DurabilityMode::SegmentOnly)
+            .read_mode(SegmentReadMode::Standard)
+            .build()
+            .expect("config");
+        let sub = SubscriberId::new("downstream").expect("subscriber");
+        {
+            let engine = QuiverEngine::builder(config.clone())
+                .create_replay_bookmark("integrator", 17)
+                .build()
+                .await
+                .expect("create");
+            engine.register_subscriber(sub.clone()).expect("register");
+            engine.activate_subscriber(&sub).expect("activate");
+            for n in 1..=3 {
+                engine
+                    .ingest(&DummyBundle::with_rows(n))
+                    .await
+                    .expect("ingest");
+                engine.flush().await.expect("finalize");
+                if n < 3 {
+                    engine
+                        .poll_next_bundle(&sub)
+                        .expect("poll")
+                        .expect("delivery")
+                        .ack();
+                }
+            }
+            assert_eq!(
+                engine
+                    .cleanup_completed_segments()
+                    .expect("completed cleanup"),
+                0
+            );
+            assert_eq!(engine.flush_progress().await.expect("persist ACKs"), 1);
+        }
+
+        backdate_segment_files(&root, Duration::from_secs(3600));
+        config.retention.max_age = Some(Duration::from_secs(60));
+        let cap = config.segment.target_size_bytes.get() * 2;
+        let budget = Arc::new(
+            DiskBudget::for_config(cap, &config, RetentionPolicy::DropOldest).expect("budget"),
+        );
+        let engine = QuiverEngine::builder(config.clone())
+            .with_budget(Arc::clone(&budget))
+            .resume_replay_bookmark("integrator", 17)
+            .build()
+            .await
+            .expect("resume");
+        engine.activate_subscriber(&sub).expect("resume delivery");
+        budget.add(budget.soft_cap());
+        assert!(
+            engine
+                .ingest(&DummyBundle::new())
+                .await
+                .expect_err("all candidates pinned")
+                .is_at_capacity()
+        );
+        assert_eq!(
+            engine.retention_loss_snapshot(),
+            RetentionLossSnapshot::default()
+        );
+        for n in 0..3 {
+            let seq = SegmentSeq::new(n);
+            let bundle = engine
+                .segment_store()
+                .read_bundle(BundleRef::new(seq, BundleIndex::new(0)))
+                .expect("replay pinned bundle");
+            assert_eq!(
+                bundle.payload(SlotId::new(0)),
+                Some(&DummyBundle::with_rows(n as usize + 1).batch)
+            );
+            assert!(engine.segment_store().delete_segment(seq).is_err());
+            assert!(engine.segment_store().unregister_segment(seq).is_err());
+        }
+        engine
+            .registry()
+            .force_complete_segments(&[SegmentSeq::new(2)]);
+        let pending = engine
+            .poll_next_bundle(&sub)
+            .expect("poll")
+            .expect("last delivery still pending");
+        assert_eq!(pending.bundle_ref().segment_seq, SegmentSeq::new(2));
+        pending.ack();
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(1))
+            .await
+            .expect("release only zero");
+        assert!(
+            engine
+                .advance_replay_bookmark(SegmentSeq::new(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .advance_replay_bookmark(SegmentSeq::new(4))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .cleanup_expired_segments()
+                .expect("expire released prefix"),
+            1
+        );
+        drop(engine);
+
+        let engine = QuiverEngine::builder(config)
+            .resume_replay_bookmark("integrator", 17)
+            .build()
+            .await
+            .expect("reopen advanced bookmark");
+        assert_eq!(engine.replay_keep_from(), Some(SegmentSeq::new(1)));
+        assert_eq!(
+            engine.segment_store().segment_sequences(),
+            vec![SegmentSeq::new(1), SegmentSeq::new(2)]
+        );
+    }
+
+    /// Scenario: A protected store loses its last committed segment while an expired prefix awaits cleanup.
+    /// Guarantees: The durable end detects the missing tail before deletion, even when no subscriber recorded its existence.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn required_replay_tail_is_validated_before_expiry() {
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let mut config = QuiverConfig::builder()
+            .data_dir(&root)
+            .durability(DurabilityMode::SegmentOnly)
+            .build()
+            .expect("config");
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .expect("create");
+        for _ in 0..2 {
+            engine
+                .ingest(&DummyBundle::with_rows(3))
+                .await
+                .expect("ingest");
+            engine.flush().await.expect("finalize");
+        }
+
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(1))
+            .await
+            .expect("release zero");
+        let prefix = engine.segment_path(SegmentSeq::new(0));
+        let tail = engine.segment_path(SegmentSeq::new(1));
+        drop(engine);
+        fs::remove_file(tail).expect("remove required segment");
+        backdate_segment_files(&root, Duration::from_secs(3600));
+        config.retention.max_age = Some(Duration::from_secs(60));
+        let error = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .expect_err("missing tail must fail closed");
+        assert!(error.to_string().contains("segment 1 not found"), "{error}");
+        assert!(
+            prefix.is_file(),
+            "do not reclaim even the expired prefix on failed recovery"
+        );
+    }
+
+    /// Scenario: A caller reattaches to a live, mismatched, corrupt or missing bookmark.
+    /// Guarantees: Only the original owner/incarnation can resume, and ordinary open or create cannot silently reset the pin.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn replay_bookmark_requires_its_original_registry() {
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let config = QuiverConfig::builder()
+            .data_dir(&root)
+            .durability(DurabilityMode::SegmentOnly)
+            .build()
+            .expect("config");
+        let builder = || QuiverEngine::builder(config.clone());
+        let engine = builder()
+            .create_replay_bookmark("owner", 9)
+            .build()
+            .await
+            .expect("create");
+        assert!(
+            builder()
+                .resume_replay_bookmark("owner", 9)
+                .build()
+                .await
+                .is_err(),
+            "single writer"
+        );
+        drop(engine);
+        assert!(builder().build().await.is_err());
+        assert!(
+            builder()
+                .create_replay_bookmark("owner", 9)
+                .build()
+                .await
+                .is_err()
+        );
+        assert!(
+            builder()
+                .resume_replay_bookmark("other", 9)
+                .build()
+                .await
+                .is_err()
+        );
+        assert!(
+            builder()
+                .resume_replay_bookmark("owner", 10)
+                .build()
+                .await
+                .is_err()
+        );
+        let path = root.join("quiver.replay").join("bookmark");
+        let mut bytes = fs::read(&path).expect("registry");
+        *bytes.last_mut().expect("CRC") ^= 1;
+        fs::write(&path, bytes).expect("corrupt registry checksum");
+        assert!(
+            builder()
+                .resume_replay_bookmark("owner", 9)
+                .build()
+                .await
+                .is_err()
+        );
+        fs::remove_file(path).expect("remove registry");
+        assert!(
+            builder()
+                .resume_replay_bookmark("owner", 9)
+                .build()
+                .await
+                .is_err()
+        );
+        assert!(builder().build().await.is_err());
+    }
+
+    /// Scenario: All finalized input has been released and a crash leaves an unpublished partial segment at the next sequence.
+    /// Guarantees: Reopen discards only the uncommitted tail and continues at the durable sequence, even with no subscribers.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn replay_bookmark_preserves_end_after_full_cleanup() {
+        let parent = tempdir().expect("store parent");
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .durability(DurabilityMode::SegmentOnly)
+            .build()
+            .expect("config");
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 4)
+            .build()
+            .await
+            .expect("create");
+        engine
+            .ingest(&DummyBundle::with_rows(4))
+            .await
+            .expect("ingest");
+        engine.flush().await.expect("commit zero");
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(1))
+            .await
+            .expect("release zero");
+        assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 1);
+        let unpublished = engine.segment_path(SegmentSeq::new(1));
+        drop(engine);
+        fs::write(&unpublished, b"partial segment").expect("inject interrupted finalize");
+        let engine = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 4)
+            .build()
+            .await
+            .expect("recover empty suffix");
+        assert!(!unpublished.exists());
+        engine
+            .ingest(&DummyBundle::with_rows(2))
+            .await
+            .expect("ingest");
+        engine.flush().await.expect("commit one");
+        assert_eq!(
+            engine.segment_store().segment_sequences(),
+            vec![SegmentSeq::new(1)]
+        );
+    }
+    /// Scenario: The bookmark's temporary record cannot be written while releasing a finalized segment.
+    /// Guarantees: Neither live cleanup nor reopening treats a failed advance as permission to delete the segment.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn failed_replay_advance_preserves_old_floor() {
+        let parent = tempdir().expect("store parent");
+        let root = parent.path().join("store");
+        let config = QuiverConfig::builder()
+            .data_dir(&root)
+            .durability(DurabilityMode::SegmentOnly)
+            .build()
+            .expect("config");
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .expect("create");
+        engine
+            .ingest(&DummyBundle::with_rows(3))
+            .await
+            .expect("ingest");
+        engine.flush().await.expect("commit segment");
+        let temp = root.join("quiver.replay").join("bookmark.tmp");
+        fs::create_dir(&temp).expect("prevent temporary file creation");
+        assert!(
+            engine
+                .advance_replay_bookmark(SegmentSeq::new(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.cleanup_completed_segments().expect("cleanup"), 0);
+        assert!(
+            engine.ingest(&DummyBundle::new()).await.is_err(),
+            "reopen required"
+        );
+        drop(engine);
+        fs::remove_dir(temp).expect("repair fault");
+        let engine = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .expect("resume");
+        assert_eq!(engine.replay_keep_from(), Some(SegmentSeq::new(0)));
+        assert_eq!(
+            engine.segment_store().segment_sequences(),
+            vec![SegmentSeq::new(0)]
         );
     }
 

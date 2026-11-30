@@ -16,7 +16,11 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::budget::DiskBudget;
 use crate::logging::{otel_debug, otel_error, otel_warn};
-use crate::segment::{ReconstructedBundle, SegmentError, SegmentReader, SegmentSeq, TRAILER_SIZE};
+use crate::replay_bookmark::ReplayBookmark;
+use crate::segment::{
+    OpenSegment, ReconstructedBundle, SegmentError, SegmentReader, SegmentSeq, SegmentWriter,
+    TRAILER_SIZE,
+};
 use crate::subscriber::{BundleIndex, BundleRef, SegmentProvider, SubscriberError};
 
 /// Maximum number of maintenance cycles a pending delete is retried before
@@ -80,9 +84,20 @@ pub(crate) struct SegmentDiscovery<'a> {
     expired_corrupt: Vec<(SegmentSeq, PathBuf)>,
     recovered_bytes: u64,
     pub(crate) highest_seen: Option<SegmentSeq>,
+    unpublished_tail: Option<PathBuf>,
 }
 
 impl SegmentDiscovery<'_> {
+    /// Only the one in-flight segment can be beyond a bookmarked store's
+    /// committed end. Discard it only after validating the required suffix.
+    pub(crate) fn discard_unpublished_tail(&mut self) -> Result<()> {
+        if let Some(path) = self.unpublished_tail.take() {
+            SegmentStore::remove_readonly_file(&path)
+                .map_err(|e| SubscriberError::segment_io(path, e))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn activate(self) -> ScanResult {
         if let Some(budget) = &self.store.budget {
             budget.add(self.recovered_bytes);
@@ -281,6 +296,7 @@ pub struct SegmentStore {
     on_segment_registered: Mutex<Option<SegmentCallback>>,
     /// Optional disk budget for tracking segment storage usage.
     budget: Option<Arc<DiskBudget>>,
+    pub(crate) replay: Option<Arc<ReplayBookmark>>,
     /// Segments pending deletion (e.g., file still in use or transient I/O error).
     /// Entries are retried each maintenance cycle and evicted after
     /// [`MAX_DELETE_ATTEMPTS`] failures (releasing the budget with an error log).
@@ -314,6 +330,7 @@ impl SegmentStore {
             segments: RwLock::new(BTreeMap::new()),
             on_segment_registered: Mutex::new(None),
             budget: None,
+            replay: None,
             pending_deletes: Mutex::new(HashMap::new()),
         }
     }
@@ -332,6 +349,7 @@ impl SegmentStore {
             segments: RwLock::new(BTreeMap::new()),
             on_segment_registered: Mutex::new(None),
             budget: Some(budget),
+            replay: None,
             pending_deletes: Mutex::new(HashMap::new()),
         }
     }
@@ -384,6 +402,7 @@ impl SegmentStore {
     ///
     /// Returns an error if the segment file cannot be opened.
     pub fn register_existing_segment(&self, seq: SegmentSeq) -> Result<u32> {
+        self.require_unbookmarked()?;
         let handle = self.open_handle(seq)?;
         if let Some(ref budget) = self.budget {
             budget.add(handle.file_size_bytes);
@@ -400,7 +419,59 @@ impl SegmentStore {
     ///
     /// Returns an error if the segment file cannot be opened.
     pub fn register_new_segment(&self, seq: SegmentSeq) -> Result<u32> {
+        self.require_unbookmarked()?;
         Ok(self.register_handle(Arc::new(self.open_handle(seq)?)))
+    }
+
+    pub(crate) fn finalize_bookmarked(
+        &self,
+        bookmark: &ReplayBookmark,
+        permit: tokio::sync::OwnedMutexGuard<()>,
+        writer: SegmentWriter,
+        segment: OpenSegment,
+    ) -> crate::Result<u64> {
+        let seq = writer.segment_seq();
+        let path = self.segment_path(seq);
+        let result = (|| {
+            let (size, _) = writer.write_segment_blocking(&path, segment, true)?;
+            if let Some(budget) = &self.budget {
+                budget.add(size);
+            }
+            let handle = self
+                .open_handle(seq)
+                .map_err(|e| SegmentError::io(&path, std::io::Error::other(e)))?;
+            bookmark.publish(seq, &permit)?;
+            let _ = self.register_handle(Arc::new(handle));
+            Ok(size)
+        })();
+        if result.is_err() {
+            bookmark.stop_writes();
+        }
+        result
+    }
+
+    fn require_unbookmarked(&self) -> Result<()> {
+        if self.replay.is_some() {
+            return Err(SubscriberError::segment_io(
+                &self.segment_dir,
+                std::io::Error::other("bookmarked segments must be registered by the engine"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replay_floor(&self) -> Option<SegmentSeq> {
+        self.replay.as_ref().map(|b| b.floor())
+    }
+
+    fn check_reclaimable(&self, seq: SegmentSeq) -> std::io::Result<()> {
+        if self.replay_floor().is_some_and(|floor| seq >= floor) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("segment {} is protected by the replay bookmark", seq.raw()),
+            ));
+        }
+        Ok(())
     }
 
     fn open_handle(&self, seq: SegmentSeq) -> Result<SegmentHandle> {
@@ -435,9 +506,15 @@ impl SegmentStore {
     /// Called when all subscribers have completed a segment and it can be
     /// deleted. This only removes the segment from the in-memory map;
     /// use [`delete_segment`](Self::delete_segment) to also delete the file.
-    pub fn unregister_segment(&self, seq: SegmentSeq) {
+    ///
+    /// # Errors
+    ///
+    /// Returns `PermissionDenied` for a segment protected by a replay bookmark.
+    pub fn unregister_segment(&self, seq: SegmentSeq) -> std::io::Result<()> {
+        self.check_reclaimable(seq)?;
         let mut segments = self.segments.write();
         let _ = segments.remove(&seq);
+        Ok(())
     }
 
     /// Deletes a segment file from disk and removes it from the store.
@@ -451,6 +528,7 @@ impl SegmentStore {
     /// to a pending-delete list and the budget is released later when
     /// [`retry_pending_deletes`](Self::retry_pending_deletes) succeeds.
     pub fn delete_segment(&self, seq: SegmentSeq) -> std::io::Result<Option<u64>> {
+        self.check_reclaimable(seq)?;
         // Remove from in-memory map and capture file size for budget accounting.
         let file_size = {
             let mut segments = self.segments.write();
@@ -515,6 +593,10 @@ impl SegmentStore {
     /// The file is not charged against the disk budget (since it was never successfully
     /// registered), but will be retried periodically via the deferred delete mechanism.
     pub fn defer_orphaned_segment_cleanup(&self, seq: SegmentSeq) {
+        if let Err(e) = self.check_reclaimable(seq) {
+            otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, reason = "replay_bookmark");
+            return;
+        }
         self.defer_delete(seq, 0);
     }
 
@@ -588,6 +670,9 @@ impl SegmentStore {
 
         let mut results = PendingDeleteResults::default();
         for (seq, pd) in pending {
+            if self.check_reclaimable(seq).is_err() {
+                continue;
+            }
             let path = self.segment_path(seq);
             if !path.exists() {
                 // File was deleted externally -- release budget and remove from pending.
@@ -725,6 +810,7 @@ impl SegmentStore {
     ///
     /// Returns an error if directory scanning fails.
     pub fn scan_existing_with_max_age(&self, max_age: Option<Duration>) -> Result<ScanResult> {
+        self.require_unbookmarked()?;
         Ok(self.discover_existing(max_age)?.activate())
     }
 
@@ -738,6 +824,7 @@ impl SegmentStore {
             expired_corrupt: Vec::new(),
             recovered_bytes: 0,
             highest_seen: None,
+            unpublished_tail: None,
         };
         let now = SystemTime::now();
 
@@ -773,6 +860,18 @@ impl SegmentStore {
                     ),
                 ));
             }
+            if let Some(bookmark) = &self.replay {
+                if seq.raw() == bookmark.end() {
+                    discovery.unpublished_tail = Some(path);
+                    continue;
+                }
+                if seq.raw() > bookmark.end() {
+                    return Err(SubscriberError::segment_io(
+                        path,
+                        std::io::Error::other("segment beyond recorded replay end"),
+                    ));
+                }
+            }
             discovery.highest_seen = discovery.highest_seen.max(Some(seq));
             match SegmentHandle::open(seq, segment_path, self.read_mode) {
                 Ok(handle) => handles.push(Arc::new(handle)),
@@ -780,6 +879,9 @@ impl SegmentStore {
                 // even if its modification time makes it eligible for expiry.
                 Err(SegmentError::Io { source, .. }) => {
                     return Err(SubscriberError::segment_io(path, source));
+                }
+                Err(e) if self.replay_floor().is_some_and(|floor| seq >= floor) => {
+                    return Err(SubscriberError::segment_io(path, std::io::Error::other(e)));
                 }
                 Err(e)
                     if cutoff.is_some_and(|cutoff| Self::is_file_before_cutoff(&path, cutoff)) =>
@@ -813,6 +915,21 @@ impl SegmentStore {
             }
         }
         discovery.found.sort_unstable_by_key(|(seq, _)| *seq);
+        if let Some(bookmark) = &self.replay {
+            let mut required = bookmark.floor().raw();
+            for &(seq, _) in &discovery.found {
+                if seq.raw() < required {
+                    continue;
+                }
+                if seq.raw() != required {
+                    break;
+                }
+                required += 1;
+            }
+            if required != bookmark.end() {
+                return Err(SubscriberError::segment_not_found(required));
+            }
+        }
         discovery
             .expired_corrupt
             .sort_unstable_by_key(|(seq, _)| *seq);
@@ -852,6 +969,14 @@ impl SegmentStore {
         self.segments.read().keys().copied().collect()
     }
 
+    pub(crate) fn segments_before(&self, exclusive: SegmentSeq) -> Vec<SegmentSeq> {
+        self.segments
+            .read()
+            .range(..exclusive)
+            .map(|(&seq, _)| seq)
+            .collect()
+    }
+
     /// Returns the finalized segment file size in bytes.
     pub fn segment_file_size(&self, segment_seq: SegmentSeq) -> Result<u64> {
         self.segments
@@ -861,7 +986,7 @@ impl SegmentStore {
             .ok_or_else(|| SubscriberError::segment_not_found(segment_seq.raw()))
     }
 
-    /// Returns segments that were finalized more than `max_age` ago.
+    /// Returns unprotected segments that were finalized more than `max_age` ago.
     ///
     /// This is used for age-based retention to identify segments that have
     /// exceeded the configured maximum retention time. The returned segments
@@ -877,10 +1002,11 @@ impl SegmentStore {
             return Vec::new();
         };
 
-        let segments = self.segments.read();
-
-        segments
+        let floor = self.replay_floor();
+        self.segments
+            .read()
             .iter()
+            .take_while(|(seq, _)| floor.is_none_or(|floor| **seq < floor))
             .filter_map(|(seq, handle)| {
                 if handle.finalized_at < cutoff {
                     Some(*seq)
@@ -993,6 +1119,10 @@ impl SegmentProvider for SegmentStore {
 
     fn available_segments(&self) -> Vec<SegmentSeq> {
         self.segment_sequences()
+    }
+
+    fn replay_keep_from(&self) -> Option<SegmentSeq> {
+        self.replay_floor()
     }
 }
 
