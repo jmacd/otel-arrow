@@ -944,8 +944,14 @@ If a write is interrupted (crash, power loss), one of three outcomes occurs:
 3. File was written completely -> CRC validates
 
 This design ensures that partially written segment files are never mistaken
-for valid data. The engine can safely skip corrupt segments during startup
-and continue operating with the valid ones.
+for valid data. Startup discovers segments without deleting files. A confirmed
+format or checksum failure can be skipped; a directory or segment I/O error
+stops recovery instead of treating inaccessible data as corrupt or absent.
+If saved subscriber progress cannot be restored, opening the store fails and
+the files stay in place. Only after restoring progress, validating the next
+segment sequence, and opening the WAL does Quiver reclaim expired corrupt
+files. It counts physical bytes only for successful removals, not as lost
+logical items.
 
 #### Arrow IPC Encoding
 

@@ -178,7 +178,11 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
         let mut highest_progress_segment: Option<SegmentSeq> = None;
 
         // Scan for existing progress files
-        if config.data_dir.exists() {
+        if config
+            .data_dir
+            .try_exists()
+            .map_err(|e| SubscriberError::progress_io(&config.data_dir, e))?
+        {
             let subscriber_ids = scan_progress_files(&config.data_dir)?;
             let available_segments = if subscriber_ids.is_empty() {
                 Vec::new()
@@ -248,8 +252,9 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
                             subscriber_id = %sub_id,
                             error = %e,
                             error_type = "io",
-                            message = "subscriber will start fresh with potential re-delivery or gaps",
+                            message = "cannot restore persisted subscriber progress",
                         );
+                        return Err(e);
                     }
                 }
             }

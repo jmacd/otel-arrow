@@ -641,7 +641,8 @@ pub fn scan_progress_files(dir: &Path) -> Result<Vec<SubscriberId>> {
 
     let mut subscriber_ids = Vec::new();
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| SubscriberError::progress_io(dir, e))?;
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
 

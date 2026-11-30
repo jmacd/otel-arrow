@@ -16,7 +16,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::budget::DiskBudget;
 use crate::logging::{otel_debug, otel_error, otel_warn};
-use crate::segment::{ReconstructedBundle, SegmentReader, SegmentSeq};
+use crate::segment::{ReconstructedBundle, SegmentError, SegmentReader, SegmentSeq, TRAILER_SIZE};
 use crate::subscriber::{BundleIndex, BundleRef, SegmentProvider, SubscriberError};
 
 /// Maximum number of maintenance cycles a pending delete is retried before
@@ -70,6 +70,52 @@ pub struct ScanResult {
     pub deleted: Vec<(SegmentSeq, u64)>,
     /// Highest valid segment sequence observed, including retained corrupt files.
     pub highest_seen: Option<SegmentSeq>,
+}
+
+/// Startup discovery must not unlink files before recovery has loaded the
+/// metadata used to decide what may be reclaimed.
+pub(crate) struct SegmentDiscovery<'a> {
+    store: &'a SegmentStore,
+    found: Vec<(SegmentSeq, u32)>,
+    expired_corrupt: Vec<(SegmentSeq, PathBuf)>,
+    recovered_bytes: u64,
+    pub(crate) highest_seen: Option<SegmentSeq>,
+}
+
+impl SegmentDiscovery<'_> {
+    pub(crate) fn activate(self) -> ScanResult {
+        if let Some(budget) = &self.store.budget {
+            budget.add(self.recovered_bytes);
+        }
+        if let Some(callback) = self.store.on_segment_registered.lock().as_ref() {
+            for &(seq, count) in &self.found {
+                callback(seq, count);
+            }
+        }
+        let mut deleted = Vec::new();
+        for (seq, path) in self.expired_corrupt {
+            let file_size = std::fs::metadata(&path).map(|metadata| metadata.len());
+            match file_size
+                .and_then(|size| SegmentStore::remove_readonly_file(&path).map(|()| size))
+            {
+                Ok(size) => deleted.push((seq, size)),
+                Err(e) => {
+                    otel_warn!(
+                        "quiver.segment.scan",
+                        path = %path.display(),
+                        error = %e,
+                        error_type = "io",
+                        message = "could not reclaim expired corrupt segment",
+                    );
+                }
+            }
+        }
+        ScanResult {
+            found: self.found,
+            deleted,
+            highest_seen: self.highest_seen,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -136,24 +182,35 @@ struct SegmentHandle {
 
 impl SegmentHandle {
     /// Opens a segment file using the specified read mode.
-    fn open(seq: SegmentSeq, path: PathBuf, mode: SegmentReadMode) -> Result<Self> {
+    fn open(
+        seq: SegmentSeq,
+        path: PathBuf,
+        mode: SegmentReadMode,
+    ) -> std::result::Result<Self, SegmentError> {
         // Get file metadata for size and modification time (finalization timestamp)
-        let metadata = std::fs::metadata(&path).map_err(|e| SubscriberError::SegmentIo {
-            path: path.clone(),
-            source: e,
-        })?;
+        let metadata = std::fs::metadata(&path).map_err(|e| SegmentError::io(&path, e))?;
+        if !metadata.is_file() {
+            return Err(SegmentError::io(
+                &path,
+                std::io::Error::other("expected a regular segment file"),
+            ));
+        }
         let file_size_bytes = metadata.len();
-        let finalized_at = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if file_size_bytes < TRAILER_SIZE as u64 {
+            return Err(SegmentError::Truncated {
+                expected: TRAILER_SIZE as u64,
+                actual: file_size_bytes,
+            });
+        }
+        let finalized_at = metadata
+            .modified()
+            .map_err(|e| SegmentError::io(&path, e))?;
 
         let reader = match mode {
             SegmentReadMode::Standard => SegmentReader::open(&path),
             #[cfg(feature = "mmap")]
             SegmentReadMode::Mmap => SegmentReader::open_mmap(&path),
-        }
-        .map_err(|e| SubscriberError::SegmentIo {
-            path: path.clone(),
-            source: std::io::Error::other(e.to_string()),
-        })?;
+        }?;
 
         let bundle_count = reader.manifest().len() as u32;
         let total_item_count = reader.manifest().iter().try_fold(0u64, |total, entry| {
@@ -327,27 +384,11 @@ impl SegmentStore {
     ///
     /// Returns an error if the segment file cannot be opened.
     pub fn register_existing_segment(&self, seq: SegmentSeq) -> Result<u32> {
-        let path = self.segment_path(seq);
-        let handle = SegmentHandle::open(seq, path, self.read_mode)?;
-        let bundle_count = handle.bundle_count;
-        let file_size = handle.file_size_bytes;
-
-        {
-            let mut segments = self.segments.write();
-            let _ = segments.insert(seq, Arc::new(handle));
-        }
-
-        // Record file size to budget (for existing files loaded at startup)
+        let handle = self.open_handle(seq)?;
         if let Some(ref budget) = self.budget {
-            budget.add(file_size);
+            budget.add(handle.file_size_bytes);
         }
-
-        // Notify callback (outside of segments lock)
-        if let Some(callback) = self.on_segment_registered.lock().as_ref() {
-            callback(seq, bundle_count);
-        }
-
-        Ok(bundle_count)
+        Ok(self.register_handle(Arc::new(handle)))
     }
 
     /// Registers a newly written segment without budget accounting.
@@ -359,23 +400,34 @@ impl SegmentStore {
     ///
     /// Returns an error if the segment file cannot be opened.
     pub fn register_new_segment(&self, seq: SegmentSeq) -> Result<u32> {
-        let path = self.segment_path(seq);
-        let handle = SegmentHandle::open(seq, path, self.read_mode)?;
+        Ok(self.register_handle(Arc::new(self.open_handle(seq)?)))
+    }
+
+    fn open_handle(&self, seq: SegmentSeq) -> Result<SegmentHandle> {
+        SegmentHandle::open(seq, self.segment_path(seq), self.read_mode).map_err(|e| {
+            let source = match e {
+                SegmentError::Io { source, .. } => source,
+                e => std::io::Error::other(e),
+            };
+            SubscriberError::segment_io(self.segment_path(seq), source)
+        })
+    }
+
+    fn register_handle(&self, handle: Arc<SegmentHandle>) -> u32 {
+        let seq = handle.seq;
         let bundle_count = handle.bundle_count;
 
         {
             let mut segments = self.segments.write();
-            let _ = segments.insert(seq, Arc::new(handle));
+            let _ = segments.insert(seq, handle);
         }
-
-        // Note: No budget recording - caller already called budget.add()
 
         // Notify callback (outside of segments lock)
         if let Some(callback) = self.on_segment_registered.lock().as_ref() {
             callback(seq, bundle_count);
         }
 
-        Ok(bundle_count)
+        bundle_count
     }
 
     /// Removes a segment from the store.
@@ -660,11 +712,8 @@ impl SegmentStore {
 
     /// Scans the segment directory and loads existing segments.
     ///
-    /// When `max_age` is provided, segment files whose modification time
-    /// exceeds the age limit are validated using the configured read mode,
-    /// summarized for loss accounting, and deleted without being registered.
-    /// This is more efficient than registering all segments and then calling
-    /// [`cleanup_expired_segments`](crate::QuiverEngine::cleanup_expired_segments).
+    /// Valid segments are registered regardless of age. When `max_age` is
+    /// provided, expired corrupt files are reclaimed after discovery.
     ///
     /// # Arguments
     ///
@@ -676,9 +725,20 @@ impl SegmentStore {
     ///
     /// Returns an error if directory scanning fails.
     pub fn scan_existing_with_max_age(&self, max_age: Option<Duration>) -> Result<ScanResult> {
-        let mut found = Vec::new();
-        let mut deleted = Vec::new();
-        let mut highest_seen = None;
+        Ok(self.discover_existing(max_age)?.activate())
+    }
+
+    pub(crate) fn discover_existing(
+        &self,
+        max_age: Option<Duration>,
+    ) -> Result<SegmentDiscovery<'_>> {
+        let mut discovery = SegmentDiscovery {
+            store: self,
+            found: Vec::new(),
+            expired_corrupt: Vec::new(),
+            recovered_bytes: 0,
+            highest_seen: None,
+        };
         let now = SystemTime::now();
 
         // Pre-compute cutoff time: segments modified before this are expired.
@@ -690,67 +750,73 @@ impl SegmentStore {
                 source: e,
             })?;
 
+        // Stage validated handles until the complete directory has been read.
+        // A failed discovery must not register or charge a partial inventory.
+        let mut handles = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|e| SubscriberError::SegmentIo {
-                path: self.segment_dir.clone(),
-                source: e,
-            })?;
-
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "qseg")
-                && let Some(seq) = Self::parse_segment_filename(&path)
-            {
-                highest_seen =
-                    Some(highest_seen.map_or(seq, |highest: SegmentSeq| highest.max(seq)));
-                let is_expired =
-                    cutoff.is_some_and(|cutoff| Self::is_file_before_cutoff(&path, cutoff));
-
-                match self.register_existing_segment(seq) {
-                    Ok(bundle_count) => found.push((seq, bundle_count)),
-                    Err(e) if is_expired => {
-                        let file_size = std::fs::metadata(&path)
-                            .map(|metadata| metadata.len())
-                            .unwrap_or(0);
-                        otel_warn!(
-                            "quiver.segment.scan",
-                            path = %path.display(),
-                            error = %e,
-                            error_type = "invalid_metadata",
-                            message = "deleting corrupt expired segment without logical loss accounting",
-                        );
-                        if let Err(e) = Self::remove_readonly_file(&path) {
-                            otel_warn!(
-                                "quiver.segment.scan",
-                                path = %path.display(),
-                                error = %e,
-                                error_type = "io",
-                            );
-                        } else {
-                            deleted.push((seq, file_size));
-                        }
-                    }
-                    Err(e) => {
-                        otel_error!(
-                            "quiver.segment.scan",
-                            path = %path.display(),
-                            error = %e,
-                            error_type = "io",
-                            message = "segment data is inaccessible and may indicate corruption",
-                        );
-                    }
+            let path = entry
+                .map_err(|e| SubscriberError::segment_io(&self.segment_dir, e))?
+                .path();
+            if path.extension().is_none_or(|ext| ext != "qseg") {
+                continue;
+            }
+            let Some(seq) = Self::parse_segment_filename(&path) else {
+                continue;
+            };
+            let segment_path = self.segment_path(seq);
+            if path != segment_path {
+                return Err(SubscriberError::segment_io(
+                    path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "noncanonical segment filename",
+                    ),
+                ));
+            }
+            discovery.highest_seen = discovery.highest_seen.max(Some(seq));
+            match SegmentHandle::open(seq, segment_path, self.read_mode) {
+                Ok(handle) => handles.push(Arc::new(handle)),
+                // Failure to open or read a file is not proof of corruption,
+                // even if its modification time makes it eligible for expiry.
+                Err(SegmentError::Io { source, .. }) => {
+                    return Err(SubscriberError::segment_io(path, source));
+                }
+                Err(e)
+                    if cutoff.is_some_and(|cutoff| Self::is_file_before_cutoff(&path, cutoff)) =>
+                {
+                    otel_warn!(
+                        "quiver.segment.scan",
+                        path = %path.display(),
+                        error = %e,
+                        error_type = "invalid_metadata",
+                        message = "expired corrupt segment is a candidate for reclamation",
+                    );
+                    discovery.expired_corrupt.push((seq, path));
+                }
+                Err(e) => {
+                    otel_error!(
+                        "quiver.segment.scan",
+                        path = %path.display(),
+                        error = %e,
+                        error_type = "io",
+                        message = "segment data is inaccessible and may indicate corruption",
+                    );
                 }
             }
         }
-
-        // Sort by sequence number
-        found.sort_by_key(|(seq, _)| *seq);
-        deleted.sort_by_key(|(seq, _)| *seq);
-
-        Ok(ScanResult {
-            found,
-            deleted,
-            highest_seen,
-        })
+        {
+            let mut segments = self.segments.write();
+            for handle in handles {
+                discovery.recovered_bytes += handle.file_size_bytes;
+                discovery.found.push((handle.seq, handle.bundle_count));
+                let _ = segments.insert(handle.seq, handle);
+            }
+        }
+        discovery.found.sort_unstable_by_key(|(seq, _)| *seq);
+        discovery
+            .expired_corrupt
+            .sort_unstable_by_key(|(seq, _)| *seq);
+        Ok(discovery)
     }
 
     /// Checks if a file's modification time is before the cutoff time.

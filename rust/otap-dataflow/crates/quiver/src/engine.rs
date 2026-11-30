@@ -415,19 +415,6 @@ impl QuiverEngine {
         // we skip read-only enforcement for segments and WAL files.
         let set_permissions_supported = probe_set_permissions_support(&config.data_dir);
 
-        // Use async WAL initialization
-        let wal_writer = initialize_wal_writer(&config, &budget, set_permissions_supported)
-            .await
-            .map_err(|e| {
-                otel_error!(
-                    "quiver.engine.init",
-                    error = %e,
-                    error_type = "io",
-                    reason = "wal_init_failed",
-                );
-                e
-            })?;
-
         // Create segment store with configured read mode and budget
         let segment_store = Arc::new(SegmentStore::with_budget(
             &segment_dir,
@@ -435,48 +422,9 @@ impl QuiverEngine {
             budget.clone(),
         ));
 
-        // Scan for existing segments from previous runs. Expired segments are
-        // validated and accounted for before deletion, but are not registered.
-        let mut next_segment_seq = 0u64;
-        let mut deleted_during_scan = Vec::new();
-        let mut startup_expired = RetentionLossCounts::default();
-        let startup_expired_items_by_shape = HashMap::new();
-        match segment_store.scan_existing_with_max_age(config.retention.max_age) {
-            Ok(scan_result) => {
-                if let Some(highest) = scan_result.highest_seen {
-                    next_segment_seq = highest.raw() + 1;
-                }
-
-                if !scan_result.found.is_empty() {
-                    otel_info!(
-                        "quiver.segment.scan",
-                        segment_count = scan_result.found.len(),
-                        next_segment_seq,
-                        message = "recovered segments from previous run",
-                    );
-                }
-                if !scan_result.deleted.is_empty() {
-                    otel_info!(
-                        "quiver.segment.scan",
-                        deleted_count = scan_result.deleted.len(),
-                        next_segment_seq,
-                    );
-                }
-                for (seq, bytes) in scan_result.deleted {
-                    startup_expired.segments += 1;
-                    startup_expired.reclaimed_bytes += bytes;
-                    deleted_during_scan.push(seq);
-                }
-            }
-            Err(e) => {
-                otel_error!(
-                    "quiver.segment.scan",
-                    error = %e,
-                    error_type = "io",
-                    message = "continuing with empty store, previously finalized data may be inaccessible",
-                );
-            }
-        }
+        let discovery = segment_store
+            .discover_existing(config.retention.max_age)
+            .map_err(|e| SegmentError::io(segment_dir, std::io::Error::other(e)))?;
 
         // Create subscriber registry with segment store as provider
         let registry_config = RegistryConfig::new(&config.data_dir);
@@ -491,18 +439,56 @@ impl QuiverEngine {
                 SegmentError::io(config.data_dir.clone(), std::io::Error::other(e))
             })?;
 
-        // If any segments were deleted during scan, force-complete them in the
-        // registry so that subscribers restored from progress.json don't try to
-        // read from files that no longer exist.
-        if !deleted_during_scan.is_empty() {
-            registry.force_complete_segments(&deleted_during_scan);
-        }
-
         // Progress files may reference segments whose files were already
-        // cleaned up. Allocate above them so that restored acknowledgements
-        // cannot hide new segments that would otherwise reuse those numbers.
-        if let Some(highest) = registry.highest_progress_segment() {
-            next_segment_seq = next_segment_seq.max(highest.raw().saturating_add(1));
+        // cleaned up. Reserve their sequence numbers as well as the ones seen
+        // on disk, including candidates for reclamation.
+        let next_segment_seq = match discovery
+            .highest_seen
+            .max(registry.highest_progress_segment())
+        {
+            Some(highest) => highest
+                .raw()
+                .checked_add(1)
+                .filter(|&next| next != u64::MAX)
+                .ok_or_else(|| SegmentError::InvalidFormat {
+                    message: "no segment sequence available after recovery".into(),
+                })?,
+            None => 0,
+        };
+        let wal_writer = initialize_wal_writer(&config, &budget, set_permissions_supported)
+            .await
+            .map_err(|e| {
+                otel_error!(
+                    "quiver.engine.init",
+                    error = %e,
+                    error_type = "io",
+                    reason = "wal_init_failed",
+                );
+                e
+            })?;
+        let scan = discovery.activate();
+        if !scan.found.is_empty() {
+            otel_info!(
+                "quiver.segment.scan",
+                segment_count = scan.found.len(),
+                next_segment_seq,
+                message = "recovered segments from previous run",
+            );
+        }
+        let mut startup_expired = RetentionLossCounts::default();
+        if !scan.deleted.is_empty() {
+            otel_info!(
+                "quiver.segment.scan",
+                deleted_count = scan.deleted.len(),
+                next_segment_seq,
+            );
+            let mut deleted = Vec::with_capacity(scan.deleted.len());
+            for (seq, bytes) in scan.deleted {
+                startup_expired.segments += 1;
+                startup_expired.reclaimed_bytes += bytes;
+                deleted.push(seq);
+            }
+            registry.force_complete_segments(&deleted);
         }
 
         // Start with empty open segment and default cursor
@@ -528,7 +514,7 @@ impl QuiverEngine {
             expired_bytes: AtomicU64::new(startup_expired.bytes),
             expired_reclaimed_bytes: AtomicU64::new(startup_expired.reclaimed_bytes),
             pending_reclaimed: Mutex::new(HashMap::new()),
-            expired_items_by_shape: RwLock::new(startup_expired_items_by_shape),
+            expired_items_by_shape: RwLock::new(HashMap::new()),
             segment_store,
             registry: registry.clone(),
             budget: budget.clone(),
@@ -1311,30 +1297,25 @@ impl QuiverEngine {
     /// guarantees that even if `used` was at the soft cap before finalization,
     /// the resulting `used` won't exceed `hard_cap`.
     async fn finalize_segment_impl(&self) -> Result<()> {
-        // Check if there's anything to finalize
-        {
-            let segment_guard = self.open_segment.lock();
+        let (seq, segment, cursor) = {
+            let mut segment_guard = self.open_segment.lock();
             if segment_guard.is_empty() {
                 return Ok(());
             }
-        }
-
-        // Swap out the segment and cursor
-        let (segment, cursor) = {
-            let mut segment_guard = self.open_segment.lock();
+            // Reserve the sequence before taking buffered data. Wrapping here
+            // could overwrite an existing segment after recovery.
+            let raw = self.next_segment_seq.load(Ordering::SeqCst);
+            let next = raw
+                .checked_add(1)
+                .ok_or_else(|| SegmentError::InvalidFormat {
+                    message: "no segment sequence available for finalization".into(),
+                })?;
+            self.next_segment_seq.store(next, Ordering::SeqCst);
             let mut cursor_guard = self.segment_cursor.lock();
             let segment = std::mem::take(&mut *segment_guard);
             let cursor = std::mem::take(&mut *cursor_guard);
-            (segment, cursor)
+            (SegmentSeq::new(raw), segment, cursor)
         };
-
-        // Double-check segment isn't empty (race condition guard)
-        if segment.is_empty() {
-            return Ok(());
-        }
-
-        // Assign a segment sequence number
-        let seq = SegmentSeq::new(self.next_segment_seq.fetch_add(1, Ordering::SeqCst));
 
         // Write the segment file (streaming serialization - no intermediate buffer)
         let segment_path = self.segment_path(seq);
@@ -5258,6 +5239,68 @@ mod tests {
             ),
             "startup expiry should report the finalized data deleted during recovery"
         );
+    }
+
+    /// Scenario: Saved subscriber progress is corrupt, with an expired corrupt segment waiting for reclamation.
+    /// Guarantees: Failed recovery preserves the file; a later successful open reclaims and accounts for it once.
+    #[tokio::test]
+    async fn startup_reclaims_corrupt_segments_only_after_restoring_progress() {
+        let dir = tempdir().expect("tempdir");
+        let config = QuiverConfig::builder()
+            .data_dir(dir.path())
+            .durability(DurabilityMode::SegmentOnly)
+            .read_mode(SegmentReadMode::Standard)
+            .retention(RetentionConfig {
+                max_age: Some(Duration::from_secs(60)),
+            })
+            .build()
+            .expect("config");
+        let segments = segment_dir(&config);
+        fs::create_dir(&segments).expect("segment directory");
+        let path = segments.join("0000000000000042.qseg");
+        let corrupt = b"invalid finalized segment";
+        fs::write(&path, corrupt).expect("write fixture");
+        backdate_segment_files(dir.path(), Duration::from_secs(3600));
+
+        let id = SubscriberId::new("recover").expect("subscriber");
+        let progress_path = crate::subscriber::progress_file_path(dir.path(), &id);
+        fs::write(&progress_path, b"damaged progress").expect("write unreadable progress");
+        let err = QuiverEngine::open(config.clone(), test_budget())
+            .await
+            .expect_err("invalid saved progress must stop recovery");
+        assert!(err.to_string().contains("quiver.sub.recover"), "{err}");
+        assert_eq!(fs::read(&path).expect("preserved on failed open"), corrupt);
+
+        crate::subscriber::write_progress_file(dir.path(), &id, SegmentSeq::new(42), &[])
+            .await
+            .expect("restore usable progress");
+        let engine = QuiverEngine::open(config, test_budget())
+            .await
+            .expect("reopen");
+        assert!(!path.exists());
+        assert_eq!(
+            engine.retention_loss_snapshot().expired,
+            RetentionLossCounts {
+                segments: 1,
+                reclaimed_bytes: corrupt.len() as u64,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// Scenario: A numeric segment path cannot be read as a regular file during startup.
+    /// Guarantees: Directory discovery errors stop open rather than admitting data with an incomplete inventory.
+    #[tokio::test]
+    async fn startup_rejects_unreadable_segment_inventory() {
+        let dir = tempdir().expect("tempdir");
+        let config = QuiverConfig::default().with_data_dir(dir.path());
+        let path = segment_dir(&config).join("0000000000000042.qseg");
+        fs::create_dir_all(&path).expect("directory in place of segment");
+        let err = QuiverEngine::open(config, test_budget())
+            .await
+            .expect_err("incomplete inventory");
+        assert!(err.to_string().contains("0000000000000042.qseg"), "{err}");
+        assert!(path.is_dir());
     }
 
     /// Scenario: An expired finalized segment fails whole-file validation at startup.

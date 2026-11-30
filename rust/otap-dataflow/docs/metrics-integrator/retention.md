@@ -40,8 +40,10 @@ bookmark or cursor implementation.
 
 ## Before any deletion
 
-1. Split [engine open][engine] into nondestructive discovery and activation.
-   Restore identities, registries, a durable inventory mapping finalized
+1. [Engine open][engine] now separates segment discovery from startup
+   reclamation: load the segment inventory and restore subscriber progress
+   before deleting expired files. The durable bookmark is still to be added.
+   Restore bookmark and store identities plus a durable inventory mapping finalized
    segments to accepted ordinals/WAL ranges, and a non-reused sequence high
    water mark. Validate required names, ranges and files before admission,
    subscriber reconciliation, startup expiry or WAL cleanup. A listing

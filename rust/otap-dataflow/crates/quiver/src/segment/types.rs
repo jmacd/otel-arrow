@@ -27,7 +27,7 @@ pub(super) const SEGMENT_VERSION: u16 = 1;
 
 /// Size of the fixed trailer at the end of the segment file.
 /// Layout: footer_size (4) + magic (8) + crc32 (4) = 16 bytes
-pub(super) const TRAILER_SIZE: usize = 16;
+pub(crate) const TRAILER_SIZE: usize = 16;
 
 /// Size of the footer for version 1.
 /// Layout: version (2) + stream_count (4) + bundle_count (4) +

@@ -87,6 +87,7 @@ pub use error::SegmentError;
 pub use open_segment::{OpenSegment, OpenSegmentBundleSummary};
 pub use reader::{ReconstructedBundle, SegmentReader};
 pub use stream_accumulator::StreamAccumulator;
+pub(crate) use types::TRAILER_SIZE;
 pub use types::{
     ChunkIndex, ManifestEntry, SegmentSeq, SlotChunkRef, StreamId, StreamKey, StreamMetadata,
 };
