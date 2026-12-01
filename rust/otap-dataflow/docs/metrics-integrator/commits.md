@@ -90,6 +90,38 @@ required record. Apply `(C,A]` once in order, honoring recorded seal/cutoff
 decisions, not today's clock. Rebuild the [child acceptance index](publication.md)
 through `A` before new admission. Preserve publication identities on resume.
 
+## First local checkpoint
+
+The embedded [first-minute evaluator][first-minute] implements genesis and
+`P=1` for the fixed edge counter. It takes a positive, UTC minute-aligned
+output epoch and reads the [raw journal](runtime.md) up to the first recorded
+cutoff, which must end that minute. Its input profile is the unversioned
+`statsd` scope, `requests` monotonic integer delta Sum, unit `1`, in aligned
+10-second cells. The resource identifies the sender by `network.peer.address`;
+the point carries one string `service`. Two senders can contribute to the
+same service. A repeated sender/service cell fails the evaluation. A cell
+from a later pane, even if admitted early, stays in raw storage.
+
+The head contains the rule profile, incarnation, epoch, cutoff ordinal and
+its raw location, and one row per observed service. The first delta and
+cumulative counts coincide. An empty minute has a cutoff and no rows.
+`evaluate_first` returns no result before the cutoff; `checkpoint` only
+reads the published result. Resume validates the head and its referenced
+cutoff. Neither a read nor a restart generates another commit.
+
+In this slice the manifest and result fit in one checksummed Quiver segment.
+The writer stages and verifies it, replaces `metrics_checkpoints/head.qseg`
+inside the locked journal namespace, and synchronizes the directory before
+exposing it. Creation publishes an explicit empty head; a missing head on
+resume is an error. The raw bookmark stays at zero. Labels are limited to
+128 bytes, an input bundle to 65,536 table rows for evaluation, the pane to
+4,096 source cells and 256 services, and the head to 1 MiB. Allow 2 MiB
+outside the raw budget for the head and its replacement. Subsequent commits,
+cumulative input baselines, OTAP export, and releasing the raw prefix remain
+separate increments.
+
+[first-minute]: ../../crates/core-nodes/src/processors/metrics_integrator/checkpoint.rs
+
 ## Acceptance
 
 - Checkpoint the [resolver fixture](fixtures.md#resolver) after establishing

@@ -1,13 +1,14 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::ControlFlow;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use otel_arrow_dfe_quiver::segment::SegmentSeq;
 use otel_arrow_dfe_quiver::{
     BundleIndex, BundleRef, DiskBudget, DurabilityMode, QuiverConfig, QuiverEngine,
-    QuiverEngineBuilder, RetentionPolicy, SegmentProvider,
+    QuiverEngineBuilder, RetentionPolicy, SegmentProvider, SegmentStore,
 };
 
 use super::{InputOrdinal, JournalError, LocalInput};
@@ -38,13 +39,33 @@ fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalErro
 /// Sole writer of a fixed local rule's raw stream. Until a checkpoint can
 /// replace the prefix, its Quiver bookmark stays at segment zero.
 pub struct InputJournal {
-    engine: Arc<QuiverEngine>,
+    pub(super) engine: Arc<QuiverEngine>,
     position: Position,
 }
 
 enum Position {
     Confirmed(Option<InputOrdinal>),
     NeedsRecovery,
+}
+
+/// Visit a pinned segment in logical order. The cutoff record itself is
+/// included when an evaluator stops the scan.
+pub(super) fn visit_segment<B>(
+    store: &SegmentStore,
+    seq: SegmentSeq,
+    accepted: &mut Option<InputOrdinal>,
+    mut visit: impl FnMut(BundleRef, InputOrdinal, LocalInput) -> Result<ControlFlow<B>, JournalError>,
+) -> Result<ControlFlow<B>, JournalError> {
+    for index in 0..store.bundle_count(seq)? {
+        let ordinal = successor(*accepted)?;
+        let location = BundleRef::new(seq, BundleIndex::new(index));
+        let input = LocalInput::replay(store.read_bundle(location)?, ordinal)?;
+        *accepted = Some(ordinal);
+        if let stop @ ControlFlow::Break(_) = visit(location, ordinal, input)? {
+            return Ok(stop);
+        }
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 impl InputJournal {
@@ -91,14 +112,9 @@ impl InputJournal {
         for raw in 0..engine.segment_store().segment_count() as u64 {
             let store = Arc::clone(engine.segment_store());
             accepted = tokio::task::spawn_blocking(move || {
-                let seq = SegmentSeq::new(raw);
-                let count = store.bundle_count(seq)?;
-                for index in 0..count {
-                    let ordinal = successor(accepted)?;
-                    let record = store.read_bundle(BundleRef::new(seq, BundleIndex::new(index)))?;
-                    let _ = LocalInput::replay(record, ordinal)?;
-                    accepted = Some(ordinal);
-                }
+                let _ = visit_segment(&store, SegmentSeq::new(raw), &mut accepted, |_, _, _| {
+                    Ok(ControlFlow::<()>::Continue(()))
+                })?;
                 Ok::<_, JournalError>(accepted)
             })
             .await??;

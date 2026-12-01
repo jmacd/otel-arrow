@@ -5,7 +5,10 @@
 //! cutoff closes the input prefix immediately before its own ordinal. It
 //! records an event-time boundary, not a claim of upstream completeness.
 
+mod checkpoint;
+mod first_minute;
 mod journal;
+pub use checkpoint::{CounterCheckpoint, FirstCounter};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
@@ -91,6 +94,15 @@ pub enum JournalError {
     /// A submitted group may already have reached durable storage.
     #[error("uncertain integrator input position; drop the writer and resume the journal")]
     RecoveryRequired,
+    /// An evaluation checkpoint could not be written or read.
+    #[error("integrator checkpoint I/O: {0}")]
+    CheckpointIo(#[from] std::io::Error),
+    /// Quiver could not encode or verify the checkpoint segment.
+    #[error(transparent)]
+    CheckpointSegment(#[from] otel_arrow_dfe_quiver::SegmentError),
+    /// The checkpoint manifest could not be encoded or decoded.
+    #[error("integrator checkpoint manifest: {0}")]
+    Manifest(#[from] serde_json::Error),
 }
 
 static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
