@@ -23,6 +23,14 @@ fn config(parent: &Path) -> QuiverConfig {
         .unwrap()
 }
 
+fn raw_segment(config: &QuiverConfig, seq: u64) -> std::path::PathBuf {
+    let stem = SegmentSeq::new(seq).to_filename_component();
+    config
+        .data_dir
+        .join("segments")
+        .join(format!("{stem}.qseg"))
+}
+
 fn fixture() -> Metrics {
     cells([120, 110, 110, 110], [2, 3, 4, 11])
 }
@@ -121,6 +129,10 @@ async fn successive_seals_retain_reader_projections() {
         .unwrap();
     let first = instance.evaluate_next().await.unwrap().unwrap();
     assert_eq!(
+        first.keep_from, 0,
+        "an early minute-two cell still needs segment zero"
+    );
+    assert_eq!(
         first.point("api", Delta),
         Some(CounterPoint {
             start: MINUTE,
@@ -171,6 +183,10 @@ async fn successive_seals_retain_reader_projections() {
         assert_eq!(s.point("db", Cumulative).unwrap().value, 11);
     };
     check_second(instance.evaluate_next().await.unwrap().unwrap());
+    assert_eq!(
+        instance.journal.engine.segment_store().segment_sequences(),
+        [SegmentSeq::new(1)]
+    );
     drop(instance);
     let mut instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
         .await
@@ -191,6 +207,14 @@ async fn successive_seals_retain_reader_projections() {
     assert_eq!((third.sequence, third.late_points), (3, 0));
     assert_eq!(third.point("api", Delta).unwrap().value, 0);
     assert_eq!(third.point("api", Cumulative).unwrap().value, 9);
+    assert!(
+        instance
+            .journal
+            .engine
+            .segment_store()
+            .segment_sequences()
+            .is_empty()
+    );
     check_second(
         instance
             .checkpoint_at(NonZeroU64::new(2).unwrap())
@@ -211,6 +235,200 @@ async fn successive_seals_retain_reader_projections() {
             .is_none()
     );
     assert!(instance.evaluate_next().await.unwrap().is_none());
+}
+
+/// Scenario: Raw intake is at capacity with an accepted cutoff, and the next two cutoffs later share a segment.
+/// Guarantees: Publishing frees the processed segment and admits the next ordinal. Restart keeps a partially processed segment and recovers a WAL-only tail after full cleanup.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn releasing_input_restores_capacity_and_preserves_partial_segments() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let seal = |n| LocalInput::Cutoff {
+        boundary_unix_nano: n * MINUTE,
+    };
+    let _ = counter.admit(vec![seal(2)]).await.unwrap();
+    counter.journal.engine.flush().await.unwrap();
+    let budget = Arc::clone(counter.journal.engine.budget());
+    let other_usage = budget.soft_cap_headroom() + 1;
+    budget.add(other_usage);
+    assert!(
+        matches!(counter.admit(vec![seal(3)]).await, Err(JournalError::Storage(e)) if e.is_at_capacity())
+    );
+    assert_eq!(counter.evaluate_next().await.unwrap().unwrap().keep_from, 1);
+    assert_eq!(counter.journal.engine.segment_store().segment_count(), 0);
+    let admitted = counter.admit(vec![seal(3)]).await.unwrap();
+    assert_eq!(admitted.start().0.get(), 2);
+    budget.remove(other_usage);
+    let _ = counter.admit(vec![seal(4)]).await.unwrap();
+    let second = counter.evaluate_next().await.unwrap().unwrap();
+    assert_eq!((second.sequence, second.keep_from), (2, 1));
+    drop(counter);
+
+    let mut counter = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        counter
+            .checkpoint_at(NonZeroU64::MIN)
+            .unwrap()
+            .unwrap()
+            .sequence,
+        1
+    );
+    let third = counter.evaluate_next().await.unwrap().unwrap();
+    assert_eq!(
+        (
+            third.sequence,
+            third.processed_through.0.get(),
+            third.keep_from
+        ),
+        (3, 3, 2)
+    );
+    let _ = counter.admit(vec![seal(5)]).await.unwrap();
+    assert!(
+        counter
+            .journal
+            .engine
+            .segment_store()
+            .segment_sequences()
+            .is_empty(),
+        "fourth cutoff is only in the WAL"
+    );
+    drop(counter);
+    let mut counter = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        counter.journal.accepted_through().unwrap().unwrap().0.get(),
+        4
+    );
+    assert_eq!(counter.evaluate_next().await.unwrap().unwrap().sequence, 4);
+    assert!(counter.evaluate_next().await.unwrap().is_none());
+}
+
+/// Scenario: The checkpoint publishes but its following bookmark replacement fails.
+/// Guarantees: The old pin protects input; resume reconciles the already published sequence, reclaims its segment, and continues after the released ordinal.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn published_head_reconciles_a_lagging_pin() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _ = instance.admit(vec![cutoff()]).await.unwrap();
+    instance.journal.engine.flush().await.unwrap();
+    let segment = raw_segment(&config, 0);
+    let fault = config.data_dir.join("quiver.replay").join("bookmark.tmp");
+    fs::create_dir(&fault).unwrap();
+    assert!(matches!(
+        instance.evaluate_next().await,
+        Err(JournalError::PublishedRetention { sequence: 1, .. })
+    ));
+    assert_eq!(
+        instance.checkpoint().unwrap().unwrap().sequence,
+        1,
+        "the published view remains readable"
+    );
+    assert!(
+        instance.admit(vec![cutoff()]).await.is_err(),
+        "resume before new writes"
+    );
+    assert_eq!(
+        instance.journal.engine.replay_keep_from(),
+        Some(SegmentSeq::new(0))
+    );
+    assert!(segment.is_file());
+    drop(instance);
+    fs::remove_dir(fault).unwrap();
+    let mut instance = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(instance.checkpoint().unwrap().unwrap().sequence, 1);
+    assert!(instance.evaluate_next().await.unwrap().is_none());
+    assert!(!segment.exists());
+    drop(instance);
+    let mut instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        instance
+            .admit(vec![LocalInput::Cutoff {
+                boundary_unix_nano: 3 * MINUTE
+            }])
+            .await
+            .unwrap()
+            .start()
+            .0
+            .get(),
+        2
+    );
+}
+
+/// Scenario: All raw segments have been reclaimed; the next physical WAL frame skips one logical input ordinal.
+/// Guarantees: Resume starts at the durable cutoff and refuses the gap rather than deriving a new ordinal from the surviving record.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn refuses_gap_after_released_prefix() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _ = counter.admit(vec![cutoff()]).await.unwrap();
+    let _ = counter.evaluate_next().await.unwrap().unwrap();
+    let next = InputOrdinal::FIRST.next().unwrap();
+    let invalid = cutoff().into_bundle(next.next().unwrap()).unwrap();
+    let _ = counter
+        .journal
+        .engine
+        .ingest_group(&[invalid])
+        .await
+        .unwrap();
+    drop(counter);
+    assert!(
+        matches!(FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE).await,
+        Err(JournalError::Ordinal { expected, found: 3 }) if expected == next)
+    );
+    assert!(
+        raw_segment(&config, 1).is_file(),
+        "keep the required suffix for diagnosis"
+    );
+}
+
+/// Scenario: The raw bookmark has been advanced past the checkpoint, with an unpublished segment still on disk.
+/// Guarantees: Owner validation fails under lock before Quiver discards the unpublished segment or deletes any released files.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn ahead_pin_preserves_startup_evidence() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _ = instance.admit(vec![cutoff()]).await.unwrap();
+    let engine = &instance.journal.engine;
+    engine.flush().await.unwrap();
+    engine
+        .advance_replay_bookmark(SegmentSeq::new(1))
+        .await
+        .unwrap();
+    let old = raw_segment(&config, 0);
+    let tmp = raw_segment(&config, 1);
+    drop(instance);
+    fs::write(&tmp, b"unpublished").unwrap();
+    assert!(matches!(
+        FirstCounter::resume(config, INCARNATION, CAP, MINUTE).await,
+        Err(JournalError::Invalid(
+            "raw bookmark does not cover the checkpoint recovery range"
+        ))
+    ));
+    assert!(old.is_file());
+    assert_eq!(fs::read(tmp).unwrap(), b"unpublished");
 }
 
 /// Scenario: Two complete minutes share one admission; the second delta fits on its own but overflows the published epoch total.

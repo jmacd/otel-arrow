@@ -125,12 +125,25 @@ as-of requests report a history gap; a future sequence is not yet available.
 The writer stages and verifies it, replaces `metrics_checkpoints/head.qseg`
 inside the locked journal namespace, and synchronizes the directory before
 exposing it. Creation publishes an explicit empty head; a missing head on
-resume is an error. The raw bookmark stays at zero. Labels are limited to
+resume is an error.
+
+The latest head also records the first raw segment still needed (`K`).
+An early cell keeps its source segment. Otherwise, a cutoff partway through
+a segment keeps the segment for the following bundles; a cutoff at the end
+releases it. The older public snapshot remains readable from the head alone.
+Only after publishing does the writer advance the Quiver bookmark and reclaim
+eligible files. If the bookmark update fails, the new commit remains readable;
+resume before admitting more input. Restart verifies the head under the raw
+writer lock before storage recovery can discard files. A lagging bookmark
+catches up without another commit; a bookmark ahead of `K` stops recovery.
+Heads written before `K` was recorded retain the prefix from zero until the
+next publication.
+
+Labels are limited to
 128 bytes, an input bundle to 65,536 table rows for evaluation, the pane to
 4,096 source cells, the epoch to 256 services, and the head to 1 MiB. Allow
 2 MiB outside the raw budget for the head and its replacement. Configurable
-history, cumulative input baselines, OTAP export, and releasing the raw prefix remain
-separate increments.
+history, cumulative input baselines and OTAP export remain separate increments.
 
 [minute-evaluator]: ../../crates/core-nodes/src/processors/metrics_integrator/checkpoint.rs
 

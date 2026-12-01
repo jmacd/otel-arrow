@@ -103,6 +103,15 @@ pub enum JournalError {
     /// The checkpoint manifest could not be encoded or decoded.
     #[error("integrator checkpoint manifest: {0}")]
     Manifest(#[from] serde_json::Error),
+    /// The head is durable, but its raw bookmark update requires recovery.
+    #[error("commit {sequence} is published; resume to reconcile its raw bookmark: {source}")]
+    PublishedRetention {
+        /// Already published commit sequence.
+        sequence: u64,
+        /// Error from the bookmark durability barrier.
+        #[source]
+        source: otel_arrow_dfe_quiver::QuiverError,
+    },
     /// An as-of read requested a commit older than the retained snapshots.
     #[error("counter commit {requested} expired; earliest available commit is {earliest}")]
     HistoryExpired {

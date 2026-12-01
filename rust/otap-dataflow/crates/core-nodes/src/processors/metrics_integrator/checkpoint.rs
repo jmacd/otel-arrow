@@ -21,7 +21,7 @@ use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentReader, SegmentSeq, Seg
 use otel_arrow_dfe_quiver::{BundleIndex, BundleRef, QuiverConfig, QuiverEngine, SegmentProvider};
 use serde::{Deserialize, Serialize};
 
-use super::journal::visit_segment;
+use super::journal::{RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
 #[cfg(test)]
@@ -73,9 +73,37 @@ pub struct CounterCheckpoint {
     cumulative: BTreeMap<String, i64>,
     marker: BundleRef,
     replay_from: Option<SourceRef>,
+    keep_from: u64,
 }
 
 impl CounterCheckpoint {
+    fn recovery_start(&self) -> Result<RecoveryStart, JournalError> {
+        let segment = SegmentSeq::new(self.keep_from);
+        if self.keep_from == 0 {
+            return Ok(RecoveryStart::GENESIS);
+        }
+        // A cutoff at the end of a fully processed segment can replace the
+        // entire raw prefix, even if no subsequent segment exists yet.
+        if self.replay_from.is_none() && segment == self.marker.segment_seq.next() {
+            return Ok(RecoveryStart {
+                segment,
+                before: Some(self.processed_through),
+            });
+        }
+        let first = self
+            .replay_from
+            .unwrap_or_else(|| SourceRef::new(self.processed_through, self.marker));
+        if first.segment != self.keep_from {
+            return Err(JournalError::Invalid(
+                "raw bookmark does not match the first required segment",
+            ));
+        }
+        Ok(RecoveryStart {
+            segment,
+            before: first.before_segment()?,
+        })
+    }
+
     /// Read either projection at this cut, without consuming any state.
     #[must_use]
     pub fn point(&self, service: &str, temporality: CounterTemporality) -> Option<CounterPoint> {
@@ -114,6 +142,18 @@ impl SourceRef {
     fn location(self) -> BundleRef {
         BundleRef::new(SegmentSeq::new(self.segment), BundleIndex::new(self.bundle))
     }
+
+    fn before_segment(self) -> Result<Option<InputOrdinal>, JournalError> {
+        let before = self
+            .ordinal
+            .get()
+            .checked_sub(u64::from(self.bundle) + 1)
+            .filter(|&n| n >= self.segment && (self.segment != 0 || n == 0))
+            .ok_or(JournalError::Invalid(
+                "invalid checkpoint segment/ordinal anchor",
+            ))?;
+        Ok(NonZeroU64::new(before).map(InputOrdinal))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,7 +178,14 @@ enum Commit {
         cutoff: SourceRef,
         replay_from: Option<SourceRef>,
         late_points: u64,
+        // Original v2 heads retained the whole input history.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        keep_from: u64,
     },
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 static LEGACY_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
@@ -188,6 +235,7 @@ fn head_bundle(
             cutoff: SourceRef::new(s.processed_through, s.marker),
             replay_from: s.replay_from,
             late_points: s.late_points,
+            keep_from: s.keep_from,
         }),
     })?;
     let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
@@ -266,7 +314,7 @@ fn decode(
             "checkpoint incarnation or rule epoch mismatch",
         ));
     }
-    let (sequence, cutoff, replay_from, late_points) = match manifest.commit {
+    let (sequence, cutoff, replay_from, late_points, keep_from) = match manifest.commit {
         Commit::Genesis if batch.num_rows() == 0 => return Ok(None),
         Commit::First(cutoff) if legacy => {
             // A v1 head left early cells in the pinned prefix without an index.
@@ -275,14 +323,15 @@ fn decode(
                 segment: 0,
                 bundle: 0,
             });
-            (1, cutoff, replay, 0)
+            (1, cutoff, replay, 0, 0)
         }
         Commit::Sealed {
             sequence,
             cutoff,
             replay_from,
             late_points,
-        } if !legacy => (sequence, cutoff, replay_from, late_points),
+            keep_from,
+        } if !legacy => (sequence, cutoff, replay_from, late_points, keep_from),
         _ => {
             return Err(JournalError::Invalid(
                 "invalid commit for checkpoint profile",
@@ -290,6 +339,10 @@ fn decode(
         }
     };
     let end = boundary(epoch, sequence)?;
+    let _ = cutoff.before_segment()?;
+    if let Some(from) = replay_from {
+        let _ = from.before_segment()?;
+    }
     if cutoff.ordinal.get() < sequence
         || (sequence == 1 && late_points != 0)
         || replay_from
@@ -328,7 +381,7 @@ fn decode(
             let _ = by_service.insert(key.to_owned(), value);
         }
     }
-    Ok(Some(CounterCheckpoint {
+    let snapshot = CounterCheckpoint {
         sequence,
         processed_through: InputOrdinal(cutoff.ordinal),
         epoch_start: epoch,
@@ -338,7 +391,10 @@ fn decode(
         marker: cutoff.location(),
         replay_from,
         late_points,
-    }))
+        keep_from,
+    };
+    let _ = snapshot.recovery_start()?;
+    Ok(Some(snapshot))
 }
 
 fn load(path: &Path, incarnation: u128, epoch: u64) -> Result<History, JournalError> {
@@ -371,6 +427,7 @@ fn load(path: &Path, incarnation: u128, epoch: u64) -> Result<History, JournalEr
             && (prev.sequence.checked_add(1) != Some(s.sequence)
                 || prev.marker >= s.marker
                 || prev.processed_through >= s.processed_through
+                || prev.keep_from > s.keep_from
                 || cumulative_counts(Some(prev), &s.by_service)? != s.cumulative)
         {
             return Err(JournalError::Invalid("discontinuous checkpoint history"));
@@ -427,7 +484,14 @@ pub struct FirstCounter {
     incarnation: u128,
     epoch: u64,
     head: History,
-    publishing: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Ready,
+    Publishing,
+    Reconciling,
 }
 
 impl FirstCounter {
@@ -453,7 +517,7 @@ impl FirstCounter {
             incarnation,
             epoch,
             head,
-            publishing: false,
+            phase: Phase::Ready,
         })
     }
 
@@ -465,30 +529,61 @@ impl FirstCounter {
         epoch: u64,
     ) -> Result<Self, JournalError> {
         check_epoch(epoch)?;
-        let journal = InputJournal::resume(config, incarnation, raw_capacity).await?;
+        let dir = config.data_dir.join(DIRECTORY);
+        let (journal, head) =
+            InputJournal::resume_with_checkpoint(config, incarnation, raw_capacity, move |end| {
+                File::open(&dir)?.sync_all()?;
+                let head = load(&dir.join(HEAD), incarnation, epoch)?;
+                let start = if let Some(s) = head.last() {
+                    if s.marker.segment_seq >= end {
+                        return Err(JournalError::Invalid(
+                            "checkpoint cutoff beyond finalized input",
+                        ));
+                    }
+                    s.recovery_start()?
+                } else {
+                    RecoveryStart::GENESIS
+                };
+                Ok((start, head))
+            })
+            .await?;
         let engine = Arc::clone(&journal.engine);
         let accepted = journal.accepted_through()?;
         let head = tokio::task::spawn_blocking(move || {
             let dir = engine.config().data_dir.join(DIRECTORY);
-            File::open(&dir)?.sync_all()?;
-            let head = load(&dir.join(HEAD), incarnation, epoch)?;
+            let pinned = engine.replay_keep_from().expect("bookmarked store");
             for s in &head {
                 if Some(s.processed_through) > accepted {
                     return Err(JournalError::Invalid(
                         "checkpoint is ahead of accepted input",
                     ));
                 }
-                let record = engine.segment_store().read_bundle(s.marker)?;
-                if LocalInput::replay(record, s.processed_through)?
-                    != (LocalInput::Cutoff {
-                        boundary_unix_nano: s.boundary,
-                    })
-                {
-                    return Err(JournalError::Invalid(
-                        "checkpoint references the wrong cutoff",
-                    ));
+                // Materialized public snapshots outlive their raw references.
+                // A lagging pin still lets us verify the original evidence.
+                if s.marker.segment_seq >= pinned {
+                    let store = engine.segment_store();
+                    let record = store.read_bundle(s.marker)?;
+                    if LocalInput::replay(record, s.processed_through)?
+                        != (LocalInput::Cutoff {
+                            boundary_unix_nano: s.boundary,
+                        })
+                    {
+                        return Err(JournalError::Invalid(
+                            "checkpoint references the wrong cutoff",
+                        ));
+                    }
+                    if s.keep_from > s.marker.segment_seq.raw()
+                        && s.marker.bundle_index.raw().checked_add(1)
+                            != Some(store.bundle_count(s.marker.segment_seq)?)
+                    {
+                        return Err(JournalError::Invalid(
+                            "raw bookmark would release unprocessed bundles",
+                        ));
+                    }
                 }
-                if let Some(from) = s.replay_from {
+                if let Some(from) = s.replay_from
+                    && from.location().segment_seq >= pinned
+                {
                     let record = engine.segment_store().read_bundle(from.location())?;
                     if !matches!(
                         LocalInput::replay(record, InputOrdinal(from.ordinal))?,
@@ -510,12 +605,15 @@ impl FirstCounter {
             Ok(head)
         })
         .await??;
+        if let Some(s) = head.last() {
+            Self::release_prefix(&journal, s).await?;
+        }
         Ok(Self {
             journal,
             incarnation,
             epoch,
             head,
-            publishing: false,
+            phase: Phase::Ready,
         })
     }
 
@@ -524,13 +622,23 @@ impl FirstCounter {
         &mut self,
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
-        let _ = self.checkpoint()?;
+        self.check_ready()?;
         self.journal.admit(inputs).await
+    }
+
+    fn check_ready(&self) -> Result<(), JournalError> {
+        let _ = self.checkpoint()?;
+        if self.phase == Phase::Reconciling {
+            return Err(JournalError::Invalid(
+                "published checkpoint needs raw retention recovery; resume the instance",
+            ));
+        }
+        Ok(())
     }
 
     /// Latest published minute, if any. Reading neither evaluates nor consumes input.
     pub fn checkpoint(&self) -> Result<Option<&CounterCheckpoint>, JournalError> {
-        if self.publishing {
+        if self.phase == Phase::Publishing {
             return Err(JournalError::Invalid(
                 "checkpoint publication unresolved; resume the instance",
             ));
@@ -573,13 +681,14 @@ impl FirstCounter {
     /// Publish at most one new minute, returning `None` when its cutoff has
     /// not been admitted. Keep both snapshots visible together after sync.
     pub async fn evaluate_next(&mut self) -> Result<Option<&CounterCheckpoint>, JournalError> {
-        let previous = self.checkpoint()?;
+        self.check_ready()?;
+        let previous = self.head.last().map(AsRef::as_ref);
         let Some(next) = self.next_candidate(previous).await? else {
             return Ok(None);
         };
         let mut history: History = self.head.last().cloned().into_iter().collect();
         history.push(Arc::new(next));
-        self.publishing = true;
+        self.phase = Phase::Publishing;
         self.head = publish(
             Arc::clone(&self.journal.engine),
             self.incarnation,
@@ -587,8 +696,31 @@ impl FirstCounter {
             history,
         )
         .await?;
-        self.publishing = false;
+        self.phase = Phase::Reconciling;
+        Self::release_prefix(&self.journal, self.head.last().expect("published a cutoff")).await?;
+        self.phase = Phase::Ready;
         self.checkpoint()
+    }
+
+    async fn release_prefix(
+        journal: &InputJournal,
+        head: &CounterCheckpoint,
+    ) -> Result<(), JournalError> {
+        if head.keep_from == 0 {
+            return Ok(());
+        }
+        let engine = Arc::clone(&journal.engine);
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(head.keep_from))
+            .await
+            .map_err(|source| JournalError::PublishedRetention {
+                sequence: head.sequence,
+                source,
+            })?;
+        // A crash after advance may leave released segments on disk. Use
+        // Quiver's normal cleanup gate even when the bookmark already matches.
+        let _ = tokio::task::spawn_blocking(move || engine.cleanup_completed_segments()).await??;
+        Ok(())
     }
 
     async fn next_candidate(
@@ -614,6 +746,10 @@ impl FirstCounter {
                 from.location(),
                 NonZeroU64::new(from.ordinal.get() - 1).map(InputOrdinal),
             ),
+            Some(s) if s.keep_from > s.marker.segment_seq.raw() => (
+                BundleRef::new(SegmentSeq::new(s.keep_from), BundleIndex::new(0)),
+                Some(s.processed_through),
+            ),
             Some(s) => (
                 BundleRef::new(s.marker.segment_seq, s.marker.bundle_index.next()),
                 Some(s.processed_through),
@@ -625,9 +761,12 @@ impl FirstCounter {
         };
         let mut pane = CounterPane::default();
         let mut deferred = None;
-        for seq in
-            first.segment_seq.raw()..self.journal.engine.segment_store().segment_count() as u64
-        {
+        let finalized_end = self
+            .journal
+            .engine
+            .replay_finalized_end()
+            .expect("bookmarked store");
+        for seq in first.segment_seq.raw()..finalized_end.raw() {
             let store = Arc::clone(self.journal.engine.segment_store());
             let (next, folded, earliest, stop) = tokio::task::spawn_blocking(move || {
                 let stop = visit_segment(
@@ -671,6 +810,20 @@ impl FirstCounter {
             pane = folded;
             deferred = earliest;
             if let ControlFlow::Break((marker, ordinal)) = stop {
+                let keep_from = if let Some(from) = deferred {
+                    from.segment
+                } else if marker.bundle_index.raw().checked_add(1)
+                    == Some(
+                        self.journal
+                            .engine
+                            .segment_store()
+                            .bundle_count(marker.segment_seq)?,
+                    )
+                {
+                    marker.segment_seq.next().raw()
+                } else {
+                    marker.segment_seq.raw()
+                };
                 return Ok(Some(CounterCheckpoint {
                     sequence,
                     processed_through: ordinal,
@@ -681,6 +834,7 @@ impl FirstCounter {
                     late_points: pane.late_points,
                     marker,
                     replay_from: deferred,
+                    keep_from,
                 }));
             }
         }

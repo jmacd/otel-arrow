@@ -24,7 +24,8 @@ use crate::segment::{
 use crate::subscriber::{BundleIndex, BundleRef, SegmentProvider, SubscriberError};
 
 /// Maximum number of maintenance cycles a pending delete is retried before
-/// the entry is abandoned and the budget is forcibly released.
+/// an ordinary store abandons the entry and releases its budget. Replay
+/// stores retain the charge until removal is confirmed.
 ///
 /// When a deletion consistently fails (e.g. permanent permission error),
 /// the segment's budget bytes are released after this many attempts to
@@ -298,8 +299,8 @@ pub struct SegmentStore {
     budget: Option<Arc<DiskBudget>>,
     pub(crate) replay: Option<Arc<ReplayBookmark>>,
     /// Segments pending deletion (e.g., file still in use or transient I/O error).
-    /// Entries are retried each maintenance cycle and evicted after
-    /// [`MAX_DELETE_ATTEMPTS`] failures (releasing the budget with an error log).
+    /// Ordinary stores evict after [`MAX_DELETE_ATTEMPTS`] failures. A replay
+    /// store keeps retrying rather than spending bytes still occupied on disk.
     pending_deletes: Mutex<HashMap<SegmentSeq, PendingDelete>>,
 }
 
@@ -360,7 +361,7 @@ impl SegmentStore {
         let mut pending = self.pending_deletes.lock();
         let _ = pending
             .entry(seq)
-            .and_modify(|p| p.file_size = file_size)
+            .and_modify(|p| p.file_size = p.file_size.max(file_size))
             .or_insert(PendingDelete {
                 file_size,
                 attempts: 0,
@@ -538,52 +539,44 @@ impl SegmentStore {
 
         // Attempt to delete the file from disk.
         let path = self.segment_path(seq);
-        if path.exists() {
-            match Self::remove_readonly_file(&path) {
-                Ok(()) => {
-                    // File deleted -- release budget bytes.
-                    if let (Some(budget), Some(size)) = (&self.budget, file_size) {
-                        budget.remove(size);
-                    }
-                    Ok(file_size)
+        match Self::unlink_if_present(&path) {
+            Ok(()) => {
+                // File deleted -- release budget bytes.
+                if let (Some(budget), Some(size)) = (&self.budget, file_size) {
+                    budget.remove(size);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Raced with external deletion -- file is gone, release budget.
-                    if let (Some(budget), Some(size)) = (&self.budget, file_size) {
-                        budget.remove(size);
-                    }
-                    Ok(file_size)
-                }
-                Err(e) => {
-                    // File still on disk (sharing violation, permission error, etc.).
-                    // Defer deletion and keep the budget charged until the file is
-                    // actually removed.
-                    if Self::is_sharing_violation(&e) {
-                        otel_debug!(
-                            "quiver.segment.drop",
-                            segment = seq.raw(),
-                            phase = "deferred",
-                        );
-                    } else {
-                        otel_warn!(
+                Ok(file_size)
+            }
+            Err(e) => {
+                // File still on disk (sharing violation, permission error, etc.).
+                // Defer deletion and keep the budget charged until the file is
+                // actually removed.
+                if Self::is_sharing_violation(&e) {
+                    otel_debug!(
                         "quiver.segment.drop",
-                            segment = seq.raw(),
-                            error = %e,
-                            error_type = "io",
-                            phase = "deferred",
-                            message = "Failed to delete segment, deferring for retry",
-                        );
-                    }
-                    self.defer_delete(seq, file_size.unwrap_or(0));
-                    Ok(None)
+                        segment = seq.raw(),
+                        phase = "deferred",
+                    );
+                } else {
+                    otel_warn!(
+                    "quiver.segment.drop",
+                        segment = seq.raw(),
+                        error = %e,
+                        error_type = "io",
+                        phase = "deferred",
+                        message = "Failed to delete segment, deferring for retry",
+                    );
                 }
+                self.defer_delete(seq, file_size.unwrap_or(0));
+                Ok(None)
             }
-        } else {
-            // File doesn't exist on disk -- release budget.
-            if let (Some(budget), Some(size)) = (&self.budget, file_size) {
-                budget.remove(size);
-            }
-            Ok(file_size)
+        }
+    }
+
+    fn unlink_if_present(path: &Path) -> std::io::Result<()> {
+        match Self::remove_readonly_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 
@@ -645,8 +638,8 @@ impl SegmentStore {
     /// counter is incremented and the next retry is scheduled with
     /// exponential backoff (see [`BASE_RETRY_INTERVAL`] /
     /// [`MAX_RETRY_INTERVAL`]).  After [`MAX_DELETE_ATTEMPTS`] consecutive
-    /// failures the entry is **evicted**: the budget bytes are released and
-    /// an error is logged so operators can investigate the orphaned file.
+    /// failures an ordinary store releases the charge and logs an error. A
+    /// bookmarked store retains the entry and charge through repeated errors.
     ///
     /// Entries whose backoff timer has not yet elapsed are skipped so that
     /// callers can invoke this method on every ingest cycle without
@@ -675,21 +668,13 @@ impl SegmentStore {
                 continue;
             }
             let path = self.segment_path(seq);
-            if !path.exists() {
-                // File was deleted externally -- release budget and remove from pending.
-                let _ = self.pending_deletes.lock().remove(&seq);
-                if let Some(budget) = &self.budget {
-                    budget.remove(pd.file_size);
-                }
-                results.removed.push((seq, pd.file_size));
-                continue;
-            }
-
-            match Self::remove_readonly_file(&path) {
+            match Self::unlink_if_present(&path) {
                 Ok(()) => {
-                    let _ = self.pending_deletes.lock().remove(&seq);
-                    if let Some(budget) = &self.budget {
-                        budget.remove(pd.file_size);
+                    if let Some(removed) = self.pending_deletes.lock().remove(&seq) {
+                        if let Some(budget) = &self.budget {
+                            budget.remove(removed.file_size);
+                        }
+                        results.removed.push((seq, removed.file_size));
                     }
                     otel_debug!(
                         "quiver.segment.drop",
@@ -697,13 +682,12 @@ impl SegmentStore {
                         phase = "deferred",
                         message = "Successfully deleted deferred segment on retry",
                     );
-                    results.removed.push((seq, pd.file_size));
                 }
                 Err(e) if Self::is_sharing_violation(&e) => {
                     // Still in use -- schedule next retry with backoff.
                     let mut pending = self.pending_deletes.lock();
                     if let Some(entry) = pending.get_mut(&seq) {
-                        entry.attempts += 1;
+                        entry.attempts = entry.attempts.saturating_add(1);
                         entry.next_retry_at = now + entry.backoff;
                         entry.backoff = (entry.backoff * 2).min(MAX_RETRY_INTERVAL);
                     }
@@ -711,7 +695,7 @@ impl SegmentStore {
                         "quiver.segment.drop",
                         segment = seq.raw(),
                         phase = "deferred",
-                        attempt = pd.attempts + 1,
+                        attempt = pd.attempts.saturating_add(1),
                         message = "Segment still in use, will retry deletion after backoff",
                     );
                 }
@@ -719,7 +703,7 @@ impl SegmentStore {
                     // Other error -- schedule next retry with backoff.
                     let mut pending = self.pending_deletes.lock();
                     if let Some(entry) = pending.get_mut(&seq) {
-                        entry.attempts += 1;
+                        entry.attempts = entry.attempts.saturating_add(1);
                         entry.next_retry_at = now + entry.backoff;
                         entry.backoff = (entry.backoff * 2).min(MAX_RETRY_INTERVAL);
                     }
@@ -729,7 +713,7 @@ impl SegmentStore {
                         error = %e,
                         error_type = "io",
                         phase = "deferred",
-                        attempt = pd.attempts + 1,
+                        attempt = pd.attempts.saturating_add(1),
                         message = "Failed to delete deferred segment, will retry after backoff",
                     );
                 }
@@ -739,7 +723,7 @@ impl SegmentStore {
         // Evict entries that have exceeded the maximum retry count.
         // Release their budget bytes so persistent errors don't cause a
         // permanent budget leak.
-        {
+        if self.replay.is_none() {
             let mut pending = self.pending_deletes.lock();
             let abandoned: Vec<(SegmentSeq, u64)> = pending
                 .iter()
@@ -1714,6 +1698,65 @@ mod tests {
             0,
             "budget should be released after abandoning"
         );
+    }
+
+    /// Scenario: A released segment in a bookmarked store remains undeletable beyond the ordinary retry limit.
+    /// Guarantees: The bytes stay charged across failures and are released exactly once after a successful unlink.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn bookmarked_retry_keeps_charge_until_unlinked() {
+        use crate::segment::test_utils::{
+            TestBundle, make_batch, slot_descriptors, test_fingerprint, test_schema,
+        };
+        use crate::{DurabilityMode, QuiverConfig, QuiverEngine};
+        let parent = tempdir().unwrap();
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .durability(DurabilityMode::SegmentOnly)
+            .read_mode(SegmentReadMode::Standard)
+            .build()
+            .unwrap();
+        let engine = QuiverEngine::builder(config)
+            .create_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .unwrap();
+        let batch = make_batch(&test_schema(), &[1], &["a"]);
+        let bundle = TestBundle::new(slot_descriptors()).with_payload(
+            crate::record_bundle::SlotId::new(0),
+            test_fingerprint(),
+            batch,
+        );
+        engine.ingest(&bundle).await.unwrap();
+        engine.flush().await.unwrap();
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(1))
+            .await
+            .unwrap();
+        let store = engine.segment_store();
+        let seq = SegmentSeq::new(0);
+        let path = store.segment_path(seq);
+        let saved = path.with_extension("saved");
+        let bytes = store.segment_file_size(seq).unwrap();
+        let used = engine.budget().used();
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(store.delete_segment(seq).unwrap(), None);
+        store.pending_deletes.lock().get_mut(&seq).unwrap().attempts = MAX_DELETE_ATTEMPTS;
+        assert_eq!(store.retry_pending_deletes(), 0);
+        assert_eq!(engine.budget().used(), used);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        store
+            .pending_deletes
+            .lock()
+            .get_mut(&seq)
+            .unwrap()
+            .next_retry_at = Instant::now();
+        assert_eq!(store.retry_pending_deletes(), 1);
+        assert_eq!(store.retry_pending_deletes(), 0);
+        assert_eq!(engine.budget().used(), used - bytes);
+        assert!(!path.exists());
     }
 
     #[test]

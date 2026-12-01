@@ -36,8 +36,22 @@ fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalErro
         .ok_or(JournalError::Invalid("input ordinal space exhausted"))
 }
 
-/// Sole writer of a fixed local rule's raw stream. Until a checkpoint can
-/// replace the prefix, its Quiver bookmark stays at segment zero.
+/// The published owner checkpoint accounts for all ordinals before the
+/// first bundle of `segment`. That segment may be the next one to be written.
+pub(super) struct RecoveryStart {
+    pub segment: SegmentSeq,
+    pub before: Option<InputOrdinal>,
+}
+
+impl RecoveryStart {
+    pub const GENESIS: Self = Self {
+        segment: SegmentSeq::new(0),
+        before: None,
+    };
+}
+
+/// Sole writer of a fixed local rule's raw stream. Only a verified owner
+/// checkpoint can replace a released prefix.
 pub struct InputJournal {
     pub(super) engine: Arc<QuiverEngine>,
     position: Position,
@@ -95,22 +109,39 @@ impl InputJournal {
         incarnation: u128,
         raw_capacity: u64,
     ) -> Result<Self, JournalError> {
-        let engine = storage(config, raw_capacity)?
+        Self::resume_with_checkpoint(config, incarnation, raw_capacity, |_| {
+            Ok((RecoveryStart::GENESIS, ()))
+        })
+        .await
+        .map(|(journal, ())| journal)
+    }
+
+    pub(super) async fn resume_with_checkpoint<T: Send + 'static>(
+        config: QuiverConfig,
+        incarnation: u128,
+        raw_capacity: u64,
+        load: impl FnOnce(SegmentSeq) -> Result<(RecoveryStart, T), JournalError> + Send + 'static,
+    ) -> Result<(Self, T), JournalError> {
+        let (engine, (start, state)) = storage(config, raw_capacity)?
             .resume_replay_bookmark(OWNER, incarnation)
-            .build()
+            .build_with_replay_check(move |pinned| {
+                let (start, state) = load(pinned.end)?;
+                if pinned.start > start.segment || start.segment > pinned.end {
+                    return Err(JournalError::Invalid(
+                        "raw bookmark does not cover the checkpoint recovery range",
+                    ));
+                }
+                Ok((start, state))
+            })
             .await?;
-        if engine.replay_keep_from() != Some(SegmentSeq::new(0)) {
-            return Err(JournalError::Invalid(
-                "cannot resume a released prefix without a checkpoint",
-            ));
-        }
         // Quiver has rebuilt the admitted WAL tail. Publish any remainder
         // so finalized records and WAL-only records use the same decoder.
         engine.flush().await?;
-        let mut accepted = None;
-        // Quiver verified a dense segment inventory starting at zero. No
-        // other caller has the writer. Scan a segment at a time off-core.
-        for raw in 0..engine.segment_store().segment_count() as u64 {
+        let mut accepted = start.before;
+        // After WAL recovery the exclusive end is absolute, even when old
+        // files have already been unlinked or some await reclamation.
+        let end = engine.replay_finalized_end().expect("bookmarked store");
+        for raw in start.segment.raw()..end.raw() {
             let store = Arc::clone(engine.segment_store());
             accepted = tokio::task::spawn_blocking(move || {
                 let _ =
@@ -121,10 +152,13 @@ impl InputJournal {
             })
             .await??;
         }
-        Ok(Self {
-            engine,
-            position: Position::Confirmed(accepted),
-        })
+        Ok((
+            Self {
+                engine,
+                position: Position::Confirmed(accepted),
+            },
+            state,
+        ))
     }
 
     /// Highest contiguous confirmed ordinal, or `None` for an empty journal.

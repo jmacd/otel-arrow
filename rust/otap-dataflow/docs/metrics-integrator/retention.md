@@ -18,9 +18,10 @@ In WAL mode the same record carries the accepted WAL end and the end
 already covered by finalized segments. A successful `ingest` is a durable
 bundle admission. `ingest_group` makes one such decision for a slice of
 bundles. Restart rebuilds the accepted tail without duplicating finalized
-data or accepting just the first frames of a speculative group. Source-level
-deduplication, integrator input ordinals and retirement of multiple owners
-are separate work.
+data or accepting just the first frames of a speculative group. The fixed
+counter [checkpoint](commits.md#local-minute-checkpoints) links these records
+to logical input ordinals and releases the processed prefix. Source-level
+deduplication and retirement of multiple owners are separate work.
 
 ## One atomic registry primitive
 

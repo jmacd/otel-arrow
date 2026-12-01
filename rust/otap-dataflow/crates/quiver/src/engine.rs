@@ -232,6 +232,11 @@ pub struct QuiverEngineBuilder {
     replay: Option<BookmarkOpen>,
 }
 
+enum BookmarkAccess {
+    Open(Option<BookmarkOpen>),
+    Locked(Arc<ReplayBookmark>),
+}
+
 impl std::fmt::Debug for QuiverEngineBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QuiverEngineBuilder")
@@ -323,18 +328,54 @@ impl QuiverEngineBuilder {
     ///
     /// Returns an error if configuration validation fails or if the WAL
     /// cannot be initialized.
-    pub async fn build(self) -> Result<Arc<QuiverEngine>> {
+    pub async fn build(mut self) -> Result<Arc<QuiverEngine>> {
+        let request = self.replay.take();
+        self.finish(BookmarkAccess::Open(request)).await
+    }
+
+    /// Resume with an owner checkpoint. Under the existing namespace lock,
+    /// check the durable `[keep_from, finalized_end)` before recovery can trim
+    /// the WAL, delete unpublished segments or run expiry. The blocking check
+    /// may return decoded owner state; a failure leaves the files in place.
+    pub async fn build_with_replay_check<T, E>(
+        mut self,
+        check: impl FnOnce(std::ops::Range<SegmentSeq>) -> std::result::Result<T, E> + Send + 'static,
+    ) -> std::result::Result<(Arc<QuiverEngine>, T), E>
+    where
+        T: Send + 'static,
+        E: From<QuiverError> + Send + 'static,
+    {
+        let request = self.replay.take().filter(|r| !r.create).ok_or_else(|| {
+            QuiverError::invalid_config(
+                "checkpoint validation requires an existing replay bookmark",
+            )
+        })?;
+        let root = self.config.data_dir.clone();
+        let durability = self.config.durability;
+        // The worker transfers the locked bookmark, not just its observed positions.
+        let (locked, state) = tokio::task::spawn_blocking(move || {
+            let locked = ReplayBookmark::open(&root, Some(request), durability)?
+                .expect("an explicit resume opens a bookmark");
+            let state = check(locked.floor()..SegmentSeq::new(locked.end()))?;
+            Ok::<_, E>((locked, state))
+        })
+        .await
+        .map_err(|e| QuiverError::from(SegmentError::io_no_path(std::io::Error::other(e))))??;
+        Ok((self.finish(BookmarkAccess::Locked(locked)).await?, state))
+    }
+
+    async fn finish(self, replay: BookmarkAccess) -> Result<Arc<QuiverEngine>> {
         let budget = self
             .budget
             .unwrap_or_else(|| Arc::new(crate::budget::DiskBudget::unlimited()));
-        let owns_wal_recovery =
-            self.replay.is_some() && self.config.durability == DurabilityMode::Wal;
+        let owns_wal_recovery = !matches!(replay, BookmarkAccess::Open(None))
+            && self.config.durability == DurabilityMode::Wal;
         let open = QuiverEngine::open_inner(
             self.config,
             budget,
             self.wal_item_counter,
             self.wal_byte_counter,
-            self.replay,
+            replay,
         );
         if owns_wal_recovery {
             // A cancelled opener must not release the namespace lock while a
@@ -394,7 +435,7 @@ impl QuiverEngine {
         config: QuiverConfig,
         budget: Arc<crate::budget::DiskBudget>,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(config, budget, None, None, None).await
+        Self::open_inner(config, budget, None, None, BookmarkAccess::Open(None)).await
     }
 
     async fn open_inner(
@@ -402,7 +443,7 @@ impl QuiverEngine {
         budget: Arc<crate::budget::DiskBudget>,
         wal_item_counter: Option<WalItemCounter>,
         wal_byte_counter: Option<WalByteCounter>,
-        replay: Option<BookmarkOpen>,
+        replay: BookmarkAccess,
     ) -> Result<Arc<Self>> {
         config.validate()?;
 
@@ -445,7 +486,7 @@ impl QuiverEngine {
         }
 
         let segment_dir = segment_dir(&config);
-        if replay.is_none() {
+        if matches!(replay, BookmarkAccess::Open(None)) {
             // Claim the ordinary layout before checking its marker. A racing
             // replay creator must create this same directory exclusively.
             fs::create_dir_all(&segment_dir).map_err(|e| {
@@ -461,10 +502,14 @@ impl QuiverEngine {
         }
         let root = config.data_dir.clone();
         let durability = config.durability;
-        let replay =
-            tokio::task::spawn_blocking(move || ReplayBookmark::open(&root, replay, durability))
-                .await
-                .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))??;
+        let replay = match replay {
+            BookmarkAccess::Locked(locked) => Some(locked),
+            BookmarkAccess::Open(request) => tokio::task::spawn_blocking(move || {
+                ReplayBookmark::open(&root, request, durability)
+            })
+            .await
+            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))??,
+        };
 
         // Probe whether the filesystem supports chmod/set_permissions.
         // Some filesystems (e.g., Azure Files SMB mounts, certain k8s
@@ -660,6 +705,16 @@ impl QuiverEngine {
     #[must_use]
     pub fn replay_keep_from(&self) -> Option<SegmentSeq> {
         self.segment_store.replay_floor()
+    }
+
+    /// Exclusive end of durably published replay segments, including when
+    /// every earlier segment has been reclaimed.
+    #[must_use]
+    pub fn replay_finalized_end(&self) -> Option<SegmentSeq> {
+        self.segment_store
+            .replay
+            .as_ref()
+            .map(|b| SegmentSeq::new(b.end()))
     }
 
     /// The published, exclusive WAL byte end of a writable bookmarked store.
@@ -1831,6 +1886,14 @@ impl QuiverEngine {
     ///
     /// Returns an error if segment deletion fails.
     pub fn cleanup_completed_segments(&self) -> std::result::Result<usize, SubscriberError> {
+        if self.segment_store.replay.is_some() {
+            // Intake may be paused until a previously authorized unlink succeeds.
+            let _ = self.retry_pending_deletes();
+        }
+        self.delete_completed_prefix()
+    }
+
+    fn delete_completed_prefix(&self) -> std::result::Result<usize, SubscriberError> {
         // Find the oldest incomplete segment across all subscribers.
         // All segments before this are fully processed.
         let delete_boundary = match self.registry.oldest_incomplete_segment() {
@@ -2204,8 +2267,29 @@ impl QuiverEngine {
     /// Returns an error if either operation fails.
     pub async fn maintain(&self) -> std::result::Result<MaintenanceStats, SubscriberError> {
         let flushed = self.flush_progress().await?;
-        let deleted = self.cleanup_completed_segments()?;
+        let deleted = self.delete_completed_prefix()?;
         let expired = self.cleanup_expired_segments()?;
+        let pending_deletes_cleared = self.retry_pending_deletes();
+
+        if flushed > 0 || deleted > 0 || expired > 0 || pending_deletes_cleared > 0 {
+            otel_debug!(
+                "quiver.engine.tick",
+                flushed,
+                deleted,
+                expired,
+                pending_deletes_cleared,
+            );
+        }
+
+        Ok(MaintenanceStats {
+            flushed,
+            deleted,
+            expired,
+            pending_deletes_cleared,
+        })
+    }
+
+    fn retry_pending_deletes(&self) -> usize {
         let pending_results = self.segment_store.retry_pending_deletes_with_results();
         let pending_deletes_cleared = pending_results.cleared();
         if pending_deletes_cleared > 0 {
@@ -2232,22 +2316,7 @@ impl QuiverEngine {
             }
         }
 
-        if flushed > 0 || deleted > 0 || expired > 0 || pending_deletes_cleared > 0 {
-            otel_debug!(
-                "quiver.engine.tick",
-                flushed,
-                deleted,
-                expired,
-                pending_deletes_cleared,
-            );
-        }
-
-        Ok(MaintenanceStats {
-            flushed,
-            deleted,
-            expired,
-            pending_deletes_cleared,
-        })
+        pending_deletes_cleared
     }
 
     // -------------------------------------------------------------------------

@@ -141,6 +141,15 @@ Age expiry and `DropOldest` can reclaim below the floor; when only protected
 data remains, intake applies backpressure. Treat any failed durable update
 as a reason to reopen before writing again.
 
+For an owner with a separate durable checkpoint, use `build_with_replay_check`
+on the resume builder. Its blocking callback runs under the namespace lock,
+before WAL repair or expiry, and receives the protected segment range. Reject
+a bookmark ahead of the checkpoint's required floor or a checkpoint beyond
+the finalized end. On success the builder returns the engine and the state
+from the callback. `replay_finalized_end()` remains an absolute position even
+when cleanup has removed every segment. A deferred unlink in a bookmarked
+store continues to count against its budget until the file is gone.
+
 In `SegmentOnly` mode only successfully finalized segments are durable. In a
 bookmarked `Wal` store, `ingest` synchronizes one bundle and durably records
 its accepted byte end before returning success. If several bundles are ready,

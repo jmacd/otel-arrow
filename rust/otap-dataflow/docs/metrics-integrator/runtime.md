@@ -67,9 +67,13 @@ expected ordinal and rejects a gap, a repeat, or an unsupported header.
 `InputJournal::create` starts at ordinal one in a fresh incarnation.
 `resume` reopens the same bookmarked WAL, finalizes any recovered tail, and
 checks each record in segment and bundle order before assigning another
-ordinal. Until there is a checkpoint, the writer keeps segment zero pinned
-and requires a finite raw-store budget. Recovery work is linear in retained
-input; it decodes one bundle at a time.
+ordinal. A standalone journal requires the entire prefix and a finite raw
+budget. The fixed counter can instead resume from its [published head](commits.md#local-minute-checkpoints).
+It takes the ordinal preceding `K` from the checked cutoff or deferred input
+reference, then verifies each successive header. If the entire processed
+prefix was reclaimed and no tail exists, the next ordinal follows the
+published cutoff; it does not restart at one. Recovery work is linear in
+the required suffix and decodes one bundle at a time.
 
 `admit` returns the inclusive range of logical ordinals only after the whole
 group is durable. A confirmed rejection (including backpressure) leaves the
