@@ -24,6 +24,10 @@ fn config(parent: &Path) -> QuiverConfig {
 }
 
 fn fixture() -> Metrics {
+    cells([120, 110, 110, 110], [2, 3, 4, 11])
+}
+
+fn cells(start: [i64; 4], counts: [i64; 4]) -> Metrics {
     let string = AttributeValueType::Str as u8;
     let sum = MetricType::Sum as u8;
     let s = 1_000_000_000i64;
@@ -58,14 +62,14 @@ fn fixture() -> Metrics {
             (
                 "start_time_unix_nano",
                 TimestampNs,
-                [120 * s, 110 * s, 110 * s, 110 * s]
+                start.map(|t| t * s).to_vec()
             ),
             (
                 "time_unix_nano",
                 TimestampNs,
-                [130 * s, 120 * s, 120 * s, 120 * s]
+                start.map(|t| (t + 10) * s).to_vec()
             ),
-            ("int_value", Int64, [2, 3, 4, 11])
+            ("int_value", Int64, counts.to_vec())
         ),
         (
             NumberDpAttrs,
@@ -87,17 +91,163 @@ fn cutoff() -> LocalInput {
 /// Guarantees: Only eligible cells contribute, grouped by service, and repeating a source cell is an explicit error.
 #[test]
 fn groups_before_projecting_away_sender() {
-    let mut pane = FirstPane::default();
+    let mut pane = CounterPane::default();
     let metrics = fixture();
-    pane.observe(metrics.clone(), MINUTE).unwrap();
+    assert!(pane.observe(metrics.clone(), MINUTE, MINUTE, true).unwrap());
     assert_eq!(
         pane.totals,
         BTreeMap::from([("api".into(), 7), ("db".into(), 11)])
     );
     assert!(matches!(
-        pane.observe(metrics, MINUTE),
+        pane.observe(metrics, MINUTE, MINUTE, true),
         Err(JournalError::Invalid("duplicate sender/service cell"))
     ));
+}
+
+/// Scenario: Minute two arrives early; after the first seal three stale points and a genuine minute-three zero arrive before two more cutoffs.
+/// Guarantees: Restarts preserve delta 7,2 and cumulative 7,9, history is isolated, and missing, zero and late input stay distinct.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn successive_seals_retain_reader_projections() {
+    use CounterTemporality::{Cumulative, Delta};
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _group = instance
+        .admit(vec![LocalInput::Metrics(fixture()), cutoff()])
+        .await
+        .unwrap();
+    let first = instance.evaluate_next().await.unwrap().unwrap();
+    assert_eq!(
+        first.point("api", Delta),
+        Some(CounterPoint {
+            start: MINUTE,
+            end: 2 * MINUTE,
+            value: 7
+        })
+    );
+    drop(instance);
+
+    let mut instance = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert!(instance.evaluate_next().await.unwrap().is_none());
+    let _group = instance
+        .admit(vec![
+            LocalInput::Metrics(cells([180, 70, 70, 70], [0, 20, 30, 40])),
+            LocalInput::Cutoff {
+                boundary_unix_nano: 3 * MINUTE,
+            },
+            LocalInput::Cutoff {
+                boundary_unix_nano: 4 * MINUTE,
+            },
+        ])
+        .await
+        .unwrap();
+    let check_second = |s: &CounterCheckpoint| {
+        assert_eq!(
+            (s.sequence, s.processed_through.0.get(), s.late_points),
+            (2, 4, 3)
+        );
+        assert_eq!(
+            s.point("api", Cumulative),
+            Some(CounterPoint {
+                start: MINUTE,
+                end: 3 * MINUTE,
+                value: 9
+            })
+        );
+        assert_eq!(
+            s.point("api", Delta),
+            Some(CounterPoint {
+                start: 2 * MINUTE,
+                end: 3 * MINUTE,
+                value: 2
+            })
+        );
+        assert_eq!(s.point("db", Delta), None);
+        assert_eq!(s.point("db", Cumulative).unwrap().value, 11);
+    };
+    check_second(instance.evaluate_next().await.unwrap().unwrap());
+    drop(instance);
+    let mut instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    check_second(instance.checkpoint().unwrap().unwrap());
+    assert_eq!(
+        instance
+            .evaluate_first()
+            .await
+            .unwrap()
+            .unwrap()
+            .point("api", Cumulative)
+            .unwrap()
+            .value,
+        7
+    );
+    let third = instance.evaluate_next().await.unwrap().unwrap();
+    assert_eq!((third.sequence, third.late_points), (3, 0));
+    assert_eq!(third.point("api", Delta).unwrap().value, 0);
+    assert_eq!(third.point("api", Cumulative).unwrap().value, 9);
+    check_second(
+        instance
+            .checkpoint_at(NonZeroU64::new(2).unwrap())
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(matches!(
+        instance.checkpoint_at(NonZeroU64::MIN),
+        Err(JournalError::HistoryExpired {
+            requested: 1,
+            earliest: 2
+        })
+    ));
+    assert!(
+        instance
+            .checkpoint_at(NonZeroU64::new(4).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(instance.evaluate_next().await.unwrap().is_none());
+}
+
+/// Scenario: Two complete minutes share one admission; the second delta fits on its own but overflows the published epoch total.
+/// Guarantees: Evaluation resumes after the prior marker in the same segment and rejects the second commit without changing durable history.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn cumulative_overflow_leaves_predecessor_readable() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _group = instance
+        .admit(vec![
+            LocalInput::Metrics(cells([100, 110, 110, 110], [0, i64::MAX, 0, 0])),
+            cutoff(),
+            LocalInput::Metrics(cells([120, 120, 130, 130], [1, 0, 0, 0])),
+            LocalInput::Cutoff {
+                boundary_unix_nano: 3 * MINUTE,
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        instance.evaluate_next().await.unwrap().unwrap().by_service["api"],
+        i64::MAX
+    );
+    assert!(matches!(
+        instance.evaluate_next().await,
+        Err(JournalError::Invalid("cumulative requests overflow"))
+    ));
+    drop(instance);
+    let instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let first = instance.checkpoint().unwrap().unwrap();
+    assert_eq!((first.sequence, first.by_service["api"]), (1, i64::MAX));
 }
 
 /// Scenario: Accept metrics before a restart, then admit a cutoff and another copy of the input after the cutoff in one group.
@@ -193,4 +343,80 @@ async fn staging_is_not_a_published_cutoff() {
             otel_arrow_dfe_quiver::SegmentError::ChecksumMismatch { .. }
         ))
     ));
+}
+
+/// Scenario: A v1 first-minute head has no early-input reference and publication of its successor is interrupted before rename.
+/// Guarantees: The first result stays authoritative; a fresh resume recovers the early delta exactly once and publishes both snapshots together.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn upgrade_first_minute_after_failed_successor() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let dir = config.data_dir.join(DIRECTORY);
+    let mut journal = InputJournal::create(config.clone(), INCARNATION, CAP)
+        .await
+        .unwrap();
+    let _group = journal
+        .admit(vec![
+            LocalInput::Metrics(fixture()),
+            cutoff(),
+            LocalInput::Cutoff {
+                boundary_unix_nano: 3 * MINUTE,
+            },
+        ])
+        .await
+        .unwrap();
+    journal.engine.flush().await.unwrap();
+    fs::create_dir(&dir).unwrap();
+    let header = format!(
+        r#"{{"incarnation":{INCARNATION},"epoch_start":{MINUTE},"commit":{{"First":{{"ordinal":2,"segment":0,"bundle":1}}}}}}"#
+    );
+    let fingerprint = *blake3::hash(header.as_bytes()).as_bytes();
+    let schema = Schema::new_with_metadata(
+        LEGACY_FIELDS.clone(),
+        HashMap::from([(LEGACY_PROFILE.into(), header)]),
+    );
+    let rows = RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(StringArray::from(vec!["api", "db"])),
+            Arc::new(Int64Array::from(vec![7, 11])),
+        ],
+    )
+    .unwrap();
+    let mut segment = OpenSegment::new();
+    let _ = segment.append(&HeadBundle(rows, fingerprint)).unwrap();
+    let _ = SegmentWriter::new(SegmentSeq::new(1), false)
+        .write_segment(dir.join(HEAD), segment)
+        .await
+        .unwrap();
+    drop(journal);
+    let mut instance = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    fs::create_dir(dir.join(STAGING)).unwrap();
+    assert!(instance.evaluate_next().await.is_err());
+    drop(instance);
+    fs::remove_dir(dir.join(STAGING)).unwrap();
+    let mut instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(instance.checkpoint().unwrap().unwrap().sequence, 1);
+    let second = instance.evaluate_next().await.unwrap().unwrap();
+    assert_eq!(
+        second
+            .point("api", CounterTemporality::Delta)
+            .unwrap()
+            .value,
+        2
+    );
+    assert_eq!(
+        second
+            .point("api", CounterTemporality::Cumulative)
+            .unwrap()
+            .value,
+        9
+    );
+    let first = instance.checkpoint_at(NonZeroU64::MIN).unwrap().unwrap();
+    assert_eq!(first.by_service["api"], 7);
 }

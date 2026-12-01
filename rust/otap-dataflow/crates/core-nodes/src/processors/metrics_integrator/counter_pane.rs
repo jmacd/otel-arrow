@@ -69,13 +69,22 @@ fn label(
 }
 
 #[derive(Default)]
-pub(super) struct FirstPane {
+pub(super) struct CounterPane {
     seen: BTreeSet<(String, String, u64)>,
     pub(super) totals: BTreeMap<String, i64>,
+    pub(super) late_points: u64,
 }
 
-impl FirstPane {
-    pub(super) fn observe(&mut self, metrics: Metrics, epoch: u64) -> Result<(), JournalError> {
+impl CounterPane {
+    /// Returns true if this bundle must be revisited for a later pane.
+    pub(super) fn observe(
+        &mut self,
+        metrics: Metrics,
+        epoch: u64,
+        pane_start: u64,
+        newly_admitted: bool,
+    ) -> Result<bool, JournalError> {
+        let mut future = false;
         let rows = Metrics::allowed_payload_types()
             .iter()
             .filter_map(|&p| metrics.get(p))
@@ -139,8 +148,17 @@ impl FirstPane {
                                 "expected a ten-second UTC cell at or after the epoch",
                             ));
                         }
-                        // Future panes remain in the pinned journal.
-                        if start >= epoch + MINUTE {
+                        if start >= pane_start + MINUTE {
+                            future = true;
+                            continue;
+                        }
+                        if start < pane_start {
+                            if newly_admitted {
+                                self.late_points = self
+                                    .late_points
+                                    .checked_add(1)
+                                    .ok_or(JournalError::Invalid("late point count overflow"))?;
+                            }
                             continue;
                         }
                         let Some(Value::Integer(value)) = point.value() else {
@@ -179,6 +197,6 @@ impl FirstPane {
                 }
             }
         }
-        Ok(())
+        Ok(future)
     }
 }

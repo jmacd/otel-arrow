@@ -9,6 +9,12 @@ or resetting a window. An as-of token identifies an instance, writer,
 incarnation and `P`; it survives a rule edit, but not a change of incarnation.
 Each returned group carries its own generation, sealed boundary and coverage.
 
+For the [embedded fixed counter](commits.md#local-minute-checkpoints),
+`checkpoint_at(P)` selects one of the two retained commits in the open
+incarnation. `point(service, temporality)` returns the interval and count
+for that commit. An observed zero is a point; a missing delta is `None`.
+HTTP read leases and durable follower cursors below are separate work.
+
 ## Pin for a read, register for delivery
 
 - **Snapshot/range.** Resolve `latest` once, acquire a bounded lease on that

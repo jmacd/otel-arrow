@@ -90,37 +90,49 @@ required record. Apply `(C,A]` once in order, honoring recorded seal/cutoff
 decisions, not today's clock. Rebuild the [child acceptance index](publication.md)
 through `A` before new admission. Preserve publication identities on resume.
 
-## First local checkpoint
+## Local minute checkpoints
 
-The embedded [first-minute evaluator][first-minute] implements genesis and
-`P=1` for the fixed edge counter. It takes a positive, UTC minute-aligned
-output epoch and reads the [raw journal](runtime.md) up to the first recorded
-cutoff, which must end that minute. Its input profile is the unversioned
+The embedded [minute evaluator][minute-evaluator] starts at genesis and
+publishes one commit per recorded cutoff for the fixed edge counter. It takes
+a positive, UTC minute-aligned output epoch; each cutoff in the [raw
+journal](runtime.md) must advance the sealed boundary by exactly one minute.
+Its input profile is the unversioned
 `statsd` scope, `requests` monotonic integer delta Sum, unit `1`, in aligned
 10-second cells. The resource identifies the sender by `network.peer.address`;
 the point carries one string `service`. Two senders can contribute to the
 same service. A repeated sender/service cell fails the evaluation. A cell
 from a later pane, even if admitted early, stays in raw storage.
 
-The head contains the rule profile, incarnation, epoch, cutoff ordinal and
-its raw location, and one row per observed service. The first delta and
-cumulative counts coincide. An empty minute has a cutoff and no rows.
-`evaluate_first` returns no result before the cutoff; `checkpoint` only
-reads the published result. Resume validates the head and its referenced
-cutoff. Neither a read nor a restart generates another commit.
+`evaluate_next` publishes at most one minute, returning no result until its
+cutoff is durable. The head records the earliest raw bundle containing a
+future cell. The next evaluation starts there (or just after the previous
+cutoff if there were none). It counts a newly arrived, already sealed cell
+as late and excludes it from both projections. This also handles a single
+bundle with cells on both sides of the boundary. An original first-minute
+head can resume: the evaluator scans its pinned prefix once to find early
+cells, then writes the indexed format on the next commit.
 
-In this slice the manifest and result fit in one checksummed Quiver segment.
+`checkpoint` reads the latest commit; `checkpoint_at` reads a retained commit
+by sequence in the instance incarnation. Both return immutable per-service
+values. Delta covers only that minute; cumulative starts at the output epoch.
+For deltas 7 and 2, the second cumulative read returns 9 and the first still
+returns 7. A service absent this minute has no delta but keeps its cumulative
+value; an observed zero has a delta of zero. Reading never advances a cutoff.
+
+In this slice the two most recent commits, with their cutoff references and
+complete reader projections, fit in one checksummed Quiver segment. Older
+as-of requests report a history gap; a future sequence is not yet available.
 The writer stages and verifies it, replaces `metrics_checkpoints/head.qseg`
 inside the locked journal namespace, and synchronizes the directory before
 exposing it. Creation publishes an explicit empty head; a missing head on
 resume is an error. The raw bookmark stays at zero. Labels are limited to
 128 bytes, an input bundle to 65,536 table rows for evaluation, the pane to
-4,096 source cells and 256 services, and the head to 1 MiB. Allow 2 MiB
-outside the raw budget for the head and its replacement. Subsequent commits,
-cumulative input baselines, OTAP export, and releasing the raw prefix remain
+4,096 source cells, the epoch to 256 services, and the head to 1 MiB. Allow
+2 MiB outside the raw budget for the head and its replacement. Configurable
+history, cumulative input baselines, OTAP export, and releasing the raw prefix remain
 separate increments.
 
-[first-minute]: ../../crates/core-nodes/src/processors/metrics_integrator/checkpoint.rs
+[minute-evaluator]: ../../crates/core-nodes/src/processors/metrics_integrator/checkpoint.rs
 
 ## Acceptance
 

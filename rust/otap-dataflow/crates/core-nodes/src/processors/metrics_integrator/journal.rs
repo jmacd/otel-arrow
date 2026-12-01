@@ -53,10 +53,11 @@ enum Position {
 pub(super) fn visit_segment<B>(
     store: &SegmentStore,
     seq: SegmentSeq,
+    first_index: u32,
     accepted: &mut Option<InputOrdinal>,
     mut visit: impl FnMut(BundleRef, InputOrdinal, LocalInput) -> Result<ControlFlow<B>, JournalError>,
 ) -> Result<ControlFlow<B>, JournalError> {
-    for index in 0..store.bundle_count(seq)? {
+    for index in first_index..store.bundle_count(seq)? {
         let ordinal = successor(*accepted)?;
         let location = BundleRef::new(seq, BundleIndex::new(index));
         let input = LocalInput::replay(store.read_bundle(location)?, ordinal)?;
@@ -112,9 +113,10 @@ impl InputJournal {
         for raw in 0..engine.segment_store().segment_count() as u64 {
             let store = Arc::clone(engine.segment_store());
             accepted = tokio::task::spawn_blocking(move || {
-                let _ = visit_segment(&store, SegmentSeq::new(raw), &mut accepted, |_, _, _| {
-                    Ok(ControlFlow::<()>::Continue(()))
-                })?;
+                let _ =
+                    visit_segment(&store, SegmentSeq::new(raw), 0, &mut accepted, |_, _, _| {
+                        Ok(ControlFlow::<()>::Continue(()))
+                    })?;
                 Ok::<_, JournalError>(accepted)
             })
             .await??;

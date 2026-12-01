@@ -6,9 +6,9 @@
 //! records an event-time boundary, not a claim of upstream completeness.
 
 mod checkpoint;
-mod first_minute;
+mod counter_pane;
 mod journal;
-pub use checkpoint::{CounterCheckpoint, FirstCounter};
+pub use checkpoint::{CounterCheckpoint, CounterPoint, CounterTemporality, FirstCounter};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
@@ -103,6 +103,14 @@ pub enum JournalError {
     /// The checkpoint manifest could not be encoded or decoded.
     #[error("integrator checkpoint manifest: {0}")]
     Manifest(#[from] serde_json::Error),
+    /// An as-of read requested a commit older than the retained snapshots.
+    #[error("counter commit {requested} expired; earliest available commit is {earliest}")]
+    HistoryExpired {
+        /// Requested commit within this incarnation.
+        requested: u64,
+        /// Oldest retained commit.
+        earliest: u64,
+    },
 }
 
 static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
