@@ -182,27 +182,33 @@ impl SegmentWriter {
     ) -> Result<(u64, u32), SegmentError> {
         let path = path.as_ref().to_path_buf();
         let writer = *self;
-        tokio::task::spawn_blocking(move || writer.write_segment_blocking(&path, segment, false))
-            .await
-            .map_err(|e| SegmentError::InvalidFormat {
-                message: format!("segment write task failed: {e}"),
-            })?
+        tokio::task::spawn_blocking(move || {
+            let (_, result) = writer.write_file(&path, segment, || File::create(&path))?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|e| SegmentError::io(parent, e))?;
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(|e| SegmentError::InvalidFormat {
+            message: format!("segment write task failed: {e}"),
+        })?
     }
 
-    pub(crate) fn write_segment_blocking(
+    /// Validate before creating the file, then stream and sync the exact
+    /// opened inode. The caller owns the containing directory's barrier.
+    pub(crate) fn write_file(
         &self,
         path: &Path,
         segment: super::OpenSegment,
-        create_new: bool,
-    ) -> Result<(u64, u32), SegmentError> {
+        open: impl FnOnce() -> io::Result<File>,
+    ) -> Result<(File, (u64, u32)), SegmentError> {
         let limit = segment.certified_bytes;
         let (accumulators, manifest) = segment.into_parts()?;
-        let file = if create_new {
-            File::create_new(path)
-        } else {
-            File::create(path)
-        }
-        .map_err(|e| SegmentError::io(path, e))?;
+        let file = open().map_err(|e| SegmentError::io(path, e))?;
         let mut writer = BufWriter::new(file);
         let result = if let Some(limit) = limit {
             let mut capped = CappedWriter::new(&mut writer, limit);
@@ -213,19 +219,11 @@ impl SegmentWriter {
         let file = writer
             .into_inner()
             .map_err(|e| SegmentError::io(path, e.into_error()))?;
-        file.sync_all().map_err(|e| SegmentError::io(path, e))?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| SegmentError::io(parent, e))?;
-        }
-
         if self.enforce_file_readonly {
-            Self::set_readonly(path)?;
+            Self::set_readonly(&file).map_err(|e| SegmentError::io(path, e))?;
         }
-
-        Ok(result)
+        file.sync_all().map_err(|e| SegmentError::io(path, e))?;
+        Ok((file, result))
     }
 
     /// Serialize a checkpoint into a newly created file. The atomic-head
@@ -245,28 +243,22 @@ impl SegmentWriter {
     }
 
     /// Sets the file to read-only after writing to enforce immutability.
-    fn set_readonly(path: &Path) -> Result<(), SegmentError> {
+    fn set_readonly(file: &File) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // 0o440 = r--r----- (read-only for owner and group, no access for others)
             let permissions = std::fs::Permissions::from_mode(0o440);
-            std::fs::set_permissions(path, permissions)
-                .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
+            file.set_permissions(permissions)
         }
 
         #[cfg(not(unix))]
         {
             // On non-Unix platforms, use the portable read-only flag
-            let mut permissions = std::fs::metadata(path)
-                .map_err(|e| SegmentError::io(path.to_path_buf(), e))?
-                .permissions();
+            let mut permissions = file.metadata()?.permissions();
             permissions.set_readonly(true);
-            std::fs::set_permissions(path, permissions)
-                .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
+            file.set_permissions(permissions)
         }
-
-        Ok(())
     }
 
     /// Writes segment data with streaming IPC serialization.

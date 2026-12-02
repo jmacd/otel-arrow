@@ -413,7 +413,11 @@ impl SegmentReader {
     pub fn open_mmap(path: impl AsRef<Path>) -> Result<Self, SegmentError> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
+        Self::map_file(&file, path)
+    }
 
+    #[cfg(feature = "mmap")]
+    pub(crate) fn map_file(file: &File, path: &Path) -> Result<Self, SegmentError> {
         // SAFETY: We use a shared read-only mapping.
         // On Unix: MAP_SHARED | PROT_READ -- pages are backed by the file and
         // freely reclaimable by the kernel under memory pressure.
@@ -441,7 +445,7 @@ impl SegmentReader {
         #[allow(unsafe_code)]
         let mmap = unsafe {
             memmap2::MmapOptions::new()
-                .map(&file)
+                .map(file)
                 .map_err(|e| SegmentError::io(path.to_path_buf(), e))?
         };
 

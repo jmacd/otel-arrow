@@ -19,6 +19,7 @@ const STAGING: &str = "bookmark.tmp";
 pub(super) struct Registry {
     store_path: PathBuf,
     store: File,
+    segments: File,
     locked: AtomicHead,
 }
 
@@ -56,9 +57,14 @@ impl Registry {
             .sync_all()
             .map_err(|e| SegmentError::io(root.join(".."), e))?;
 
+        let segments = File::from(
+            openat(&store, "segments", DIR, Mode::empty())
+                .map_err(|e| SegmentError::io(root.join("segments"), e.into()))?,
+        );
         let registry = Self {
             store_path: root.to_owned(),
             store,
+            segments,
             locked: AtomicHead::open(locked, HEAD, STAGING, create).map_err(at_registry)?,
         };
         registry.verify_namespace().map_err(at_registry)?;
@@ -74,7 +80,14 @@ impl Registry {
         // Other raw-store operations still use this configured path. Never
         // acknowledge their progress in a detached or substituted namespace.
         same_object(&fstat(&self.store)?, &lstat(&self.store_path)?)?;
-        verify(&self.store, DIRECTORY, &self.locked.dir)
+        verify(&self.store, DIRECTORY, &self.locked.dir)?;
+        verify(&self.store, "segments", &self.segments)
+    }
+
+    pub(super) fn segment_dir(&self) -> io::Result<&File> {
+        self.verify_namespace()?;
+        self.locked.verify_live()?;
+        Ok(&self.segments)
     }
 
     pub(super) fn replace(&self, bytes: &[u8]) -> io::Result<()> {

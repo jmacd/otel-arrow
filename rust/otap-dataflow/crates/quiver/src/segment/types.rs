@@ -438,6 +438,10 @@ impl SegmentSeq {
     pub fn to_filename_component(self) -> String {
         format!("{:016}", self.0)
     }
+
+    pub(crate) fn filename(self) -> String {
+        format!("{:016}.qseg", self.0)
+    }
 }
 
 impl From<u64> for SegmentSeq {

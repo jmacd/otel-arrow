@@ -166,7 +166,7 @@ pub(super) fn same_object(held: &FileStat, named: &FileStat) -> io::Result<()> {
     Ok(())
 }
 
-fn open_regular(parent: &File, name: &str) -> io::Result<Option<File>> {
+pub(super) fn open_regular(parent: &File, name: &str) -> io::Result<Option<File>> {
     let before = match stat_name(parent, name) {
         Err(Errno::ENOENT) => return Ok(None),
         stat => stat?,

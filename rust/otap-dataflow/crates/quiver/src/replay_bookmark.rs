@@ -24,6 +24,8 @@ pub use checkpoint::ReplayCheckpoint;
 #[cfg(unix)]
 mod registry;
 #[cfg(unix)]
+mod segments;
+#[cfg(unix)]
 use registry::Registry;
 #[cfg(all(test, unix))]
 mod tests;
@@ -326,6 +328,7 @@ impl ReplayBookmark {
     }
 
     // The finalization worker owns the same update permit as advance().
+    #[cfg(unix)]
     pub(crate) fn publish(
         &self,
         seq: SegmentSeq,

@@ -123,9 +123,20 @@ with a single hard link. A stale regular temporary from an interrupted
 write is left in place during recovery. The next publication removes that
 specific file and creates a fresh one; it never truncates or promotes the
 old temporary. A replaced store, registry or head detected during an update
-requires reopen. Keep the whole raw store in a trusted directory: the WAL
-and segment files still open by pathname. Existing bookmark bytes and WAL
-coordinates are unchanged.
+requires reopen. Raw segments are also discovered and created relative to a
+held `segments` directory. Standard reads and memory maps use the verified
+file, not a second lookup. Only singly linked regular segment files qualify;
+an aliased required segment or speculative tail stops recovery before WAL
+repair. Keep the raw store in a trusted directory: its root and WAL still
+open by pathname. Existing segment and bookmark formats are unchanged.
+
+A replay store keeps one open descriptor per loaded segment or pending
+unlink; provision the process file-descriptor limit for the retained
+segment count plus headroom for WAL, staging and recovery. Cleanup checks
+the inode it selected and syncs the directory
+before crediting reclaimed bytes. If a released file is renamed away or
+replaced, a retry leaves the replacement alone and keeps the original
+charge. Ordinary stores retain their existing path-based cleanup behavior.
 
 ```rust,ignore
 let config = QuiverConfig::builder()

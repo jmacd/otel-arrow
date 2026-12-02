@@ -8,6 +8,7 @@
 //! for integration with the subscriber registry.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -43,10 +44,12 @@ const BASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A segment whose file deletion was deferred for later retry.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingDelete {
     /// Size in bytes tracked by the budget for this segment.
     file_size: u64,
+    /// The replay store may retry only the same inode, even after a rename.
+    pin: Option<Arc<File>>,
     /// How many times `retry_pending_deletes` has attempted to remove
     /// this file (starts at 0 on first deferral).
     attempts: u32,
@@ -82,24 +85,78 @@ pub struct ScanResult {
 pub(crate) struct SegmentDiscovery<'a> {
     store: &'a SegmentStore,
     found: Vec<(SegmentSeq, u32)>,
-    expired_corrupt: Vec<(SegmentSeq, PathBuf)>,
+    expired_corrupt: Vec<SegmentEntry>,
     recovered_bytes: u64,
     pub(crate) highest_seen: Option<SegmentSeq>,
-    unpublished_tail: Option<PathBuf>,
+    unpublished_tail: Option<SegmentEntry>,
 }
 
 impl SegmentDiscovery<'_> {
-    /// Only the one in-flight segment can be beyond a bookmarked store's
-    /// committed end. Discard it only after validating the required suffix.
-    pub(crate) fn discard_unpublished_tail(&mut self) -> Result<()> {
-        if let Some(path) = self.unpublished_tail.take() {
-            SegmentStore::remove_readonly_file(&path)
-                .map_err(|e| SubscriberError::segment_io(path, e))?;
+    /// Validate the complete selected inventory before WAL repair or expiry.
+    pub(crate) fn verify_replay_files(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.store.replay {
+            let handles = self.store.segments.read();
+            for entry in handles
+                .values()
+                .map(|h| &h.entry)
+                .chain(self.expired_corrupt.iter())
+                .chain(self.unpublished_tail.iter())
+            {
+                owner
+                    .verify_segment(
+                        entry.seq,
+                        entry
+                            .pin
+                            .as_deref()
+                            .expect("replay inventory pins every entry"),
+                    )
+                    .map_err(|e| SubscriberError::segment_io(&entry.path, e))?;
+            }
+            owner
+                .sync_segments()
+                .map_err(|e| SubscriberError::segment_io(&self.store.segment_dir, e))?;
         }
         Ok(())
     }
 
-    pub(crate) fn activate(self) -> ScanResult {
+    /// Only the one in-flight segment can be beyond a bookmarked store's
+    /// committed end. Discard it only after validating the required suffix.
+    pub(crate) fn discard_unpublished_tail(&mut self) -> Result<()> {
+        if let Some(entry) = self.unpublished_tail.take() {
+            self.store
+                .unlink(entry.seq, &entry.path, entry.pin.as_deref())
+                .map_err(|e| SubscriberError::segment_io(entry.path, e))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(self) -> Result<ScanResult> {
+        let mut deleted = Vec::new();
+        for entry in self.expired_corrupt {
+            let seq = entry.seq;
+            match entry.metadata().and_then(|m| {
+                self.store
+                    .unlink(seq, &entry.path, entry.pin.as_deref())
+                    .map(|()| m.len())
+            }) {
+                Ok(size) => deleted.push((seq, size)),
+                // Do not start a writable replay store with an unaccounted
+                // file or report an unconfirmed reclamation to its registry.
+                Err(e) if entry.pin.is_some() => {
+                    return Err(SubscriberError::segment_io(entry.path, e));
+                }
+                Err(e) => {
+                    otel_warn!(
+                        "quiver.segment.scan",
+                        path = %entry.path.display(),
+                        error = %e,
+                        error_type = "io",
+                        message = "could not reclaim expired corrupt segment",
+                    );
+                }
+            }
+        }
         if let Some(budget) = &self.store.budget {
             budget.add(self.recovered_bytes);
         }
@@ -108,29 +165,11 @@ impl SegmentDiscovery<'_> {
                 callback(seq, count);
             }
         }
-        let mut deleted = Vec::new();
-        for (seq, path) in self.expired_corrupt {
-            let file_size = std::fs::metadata(&path).map(|metadata| metadata.len());
-            match file_size
-                .and_then(|size| SegmentStore::remove_readonly_file(&path).map(|()| size))
-            {
-                Ok(size) => deleted.push((seq, size)),
-                Err(e) => {
-                    otel_warn!(
-                        "quiver.segment.scan",
-                        path = %path.display(),
-                        error = %e,
-                        error_type = "io",
-                        message = "could not reclaim expired corrupt segment",
-                    );
-                }
-            }
-        }
-        ScanResult {
+        Ok(ScanResult {
             found: self.found,
             deleted,
             highest_seen: self.highest_seen,
-        }
+        })
     }
 }
 
@@ -176,12 +215,41 @@ impl std::fmt::Display for SegmentReadMode {
 // SegmentHandle
 // -----------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct SegmentEntry {
+    seq: SegmentSeq,
+    // Diagnostic only for replay stores.
+    path: PathBuf,
+    // The loaded catalog and any deferred unlink share one descriptor, not
+    // a copy of the Arrow data. Keeping it open prevents inode-number reuse.
+    pin: Option<Arc<File>>,
+}
+
+impl SegmentEntry {
+    fn metadata(&self) -> std::io::Result<Metadata> {
+        match &self.pin {
+            Some(file) => file.metadata(),
+            None => std::fs::metadata(&self.path),
+        }
+    }
+
+    fn reader(&self, mode: SegmentReadMode) -> std::result::Result<SegmentReader, SegmentError> {
+        match (mode, &self.pin) {
+            (SegmentReadMode::Standard, Some(file)) => {
+                SegmentReader::read_file(file, &self.path, u64::MAX)
+            }
+            (SegmentReadMode::Standard, None) => SegmentReader::open(&self.path),
+            #[cfg(feature = "mmap")]
+            (SegmentReadMode::Mmap, Some(file)) => SegmentReader::map_file(file, &self.path),
+            #[cfg(feature = "mmap")]
+            (SegmentReadMode::Mmap, None) => SegmentReader::open_mmap(&self.path),
+        }
+    }
+}
+
 /// Handle to a loaded segment, providing read access.
 struct SegmentHandle {
-    /// The segment sequence number.
-    seq: SegmentSeq,
-    /// Path to the segment file.
-    path: PathBuf,
+    entry: SegmentEntry,
     /// The segment reader.
     reader: SegmentReader,
     /// Number of bundles in this segment.
@@ -199,15 +267,15 @@ struct SegmentHandle {
 impl SegmentHandle {
     /// Opens a segment file using the specified read mode.
     fn open(
-        seq: SegmentSeq,
-        path: PathBuf,
+        entry: &SegmentEntry,
         mode: SegmentReadMode,
     ) -> std::result::Result<Self, SegmentError> {
         // Get file metadata for size and modification time (finalization timestamp)
-        let metadata = std::fs::metadata(&path).map_err(|e| SegmentError::io(&path, e))?;
+        let path = &entry.path;
+        let metadata = entry.metadata().map_err(|e| SegmentError::io(path, e))?;
         if !metadata.is_file() {
             return Err(SegmentError::io(
-                &path,
+                path,
                 std::io::Error::other("expected a regular segment file"),
             ));
         }
@@ -218,15 +286,9 @@ impl SegmentHandle {
                 actual: file_size_bytes,
             });
         }
-        let finalized_at = metadata
-            .modified()
-            .map_err(|e| SegmentError::io(&path, e))?;
+        let finalized_at = metadata.modified().map_err(|e| SegmentError::io(path, e))?;
 
-        let reader = match mode {
-            SegmentReadMode::Standard => SegmentReader::open(&path),
-            #[cfg(feature = "mmap")]
-            SegmentReadMode::Mmap => SegmentReader::open_mmap(&path),
-        }?;
+        let reader = entry.reader(mode)?;
 
         let bundle_count = reader.manifest().len() as u32;
         let total_item_count = reader.manifest().iter().try_fold(0u64, |total, entry| {
@@ -241,8 +303,7 @@ impl SegmentHandle {
         });
 
         Ok(Self {
-            seq,
-            path,
+            entry: entry.clone(),
             reader,
             bundle_count,
             total_item_count,
@@ -261,7 +322,7 @@ impl SegmentHandle {
             return Err(SubscriberError::bundle_not_available(format!(
                 "bundle index {} out of range (segment {} has {} bundles)",
                 idx,
-                self.seq,
+                self.entry.seq,
                 manifest.len()
             )));
         }
@@ -269,7 +330,7 @@ impl SegmentHandle {
         self.reader
             .read_bundle(&manifest[idx])
             .map_err(|e| SubscriberError::SegmentIo {
-                path: self.path.clone(),
+                path: self.entry.path.clone(),
                 source: std::io::Error::other(e.to_string()),
             })
     }
@@ -357,13 +418,14 @@ impl SegmentStore {
 
     /// Inserts or replaces a pending-delete entry, preserving the attempt
     /// count if the segment was already deferred.
-    fn defer_delete(&self, seq: SegmentSeq, file_size: u64) {
+    fn defer_delete(&self, seq: SegmentSeq, file_size: u64, pin: Option<Arc<File>>) {
         let mut pending = self.pending_deletes.lock();
         let _ = pending
             .entry(seq)
             .and_modify(|p| p.file_size = p.file_size.max(file_size))
             .or_insert(PendingDelete {
                 file_size,
+                pin,
                 attempts: 0,
                 backoff: BASE_RETRY_INTERVAL,
                 next_retry_at: Instant::now(),
@@ -432,24 +494,50 @@ impl SegmentStore {
         segment: OpenSegment,
         wal_end: u64,
     ) -> crate::Result<u64> {
-        let seq = writer.segment_seq();
-        let path = self.segment_path(seq);
-        let result = (|| {
-            let (size, _) = writer.write_segment_blocking(&path, segment, true)?;
-            if let Some(budget) = &self.budget {
-                budget.add(size);
-            }
-            let handle = self
-                .open_handle(seq)
-                .map_err(|e| SegmentError::io(&path, std::io::Error::other(e)))?;
-            bookmark.publish(seq, wal_end, permit)?;
-            let _ = self.register_handle(Arc::new(handle));
-            Ok(size)
-        })();
-        if result.is_err() {
-            bookmark.stop_writes();
+        #[cfg(not(unix))]
+        {
+            let _ = (bookmark, permit, writer, segment, wal_end);
+            Err(crate::QuiverError::invalid_config(
+                "bookmarked segments require Unix",
+            ))
         }
-        result
+        #[cfg(unix)]
+        {
+            use std::io::Seek;
+            let seq = writer.segment_seq();
+            let path = self.segment_path(seq);
+            let result = (|| {
+                let (mut file, (size, _)) =
+                    writer.write_file(&path, segment, || bookmark.create_segment(seq))?;
+                bookmark
+                    .sync_segments()
+                    .map_err(|e| SegmentError::io(&path, e))?;
+                if let Some(budget) = &self.budget {
+                    budget.add(size);
+                }
+                file.rewind().map_err(|e| SegmentError::io(&path, e))?;
+                let file = Arc::new(file);
+                let entry = SegmentEntry {
+                    seq,
+                    path: path.clone(),
+                    pin: Some(Arc::clone(&file)),
+                };
+                let handle = SegmentHandle::open(&entry, self.read_mode)?;
+                bookmark
+                    .verify_segment(seq, &file)
+                    .map_err(|e| SegmentError::io(&path, e))?;
+                bookmark.publish(seq, wal_end, permit)?;
+                bookmark
+                    .verify_segment(seq, &file)
+                    .map_err(|e| SegmentError::io(&path, e))?;
+                let _ = self.register_handle(Arc::new(handle));
+                Ok(size)
+            })();
+            if result.is_err() {
+                bookmark.stop_writes();
+            }
+            result
+        }
     }
 
     fn require_unbookmarked(&self) -> Result<()> {
@@ -477,17 +565,38 @@ impl SegmentStore {
     }
 
     fn open_handle(&self, seq: SegmentSeq) -> Result<SegmentHandle> {
-        SegmentHandle::open(seq, self.segment_path(seq), self.read_mode).map_err(|e| {
+        let entry = self.entry(seq, self.segment_path(seq))?;
+        SegmentHandle::open(&entry, self.read_mode).map_err(|e| {
             let source = match e {
                 SegmentError::Io { source, .. } => source,
                 e => std::io::Error::other(e),
             };
-            SubscriberError::segment_io(self.segment_path(seq), source)
+            SubscriberError::segment_io(entry.path, source)
         })
     }
 
+    fn entry(&self, seq: SegmentSeq, path: PathBuf) -> Result<SegmentEntry> {
+        let pin = match &self.replay {
+            None => None,
+            #[cfg(unix)]
+            Some(owner) => Some(Arc::new(
+                owner
+                    .open_segment(seq)
+                    .map_err(|e| SubscriberError::segment_io(&path, e))?,
+            )),
+            #[cfg(not(unix))]
+            Some(_) => {
+                return Err(SubscriberError::segment_io(
+                    &path,
+                    std::io::ErrorKind::Unsupported.into(),
+                ));
+            }
+        };
+        Ok(SegmentEntry { seq, path, pin })
+    }
+
     fn register_handle(&self, handle: Arc<SegmentHandle>) -> u32 {
-        let seq = handle.seq;
+        let seq = handle.entry.seq;
         let bundle_count = handle.bundle_count;
 
         {
@@ -511,9 +620,15 @@ impl SegmentStore {
     ///
     /// # Errors
     ///
-    /// Returns `PermissionDenied` for a segment protected by a replay bookmark.
+    /// Bookmarked stores require `delete_segment` for reclamation: forgetting
+    /// a live file handle alone would lose its deletion authority and charge.
     pub fn unregister_segment(&self, seq: SegmentSeq) -> std::io::Result<()> {
-        self.check_reclaimable(seq)?;
+        if self.replay.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot unregister a bookmarked segment without reclaiming its file",
+            ));
+        }
         let mut segments = self.segments.write();
         let _ = segments.remove(&seq);
         Ok(())
@@ -532,14 +647,21 @@ impl SegmentStore {
     pub fn delete_segment(&self, seq: SegmentSeq) -> std::io::Result<Option<u64>> {
         self.check_reclaimable(seq)?;
         // Remove from in-memory map and capture file size for budget accounting.
-        let file_size = {
+        let handle = {
             let mut segments = self.segments.write();
-            segments.remove(&seq).map(|h| h.file_size_bytes)
+            segments.remove(&seq)
         };
+        // A replay store never adopts an unknown file for deletion by name.
+        // An existing pending-delete ticket keeps its own verified descriptor.
+        if self.replay.is_some() && handle.is_none() {
+            return Ok(None);
+        }
+        let file_size = handle.as_ref().map(|h| h.file_size_bytes);
+        let pin = handle.and_then(|h| h.entry.pin.clone());
 
         // Attempt to delete the file from disk.
         let path = self.segment_path(seq);
-        match Self::unlink_if_present(&path) {
+        match self.unlink(seq, &path, pin.as_deref()) {
             Ok(()) => {
                 // File deleted -- release budget bytes.
                 if let (Some(budget), Some(size)) = (&self.budget, file_size) {
@@ -567,13 +689,25 @@ impl SegmentStore {
                         message = "Failed to delete segment, deferring for retry",
                     );
                 }
-                self.defer_delete(seq, file_size.unwrap_or(0));
+                self.defer_delete(seq, file_size.unwrap_or(0), pin);
                 Ok(None)
             }
         }
     }
 
-    fn unlink_if_present(path: &Path) -> std::io::Result<()> {
+    fn unlink(&self, seq: SegmentSeq, path: &Path, pin: Option<&File>) -> std::io::Result<()> {
+        if let Some(owner) = &self.replay {
+            #[cfg(unix)]
+            return owner.unlink_segment(
+                seq,
+                pin.ok_or_else(|| std::io::Error::other("missing replay segment identity"))?,
+            );
+            #[cfg(not(unix))]
+            {
+                let _ = (owner, seq, pin);
+                return Err(std::io::ErrorKind::Unsupported.into());
+            }
+        }
         match Self::remove_readonly_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -587,11 +721,15 @@ impl SegmentStore {
     /// The file is not charged against the disk budget (since it was never successfully
     /// registered), but will be retried periodically via the deferred delete mechanism.
     pub fn defer_orphaned_segment_cleanup(&self, seq: SegmentSeq) {
-        if let Err(e) = self.check_reclaimable(seq) {
-            otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, reason = "replay_bookmark");
+        if self.replay.is_some() {
+            otel_warn!(
+                "quiver.segment.drop",
+                segment = seq.raw(),
+                reason = "replay store requires verified orphan discovery"
+            );
             return;
         }
-        self.defer_delete(seq, 0);
+        self.defer_delete(seq, 0, None);
     }
 
     /// Checks if an I/O error is a sharing violation (Windows-specific).
@@ -654,7 +792,7 @@ impl SegmentStore {
             pending
                 .iter()
                 .filter(|(_, pd)| now >= pd.next_retry_at)
-                .map(|(&seq, &pd)| (seq, pd))
+                .map(|(&seq, pd)| (seq, pd.clone()))
                 .collect()
         };
 
@@ -668,7 +806,7 @@ impl SegmentStore {
                 continue;
             }
             let path = self.segment_path(seq);
-            match Self::unlink_if_present(&path) {
+            match self.unlink(seq, &path, pd.pin.as_deref()) {
                 Ok(()) => {
                     if let Some(removed) = self.pending_deletes.lock().remove(&seq) {
                         if let Some(budget) = &self.budget {
@@ -763,8 +901,7 @@ impl SegmentStore {
 
     /// Returns the path for a segment file.
     fn segment_path(&self, seq: SegmentSeq) -> PathBuf {
-        self.segment_dir
-            .join(format!("{}.qseg", seq.to_filename_component()))
+        self.segment_dir.join(seq.filename())
     }
 
     /// Scans the segment directory and loads existing segments.
@@ -796,7 +933,7 @@ impl SegmentStore {
     /// Returns an error if directory scanning fails.
     pub fn scan_existing_with_max_age(&self, max_age: Option<Duration>) -> Result<ScanResult> {
         self.require_unbookmarked()?;
-        Ok(self.discover_existing(max_age)?.activate())
+        self.discover_existing(max_age)?.activate()
     }
 
     pub(crate) fn discover_existing(
@@ -816,24 +953,15 @@ impl SegmentStore {
         // Pre-compute cutoff time: segments modified before this are expired.
         let cutoff = max_age.and_then(|age| now.checked_sub(age));
 
-        let entries =
-            std::fs::read_dir(&self.segment_dir).map_err(|e| SubscriberError::SegmentIo {
-                path: self.segment_dir.clone(),
-                source: e,
-            })?;
-
         // Stage validated handles until the complete directory has been read.
         // A failed discovery must not register or charge a partial inventory.
         let mut handles = Vec::new();
-        for entry in entries {
-            let path = entry
-                .map_err(|e| SubscriberError::segment_io(&self.segment_dir, e))?
-                .path();
+        self.visit_paths(|path| {
             if path.extension().is_none_or(|ext| ext != "qseg") {
-                continue;
+                return Ok(());
             }
             let Some(seq) = Self::parse_segment_filename(&path) else {
-                continue;
+                return Ok(());
             };
             let segment_path = self.segment_path(seq);
             if path != segment_path {
@@ -847,8 +975,8 @@ impl SegmentStore {
             }
             if let Some(bookmark) = &self.replay {
                 if seq.raw() == bookmark.end() {
-                    discovery.unpublished_tail = Some(path);
-                    continue;
+                    discovery.unpublished_tail = Some(self.entry(seq, segment_path)?);
+                    return Ok(());
                 }
                 if seq.raw() > bookmark.end() {
                     return Err(SubscriberError::segment_io(
@@ -858,7 +986,8 @@ impl SegmentStore {
                 }
             }
             discovery.highest_seen = discovery.highest_seen.max(Some(seq));
-            match SegmentHandle::open(seq, segment_path, self.read_mode) {
+            let entry = self.entry(seq, segment_path)?;
+            match SegmentHandle::open(&entry, self.read_mode) {
                 Ok(handle) => handles.push(Arc::new(handle)),
                 // Failure to open or read a file is not proof of corruption,
                 // even if its modification time makes it eligible for expiry.
@@ -869,7 +998,9 @@ impl SegmentStore {
                     return Err(SubscriberError::segment_io(path, std::io::Error::other(e)));
                 }
                 Err(e)
-                    if cutoff.is_some_and(|cutoff| Self::is_file_before_cutoff(&path, cutoff)) =>
+                    if cutoff.is_some_and(|cutoff| {
+                        Self::is_file_before_cutoff(entry.metadata(), cutoff)
+                    }) =>
                 {
                     otel_warn!(
                         "quiver.segment.scan",
@@ -878,7 +1009,7 @@ impl SegmentStore {
                         error_type = "invalid_metadata",
                         message = "expired corrupt segment is a candidate for reclamation",
                     );
-                    discovery.expired_corrupt.push((seq, path));
+                    discovery.expired_corrupt.push(entry);
                 }
                 Err(e) => {
                     otel_error!(
@@ -890,13 +1021,16 @@ impl SegmentStore {
                     );
                 }
             }
-        }
+            Ok(())
+        })?;
         {
             let mut segments = self.segments.write();
             for handle in handles {
                 discovery.recovered_bytes += handle.file_size_bytes;
-                discovery.found.push((handle.seq, handle.bundle_count));
-                let _ = segments.insert(handle.seq, handle);
+                discovery
+                    .found
+                    .push((handle.entry.seq, handle.bundle_count));
+                let _ = segments.insert(handle.entry.seq, handle);
             }
         }
         discovery.found.sort_unstable_by_key(|(seq, _)| *seq);
@@ -917,16 +1051,35 @@ impl SegmentStore {
         }
         discovery
             .expired_corrupt
-            .sort_unstable_by_key(|(seq, _)| *seq);
+            .sort_unstable_by_key(|entry| entry.seq);
         Ok(discovery)
+    }
+
+    fn visit_paths(&self, mut visit: impl FnMut(PathBuf) -> Result<()>) -> Result<()> {
+        let scan_error = |e| SubscriberError::segment_io(&self.segment_dir, e);
+        #[cfg(unix)]
+        if let Some(bookmark) = &self.replay {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+            let mut entries = bookmark.segment_entries().map_err(scan_error)?;
+            for entry in entries.iter() {
+                let entry = entry.map_err(|e| scan_error(e.into()))?;
+                let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                visit(self.segment_dir.join(name))?;
+            }
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(&self.segment_dir).map_err(scan_error)? {
+            visit(entry.map_err(scan_error)?.path())?;
+        }
+        Ok(())
     }
 
     /// Checks if a file's modification time is before the cutoff time.
     ///
     /// Returns `true` if the file should be considered expired, or `false` if the
     /// metadata cannot be read (fail-safe: don't delete if we can't check).
-    fn is_file_before_cutoff(path: &Path, cutoff: SystemTime) -> bool {
-        match std::fs::metadata(path) {
+    fn is_file_before_cutoff(metadata: std::io::Result<Metadata>, cutoff: SystemTime) -> bool {
+        match metadata {
             Ok(metadata) => match metadata.modified() {
                 Ok(mtime) => mtime < cutoff,
                 Err(_) => false, // Can't determine age, don't expire
@@ -1174,23 +1327,20 @@ mod tests {
         // File just created, cutoff 1 hour ago - file is NOT before cutoff
         let cutoff_1hr_ago = now.checked_sub(Duration::from_secs(3600)).unwrap();
         assert!(!SegmentStore::is_file_before_cutoff(
-            &file_path,
+            std::fs::metadata(&file_path),
             cutoff_1hr_ago
         ));
 
         // Backdate file mtime to 1 second ago, then check with a 10ms cutoff
         let old_time = now.checked_sub(Duration::from_secs(1)).unwrap();
         let times = FileTimes::new().set_modified(old_time);
-        let f = std::fs::File::options()
-            .write(true)
-            .open(&file_path)
-            .unwrap();
+        let f = File::options().write(true).open(&file_path).unwrap();
         f.set_times(times).unwrap();
         drop(f);
 
         let cutoff_10ms_ago = now.checked_sub(Duration::from_millis(10)).unwrap();
         assert!(SegmentStore::is_file_before_cutoff(
-            &file_path,
+            std::fs::metadata(&file_path),
             cutoff_10ms_ago
         ));
     }
@@ -1200,7 +1350,10 @@ mod tests {
         // Non-existent file should not be considered expired (returns false)
         let nonexistent = Path::new("/nonexistent/file.txt");
         let cutoff = SystemTime::now();
-        assert!(!SegmentStore::is_file_before_cutoff(nonexistent, cutoff));
+        assert!(!SegmentStore::is_file_before_cutoff(
+            std::fs::metadata(nonexistent),
+            cutoff
+        ));
     }
 
     #[test]
@@ -1234,6 +1387,7 @@ mod tests {
                 SegmentSeq::new(1),
                 PendingDelete {
                     file_size: 0,
+                    pin: None,
                     attempts: 0,
                     backoff: BASE_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1268,6 +1422,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: 0,
+                    pin: None,
                     attempts: 0,
                     backoff: BASE_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1444,7 +1599,7 @@ mod tests {
 
         // File created recently should NOT be before the ancient cutoff
         assert!(
-            !SegmentStore::is_file_before_cutoff(&file_path, ancient_cutoff),
+            !SegmentStore::is_file_before_cutoff(std::fs::metadata(&file_path), ancient_cutoff),
             "file with mtime after cutoff should not be considered expired"
         );
     }
@@ -1567,6 +1722,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: tracked_size,
+                    pin: None,
                     attempts: 0,
                     backoff: BASE_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1610,6 +1766,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: tracked_size,
+                    pin: None,
                     attempts: 0,
                     backoff: BASE_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1679,6 +1836,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: tracked_size,
+                    pin: None,
                     attempts: MAX_DELETE_ATTEMPTS,
                     backoff: MAX_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1700,8 +1858,8 @@ mod tests {
         );
     }
 
-    /// Scenario: A released segment in a bookmarked store remains undeletable beyond the ordinary retry limit.
-    /// Guarantees: The bytes stay charged across failures and are released exactly once after a successful unlink.
+    /// Scenario: A released segment is renamed away, then a different regular file occupies its name beyond the ordinary retry limit.
+    /// Guarantees: Neither a missing name nor its byte-identical replacement releases the charge; only the original file can be reclaimed.
     #[tokio::test]
     #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
     async fn bookmarked_retry_keeps_charge_until_unlinked() {
@@ -1740,12 +1898,14 @@ mod tests {
         let bytes = store.segment_file_size(seq).unwrap();
         let used = engine.budget().used();
         std::fs::rename(&path, &saved).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert_eq!(store.delete_segment(seq).unwrap(), None);
+        assert_eq!(engine.cleanup_completed_segments().unwrap(), 0);
+        assert_eq!(engine.budget().used(), used);
+        let _ = std::fs::copy(&saved, &path).unwrap();
         store.pending_deletes.lock().get_mut(&seq).unwrap().attempts = MAX_DELETE_ATTEMPTS;
         assert_eq!(store.retry_pending_deletes(), 0);
         assert_eq!(engine.budget().used(), used);
-        std::fs::remove_dir(&path).unwrap();
+        assert!(path.is_file());
+        std::fs::remove_file(&path).unwrap();
         std::fs::rename(saved, &path).unwrap();
         store
             .pending_deletes
@@ -1753,10 +1913,39 @@ mod tests {
             .get_mut(&seq)
             .unwrap()
             .next_retry_at = Instant::now();
-        assert_eq!(store.retry_pending_deletes(), 1);
-        assert_eq!(store.retry_pending_deletes(), 0);
+        assert_eq!(engine.cleanup_completed_segments().unwrap(), 1);
+        assert_eq!(engine.cleanup_completed_segments().unwrap(), 0);
         assert_eq!(engine.budget().used(), used - bytes);
         assert!(!path.exists());
+    }
+
+    /// Scenario: Discovery identifies the one speculative tail and its name is replaced before cleanup.
+    /// Guarantees: Recovery refuses to remove the replacement or the detached original, even though neither contains a readable segment.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn discovered_tail_cannot_authorize_unlink_of_a_later_file() {
+        let parent = tempdir().unwrap();
+        let config = crate::QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .durability(crate::DurabilityMode::SegmentOnly)
+            .build()
+            .unwrap();
+        let engine = crate::QuiverEngine::builder(config)
+            .create_replay_bookmark("owner", 1)
+            .build()
+            .await
+            .unwrap();
+        let store = engine.segment_store();
+        let path = store.segment_path(SegmentSeq::new(0));
+        std::fs::write(&path, b"partial").unwrap();
+        let mut discovery = store.discover_existing(None).unwrap();
+        let moved = parent.path().join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(discovery.verify_replay_files().is_err());
+        assert!(discovery.discard_unpublished_tail().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(moved).unwrap(), b"partial");
     }
 
     #[test]
@@ -1787,6 +1976,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: tracked_size,
+                    pin: None,
                     attempts: 0,
                     backoff: BASE_RETRY_INTERVAL,
                     next_retry_at: Instant::now(),
@@ -1847,6 +2037,7 @@ mod tests {
                 seq,
                 PendingDelete {
                     file_size: tracked_size,
+                    pin: None,
                     attempts: 1,
                     backoff: BASE_RETRY_INTERVAL * 2,
                     next_retry_at: Instant::now() + Duration::from_secs(3600),

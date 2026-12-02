@@ -652,6 +652,9 @@ impl QuiverEngine {
             discovered_next
         };
         let wal_coverage = segment_store.replay.as_ref().and_then(|b| b.wal_coverage());
+        discovery
+            .verify_replay_files()
+            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
         let wal_writer =
             initialize_wal_writer(&config, &budget, set_permissions_supported, wal_coverage)
                 .await
@@ -667,7 +670,9 @@ impl QuiverEngine {
         discovery
             .discard_unpublished_tail()
             .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
-        let scan = discovery.activate();
+        let scan = discovery
+            .activate()
+            .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
         if !scan.found.is_empty() {
             otel_info!(
                 "quiver.segment.scan",
@@ -2144,11 +2149,13 @@ impl QuiverEngine {
     ///
     /// Returns an error if segment deletion fails.
     pub fn cleanup_completed_segments(&self) -> std::result::Result<usize, SubscriberError> {
-        if self.segment_store.replay.is_some() {
+        let retried = if self.segment_store.replay.is_some() {
             // Intake may be paused until a previously authorized unlink succeeds.
-            let _ = self.retry_pending_deletes();
-        }
-        self.delete_completed_prefix()
+            self.retry_pending_deletes()
+        } else {
+            0
+        };
+        Ok(retried + self.delete_completed_prefix()?)
     }
 
     fn delete_completed_prefix(&self) -> std::result::Result<usize, SubscriberError> {
@@ -2180,10 +2187,12 @@ impl QuiverEngine {
         // Delete segment files before the boundary
         let mut deleted = 0;
         for seq in self.segment_store.segments_before(delete_boundary) {
-            if let Err(e) = self.segment_store.delete_segment(seq) {
-                otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, error_type = "io", reason = "completed");
-            } else {
-                deleted += 1;
+            match self.segment_store.delete_segment(seq) {
+                Ok(None) if self.segment_store.replay.is_some() => {} // still charged
+                Ok(_) => deleted += 1,
+                Err(e) => {
+                    otel_warn!("quiver.segment.drop", segment = seq.raw(), error = %e, error_type = "io", reason = "completed")
+                }
             }
         }
 
@@ -2599,7 +2608,7 @@ impl QuiverEngine {
 
     /// Returns the path for a segment file with the given sequence number.
     fn segment_path(&self, seq: SegmentSeq) -> PathBuf {
-        segment_dir(&self.config).join(format!("{}.qseg", seq.to_filename_component()))
+        segment_dir(&self.config).join(seq.filename())
     }
 
     /// Subtracts `offset` from the open segment's `opened_at` timestamp,
@@ -6210,6 +6219,113 @@ mod tests {
                 .is_err()
         );
         assert!(builder().build().await.is_err());
+    }
+
+    /// Scenario: The segments directory is replaced after WAL admission but before segment finalization.
+    /// Guarantees: Neither directory receives a misdirected segment and restoring the original lets the admitted tail publish exactly once.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn replaced_segment_directory_fences_finalization() {
+        let parent = tempdir().unwrap();
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let dir = segment_dir(&config);
+        let original = parent.path().join("original");
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 77)
+            .build()
+            .await
+            .unwrap();
+        engine.ingest(&DummyBundle::with_rows(3)).await.unwrap();
+        let accepted = engine.replay_wal_accepted_end().unwrap();
+        fs::rename(&dir, &original).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(engine.flush().await.is_err());
+        assert_eq!(engine.replay_finalized_end(), Some(SegmentSeq::new(0)));
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(fs::read_dir(&original).unwrap().next().is_none());
+        drop(engine);
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(original, dir).unwrap();
+        let engine = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 77)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(engine.replay_wal_accepted_end().unwrap(), accepted);
+        engine.flush().await.unwrap();
+        assert_eq!(
+            engine
+                .segment_store()
+                .bundle_count(SegmentSeq::new(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(engine.replay_finalized_end(), Some(SegmentSeq::new(1)));
+    }
+
+    /// Scenario: On restart a required segment is a linked regular file or the speculative tail is a symlink.
+    /// Guarantees: Both buffered and mmap recovery reject aliases before discarding the speculative file or repairing WAL bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_segments_preserve_startup_evidence() {
+        use std::{io::Write, os::unix::fs::symlink};
+        for mode in [
+            SegmentReadMode::Standard,
+            #[cfg(feature = "mmap")]
+            SegmentReadMode::Mmap,
+        ] {
+            for link_tail in [false, true] {
+                let parent = tempdir().unwrap();
+                let config = QuiverConfig::builder()
+                    .data_dir(parent.path().join("store"))
+                    .read_mode(mode)
+                    .build()
+                    .unwrap();
+                let engine = QuiverEngine::builder(config.clone())
+                    .create_replay_bookmark("owner", 17)
+                    .build()
+                    .await
+                    .unwrap();
+                engine.ingest(&DummyBundle::new()).await.unwrap();
+                engine.flush().await.unwrap();
+                let required = engine.segment_path(SegmentSeq::new(0));
+                let tail = engine.segment_path(SegmentSeq::new(1));
+                drop(engine);
+                let outside = parent.path().join("other");
+                if link_tail {
+                    fs::write(&outside, b"partial").unwrap();
+                    symlink(&outside, &tail).unwrap();
+                } else {
+                    fs::hard_link(&required, &outside).unwrap();
+                    fs::write(&tail, b"partial").unwrap();
+                }
+                let wal = wal_path(&config);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&wal)
+                    .unwrap()
+                    .write_all(b"speculative")
+                    .unwrap();
+                let previous = fs::read(&wal).unwrap();
+                assert!(
+                    QuiverEngine::builder(config)
+                        .resume_replay_bookmark("owner", 17)
+                        .build()
+                        .await
+                        .is_err()
+                );
+                assert_eq!(fs::read(wal).unwrap(), previous);
+                assert_eq!(fs::read(tail).unwrap(), b"partial");
+                assert!(required.is_file());
+            }
+        }
     }
 
     /// Scenario: All finalized input has been released and a crash leaves an unpublished partial segment at the next sequence.
