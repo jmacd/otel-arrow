@@ -19,12 +19,12 @@ is a processing representation, not an HTTP media type. Prometheus text is
 one use; any signal with a suitable source and HTTP-body encoder can use
 this server.
 
-For the one-core demo, bind the route to a read-only handle supplied by the
-named instance's reader on that runtime. The handle acquires/releases an
-immutable commit lease; the HTTP handler never opens the input log or calls
-the mutable evaluator. Reject an unbound or inaccessible reader at startup.
-This is a proposed snapshot interface, not a general request channel between
-pipeline nodes. Another snapshot source can implement the same contract.
+The embedded counter now supplies a [read-only handle](readers.md) for the
+one-core demo. A route can pin one commit and pass its owned native
+projection to the negotiated encoder, without opening the input log or
+calling the evaluator. The HTTP listener and binding routes to named
+instances remain to be implemented. Reject an unbound or inaccessible
+reader at startup. Other snapshot sources can supply the same semantics.
 
 1. With no `Accept` header use the configured default. Otherwise determine
    each offer's effective quality from its most specific matching media

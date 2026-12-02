@@ -27,8 +27,24 @@ uses the output epoch start. Both end at the selected seal. A seal with no
 points for the requested projection still returns its token and boundary,
 with an empty metrics payload. Tokens and raw journal positions are not
 metric labels. The owned tables can be encoded after the writer advances or
-closes without pinning a journal segment. HTTP serving, request limits and
-durable follower cursors below are separate work.
+closes without pinning a journal segment.
+
+An embedder can call `bind_reader(max_leases)` and give the returned
+`CounterReader` to a route instead of sharing the writer. `try_pin(None)`
+selects the latest confirmed commit once; `try_pin(Some(token))` selects
+that retained commit. All routes and handle clones for one writer share
+the same nonzero lease limit. At the limit the call returns `ReadLimit`
+without queuing. Hold the lease through the response and drop it on
+completion, error or cancellation.
+
+An acquired lease still projects its original commit after history eviction
+or writer shutdown. While the next head is staged, new reads select the
+previous head. An unresolved publication fences new pins. Once the head is
+durable it is readable even if raw bookmark reconciliation fails. Closing
+the writer revokes its handles; reopening requires binding a new handle.
+The cap limits pinned checkpoints per writer, not response buffers or
+request duration. HTTP deadlines, body limits and durable followers remain
+separate work.
 
 ## Pin for a read, register for delivery
 

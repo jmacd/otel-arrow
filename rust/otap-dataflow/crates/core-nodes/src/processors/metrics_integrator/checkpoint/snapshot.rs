@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use otel_arrow_dfe_pdata::encode::record::attributes::{
     KnownKey, StrKeysAttributesRecordBatchBuilder,
@@ -15,7 +16,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
     arrow::v1::ArrowPayloadType, metrics::v1::AggregationTemporality,
 };
 
-use super::{CounterCheckpoint, CounterTemporality, FirstCounter, JournalError};
+use super::{CounterCheckpoint, CounterTemporality, FirstCounter, History, JournalError};
 
 /// As-of token for the embedded counter at a particular instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,16 @@ pub struct CounterCommit {
     pub incarnation: u128,
     /// Published commit sequence in that incarnation.
     pub sequence: NonZeroU64,
+}
+
+impl CounterCommit {
+    pub(super) fn of(incarnation: u128, checkpoint: &CounterCheckpoint) -> Self {
+        Self {
+            incarnation,
+            sequence: NonZeroU64::new(checkpoint.sequence)
+                .expect("published sequences start at one"),
+        }
+    }
 }
 
 /// Owned public projection of one sealed minute, ready for a pipeline codec.
@@ -49,25 +60,56 @@ impl FirstCounter {
         at: Option<CounterCommit>,
         temporality: CounterTemporality,
     ) -> Result<Option<CounterSnapshot>, JournalError> {
-        let checkpoint = match at {
-            Some(id) if id.incarnation != self.incarnation => {
-                return Err(JournalError::SnapshotIncarnation {
-                    requested: id.incarnation,
-                    current: self.incarnation,
-                });
-            }
-            Some(id) => self.checkpoint_at(id.sequence)?,
-            None => self.checkpoint()?,
-        };
-        let Some(s) = checkpoint else { return Ok(None) };
-        Ok(Some(CounterSnapshot {
-            commit: CounterCommit {
-                incarnation: self.incarnation,
-                sequence: NonZeroU64::new(s.sequence).expect("published sequences start at one"),
-            },
+        select(self.readable_history()?, self.incarnation, at)?
+            .map(|s| {
+                CounterSnapshot::project(CounterCommit::of(self.incarnation, s), s, temporality)
+            })
+            .transpose()
+    }
+}
+
+pub(super) fn select_at(
+    history: &History,
+    sequence: NonZeroU64,
+) -> Result<Option<&Arc<CounterCheckpoint>>, JournalError> {
+    let requested = sequence.get();
+    if let Some(first) = history.first()
+        && requested < first.sequence
+    {
+        return Err(JournalError::HistoryExpired {
+            requested,
+            earliest: first.sequence,
+        });
+    }
+    Ok(history.iter().find(|s| s.sequence == requested))
+}
+
+pub(super) fn select(
+    history: &History,
+    incarnation: u128,
+    at: Option<CounterCommit>,
+) -> Result<Option<&Arc<CounterCheckpoint>>, JournalError> {
+    match at {
+        Some(id) if id.incarnation != incarnation => Err(JournalError::SnapshotIncarnation {
+            requested: id.incarnation,
+            current: incarnation,
+        }),
+        Some(id) => select_at(history, id.sequence),
+        None => Ok(history.last()),
+    }
+}
+
+impl CounterSnapshot {
+    pub(super) fn project(
+        commit: CounterCommit,
+        s: &CounterCheckpoint,
+        temporality: CounterTemporality,
+    ) -> Result<Self, JournalError> {
+        Ok(Self {
+            commit,
             boundary: s.boundary,
             metrics: s.project_metrics(temporality)?,
-        }))
+        })
     }
 }
 

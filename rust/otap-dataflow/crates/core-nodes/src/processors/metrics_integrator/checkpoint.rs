@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use super::journal::{RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
+mod reader;
 mod snapshot;
+pub use reader::{CounterReadLease, CounterReader};
 pub use snapshot::{CounterCommit, CounterSnapshot};
 
 #[cfg(test)]
@@ -498,6 +500,7 @@ async fn publish(
 
 /// Embedded, single-writer fixed counter, retaining the current and preceding minute commits.
 pub struct FirstCounter {
+    reader_binding: Option<reader::ReaderBinding>,
     journal: InputJournal,
     incarnation: u128,
     epoch: u64,
@@ -536,6 +539,7 @@ impl FirstCounter {
         .await??;
         let head = publish(Arc::clone(&journal.engine), incarnation, epoch, Vec::new()).await?;
         Ok(Self {
+            reader_binding: None,
             journal,
             incarnation,
             epoch,
@@ -632,6 +636,7 @@ impl FirstCounter {
             Self::release_prefix(&journal, s).await?;
         }
         Ok(Self {
+            reader_binding: None,
             journal,
             incarnation,
             epoch,
@@ -661,12 +666,14 @@ impl FirstCounter {
 
     /// Latest published minute, if any. Reading neither evaluates nor consumes input.
     pub fn checkpoint(&self) -> Result<Option<&CounterCheckpoint>, JournalError> {
+        Ok(self.readable_history()?.last().map(AsRef::as_ref))
+    }
+
+    fn readable_history(&self) -> Result<&History, JournalError> {
         if self.phase == Phase::Publishing {
-            return Err(JournalError::Invalid(
-                "checkpoint publication unresolved; resume the instance",
-            ));
+            return Err(JournalError::PublicationUnresolved);
         }
-        Ok(self.head.last().map(AsRef::as_ref))
+        Ok(&self.head)
     }
 
     /// Read a specific sealed commit. A future commit is absent; a retired
@@ -675,21 +682,7 @@ impl FirstCounter {
         &self,
         sequence: NonZeroU64,
     ) -> Result<Option<&CounterCheckpoint>, JournalError> {
-        let _ = self.checkpoint()?;
-        let requested = sequence.get();
-        if let Some(first) = self.head.first()
-            && requested < first.sequence
-        {
-            return Err(JournalError::HistoryExpired {
-                requested,
-                earliest: first.sequence,
-            });
-        }
-        Ok(self
-            .head
-            .iter()
-            .find(|s| s.sequence == requested)
-            .map(AsRef::as_ref))
+        Ok(snapshot::select_at(self.readable_history()?, sequence)?.map(AsRef::as_ref))
     }
 
     /// Publish at the first recorded cutoff, or return `None` if it has not
@@ -757,6 +750,7 @@ impl FirstCounter {
         let mut history: History = self.head.last().cloned().into_iter().collect();
         history.push(Arc::new(next));
         self.phase = Phase::Publishing;
+        let notify = reader::PendingPublication::new(self.reader_binding.as_ref());
         self.head = publish(
             Arc::clone(&self.journal.engine),
             self.incarnation,
@@ -764,6 +758,7 @@ impl FirstCounter {
             history,
         )
         .await?;
+        notify.confirm(&self.head);
         self.phase = Phase::Reconciling;
         Self::release_prefix(&self.journal, self.head.last().expect("published a cutoff")).await?;
         self.phase = Phase::Ready;

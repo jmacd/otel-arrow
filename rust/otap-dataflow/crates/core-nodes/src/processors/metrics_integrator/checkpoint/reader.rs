@@ -1,0 +1,212 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::num::NonZeroU16;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use super::{
+    CounterCheckpoint, CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History,
+    JournalError, snapshot,
+};
+
+/// Read-only handle to the public snapshots of one live writer. Clones
+/// share the same history and lease limit; none owns the storage engine.
+#[derive(Clone)]
+pub struct CounterReader {
+    incarnation: u128,
+    limit: NonZeroU16,
+    // Requests can run independently of the writer. This lock only covers
+    // commit selection, permit accounting and replacement of two Arc refs.
+    // No encoding, disk I/O or await holds it.
+    state: Arc<Mutex<ReadState>>,
+}
+
+struct ReadState {
+    view: View,
+    in_use: u16,
+}
+
+enum View {
+    Published(History),
+    Unresolved,
+    Closed,
+}
+
+/// One selected immutable commit and one read slot. Keep it through the
+/// response; dropping it on completion, cancellation or error frees the slot.
+pub struct CounterReadLease {
+    commit: CounterCommit,
+    checkpoint: Arc<CounterCheckpoint>,
+    // Rust drops fields in order: release the checkpoint before reusing its slot.
+    _slot: ReadSlot,
+}
+
+struct ReadSlot(Arc<Mutex<ReadState>>);
+
+impl CounterReadLease {
+    /// The selected commit, including for a seal without metric rows.
+    #[must_use]
+    pub const fn commit(&self) -> CounterCommit {
+        self.commit
+    }
+
+    /// Project the selected commit without consulting the writer or catalog.
+    pub fn snapshot(
+        &self,
+        temporality: CounterTemporality,
+    ) -> Result<CounterSnapshot, JournalError> {
+        CounterSnapshot::project(self.commit, &self.checkpoint, temporality)
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.0.lock().in_use -= 1;
+    }
+}
+
+impl CounterReader {
+    /// Pin latest or a retained token. Missing/future commits return `None`;
+    /// a full reader returns `ReadLimit` immediately rather than queuing.
+    pub fn try_pin(
+        &self,
+        at: Option<CounterCommit>,
+    ) -> Result<Option<CounterReadLease>, JournalError> {
+        let mut state = self.state.lock();
+        let history = match &state.view {
+            View::Published(history) => history,
+            View::Unresolved => return Err(JournalError::PublicationUnresolved),
+            View::Closed => return Err(JournalError::ReaderClosed),
+        };
+        let Some(checkpoint) = snapshot::select(history, self.incarnation, at)? else {
+            return Ok(None);
+        };
+        if state.in_use == self.limit.get() {
+            return Err(JournalError::ReadLimit {
+                limit: self.limit.get(),
+            });
+        }
+        let checkpoint = Arc::clone(checkpoint);
+        state.in_use += 1;
+        Ok(Some(CounterReadLease {
+            commit: CounterCommit::of(self.incarnation, &checkpoint),
+            checkpoint,
+            _slot: ReadSlot(Arc::clone(&self.state)),
+        }))
+    }
+}
+
+/// The sole publishing capability. Closing the writer revokes all handles
+/// and drops the catalog; previously granted leases retain only their cut.
+pub(super) struct ReaderBinding(CounterReader);
+
+impl ReaderBinding {
+    fn new(incarnation: u128, limit: NonZeroU16, history: &History) -> Self {
+        Self(CounterReader {
+            incarnation,
+            limit,
+            state: Arc::new(Mutex::new(ReadState {
+                view: View::Published(history.clone()),
+                in_use: 0,
+            })),
+        })
+    }
+}
+
+impl Drop for ReaderBinding {
+    fn drop(&mut self) {
+        self.0.state.lock().view = View::Closed;
+    }
+}
+
+// While staging, readers can still pin the last confirmed head. Returning
+// an error or dropping the publication future fences new pins until reopen.
+pub(super) struct PendingPublication<'a>(Option<&'a ReaderBinding>);
+
+impl<'a> PendingPublication<'a> {
+    pub(super) const fn new(binding: Option<&'a ReaderBinding>) -> Self {
+        Self(binding)
+    }
+
+    pub(super) fn confirm(mut self, history: &History) {
+        if let Some(binding) = self.0.take() {
+            binding.0.state.lock().view = View::Published(history.clone());
+        }
+    }
+}
+
+impl Drop for PendingPublication<'_> {
+    fn drop(&mut self) {
+        if let Some(binding) = self.0 {
+            binding.0.state.lock().view = View::Unresolved;
+        }
+    }
+}
+
+impl FirstCounter {
+    /// Bind a read-only source at route setup. All routes for this writer
+    /// must agree on one nonzero limit, including independently bound routes.
+    pub fn bind_reader(&mut self, max_leases: NonZeroU16) -> Result<CounterReader, JournalError> {
+        let _ = self.readable_history()?;
+        let binding = self
+            .reader_binding
+            .get_or_insert_with(|| ReaderBinding::new(self.incarnation, max_leases, &self.head));
+        if binding.0.limit != max_leases {
+            return Err(JournalError::Invalid(
+                "snapshot routes must share one reader limit",
+            ));
+        }
+        Ok(binding.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processors::metrics_integrator::InputOrdinal;
+    use otel_arrow_dfe_quiver::{BundleIndex, BundleRef, segment::SegmentSeq};
+
+    /// Scenario: A request pins the last confirmed head during staging and the publication future is dropped before confirmation.
+    /// Guarantees: New pins report unresolved publication, while the granted lease can still project the prior sealed minute after closure.
+    #[test]
+    fn cancelled_publication_fences_only_new_pins() {
+        let minute = super::super::MINUTE;
+        let previous = CounterCheckpoint {
+            sequence: 1,
+            processed_through: InputOrdinal::FIRST,
+            epoch_start: minute,
+            boundary: 2 * minute,
+            by_service: Default::default(),
+            cumulative: Default::default(),
+            late_points: 0,
+            marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(0)),
+            replay_from: None,
+            keep_from: 1,
+        };
+        let binding = ReaderBinding::new(31, NonZeroU16::MIN, &vec![Arc::new(previous)]);
+        let reader = binding.0.clone();
+        let staging = PendingPublication::new(Some(&binding));
+        let pinned = reader.try_pin(None).unwrap().unwrap();
+        drop(staging);
+        assert!(matches!(
+            reader.try_pin(None),
+            Err(JournalError::PublicationUnresolved)
+        ));
+        drop(binding);
+        assert!(matches!(
+            reader.try_pin(None),
+            Err(JournalError::ReaderClosed)
+        ));
+        let snapshot = pinned.snapshot(CounterTemporality::Delta).unwrap();
+        assert_eq!(
+            (
+                snapshot.commit.incarnation,
+                snapshot.commit.sequence.get(),
+                snapshot.boundary
+            ),
+            (31, 1, 2 * minute)
+        );
+    }
+}

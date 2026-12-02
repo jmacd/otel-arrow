@@ -9,8 +9,8 @@ mod checkpoint;
 mod counter_pane;
 mod journal;
 pub use checkpoint::{
-    CounterCheckpoint, CounterCommit, CounterPoint, CounterSnapshot, CounterTemporality,
-    FirstCounter,
+    CounterCheckpoint, CounterCommit, CounterPoint, CounterReadLease, CounterReader,
+    CounterSnapshot, CounterTemporality, FirstCounter,
 };
 pub use journal::InputJournal;
 
@@ -124,6 +124,18 @@ pub enum JournalError {
         requested: u128,
         /// Incarnation of the open instance.
         current: u128,
+    },
+    /// A checkpoint replacement has not been confirmed. Resume after an ambiguous failure.
+    #[error("checkpoint publication is unresolved")]
+    PublicationUnresolved,
+    /// The writer that supplied this reader handle has closed.
+    #[error("snapshot reader is closed; bind to the open instance")]
+    ReaderClosed,
+    /// All of this instance's read slots are in use.
+    #[error("snapshot read limit reached ({limit} active leases)")]
+    ReadLimit {
+        /// Shared limit across all handles for this writer.
+        limit: u16,
     },
     /// An as-of read requested a commit older than the retained snapshots.
     #[error("counter commit {requested} expired; earliest available commit is {earliest}")]

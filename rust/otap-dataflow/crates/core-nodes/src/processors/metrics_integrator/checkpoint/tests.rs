@@ -184,6 +184,85 @@ async fn reads_native_snapshots_by_incarnation_and_commit() {
     );
 }
 
+/// Scenario: Two routes bind one reader slot; a cancelled read frees it and an as-of read of commit one spans eviction and a writer restart.
+/// Guarantees: Handles share admission, an outstanding lease keeps exactly its original projection after history eviction, and closed handles cannot serve the reopened writer.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn detached_readers_share_slots_and_pin_one_cut() {
+    use std::num::NonZeroU16;
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let reader = counter.bind_reader(NonZeroU16::MIN).unwrap();
+    let route = counter.bind_reader(NonZeroU16::MIN).unwrap();
+    assert!(counter.bind_reader(NonZeroU16::new(2).unwrap()).is_err());
+    assert!(reader.try_pin(None).unwrap().is_none());
+    let _ = counter
+        .admit(vec![LocalInput::Metrics(fixture())])
+        .await
+        .unwrap();
+    let _ = counter.on_wakeup(2 * MINUTE).await.unwrap();
+    {
+        let response = async {
+            let _lease = route.try_pin(None).unwrap().unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(response);
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        assert!(matches!(
+            reader.try_pin(None),
+            Err(JournalError::ReadLimit { limit: 1 })
+        ));
+    }
+
+    let first = reader.try_pin(None).unwrap().unwrap().commit();
+    let _ = counter.on_wakeup(3 * MINUTE).await.unwrap();
+    let slow = route.try_pin(Some(first)).unwrap().unwrap();
+    assert_eq!(slow.commit(), first);
+    let expected = counter
+        .snapshot(Some(first), CounterTemporality::Delta)
+        .unwrap()
+        .unwrap();
+    let _ = counter.on_wakeup(4 * MINUTE).await.unwrap();
+    assert!(matches!(
+        route.try_pin(Some(slow.commit())),
+        Err(JournalError::HistoryExpired {
+            requested: 1,
+            earliest: 2
+        })
+    ));
+    assert!(matches!(
+        route.try_pin(None),
+        Err(JournalError::ReadLimit { limit: 1 })
+    ));
+    drop(counter);
+    let mut reopened = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.try_pin(None),
+        Err(JournalError::ReaderClosed)
+    ));
+    let current = reopened.bind_reader(NonZeroU16::MIN).unwrap();
+    assert_eq!(
+        current
+            .try_pin(None)
+            .unwrap()
+            .unwrap()
+            .commit()
+            .sequence
+            .get(),
+        3
+    );
+    let actual = slow.snapshot(CounterTemporality::Delta).unwrap();
+    assert_eq!(
+        (actual.commit, actual.boundary, actual.metrics),
+        (expected.commit, expected.boundary, expected.metrics)
+    );
+}
+
 /// Scenario: Metric WAL writes, rotations and segments fill the ordinary raw quota before the first timer deadline.
 /// Guarantees: Rejected groups do not schedule a cutoff; the due timer seals 7 using the reserve and intake resumes at the next ordinal after restart.
 #[tokio::test]
@@ -613,6 +692,7 @@ async fn published_head_reconciles_a_lagging_pin() {
     let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
         .await
         .unwrap();
+    let reader = instance.bind_reader(std::num::NonZeroU16::MIN).unwrap();
     let _ = instance.admit(vec![cutoff()]).await.unwrap();
     instance.journal.engine.flush().await.unwrap();
     let segment = raw_segment(&config, 0);
@@ -622,6 +702,16 @@ async fn published_head_reconciles_a_lagging_pin() {
         instance.evaluate_next().await,
         Err(JournalError::PublishedRetention { sequence: 1, .. })
     ));
+    assert_eq!(
+        reader
+            .try_pin(None)
+            .unwrap()
+            .unwrap()
+            .commit()
+            .sequence
+            .get(),
+        1
+    );
     assert_eq!(
         instance.checkpoint().unwrap().unwrap().sequence,
         1,
@@ -814,6 +904,7 @@ async fn staging_is_not_a_published_cutoff() {
     let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
         .await
         .unwrap();
+    let reader = instance.bind_reader(std::num::NonZeroU16::MIN).unwrap();
     fs::create_dir(&tmp).unwrap();
     assert!(instance.on_wakeup(2 * MINUTE).await.is_err());
     assert_eq!(
@@ -821,6 +912,10 @@ async fn staging_is_not_a_published_cutoff() {
         Some(InputOrdinal::FIRST)
     );
     assert!(instance.checkpoint().is_err());
+    assert!(matches!(
+        reader.try_pin(None),
+        Err(JournalError::PublicationUnresolved)
+    ));
     drop(instance);
     fs::remove_dir(&tmp).unwrap();
     fs::write(&tmp, b"partial checkpoint").unwrap();
