@@ -139,7 +139,7 @@ pub struct QuiverEngine {
     /// Write-ahead log writer (uses tokio mutex for async lock across await points).
     // A bookmarked admission owns the writer until the durable update
     // finishes, even when the caller drops its ingest future.
-    wal_writer: Arc<TokioMutex<WalWriter>>,
+    wal_writer: Option<Arc<TokioMutex<WalWriter>>>,
     /// Current open segment accumulator.
     open_segment: Mutex<OpenSegment>,
     /// Cursor representing all entries in the current open segment.
@@ -319,6 +319,7 @@ impl QuiverEngineBuilder {
             create: true,
             name: owner.into(),
             incarnation,
+            max_rotated_files: self.config.wal.max_rotated_files,
         });
         self
     }
@@ -332,6 +333,7 @@ impl QuiverEngineBuilder {
             create: false,
             name: owner.into(),
             incarnation,
+            max_rotated_files: self.config.wal.max_rotated_files,
         });
         self
     }
@@ -655,8 +657,18 @@ impl QuiverEngine {
         discovery
             .verify_replay_files()
             .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
-        let wal_writer =
-            initialize_wal_writer(&config, &budget, set_permissions_supported, wal_coverage)
+        // A segment-only bookmark has no WAL authority; in particular never
+        // open, create, or "repair" an unrelated WAL at its conventional name.
+        let wal_writer = if segment_store.replay.is_some() && wal_coverage.is_none() {
+            None
+        } else {
+            Some(Arc::new(TokioMutex::new(
+                initialize_wal_writer(
+                    &config,
+                    &budget,
+                    set_permissions_supported,
+                    segment_store.replay.clone(),
+                )
                 .await
                 .map_err(|e| {
                     otel_error!(
@@ -666,7 +678,9 @@ impl QuiverEngine {
                         reason = "wal_init_failed",
                     );
                     e
-                })?;
+                })?,
+            )))
+        };
         discovery
             .discard_unpublished_tail()
             .map_err(|e| SegmentError::io(&config.data_dir, std::io::Error::other(e)))?;
@@ -703,7 +717,7 @@ impl QuiverEngine {
             config,
             control_frame_bytes,
             metrics: PersistenceMetrics::new(),
-            wal_writer: Arc::new(TokioMutex::new(wal_writer)),
+            wal_writer,
             open_segment: Mutex::new(OpenSegment::new()),
             segment_cursor: Mutex::new(WalConsumerCursor::default()),
             next_segment_seq: AtomicU64::new(next_segment_seq),
@@ -750,13 +764,17 @@ impl QuiverEngine {
         // This uses the same ingest path as live ingestion (minus WAL writes)
         let replayed = if let Some(wal) = wal_coverage {
             engine
-                .wal_writer
+                .wal_writer()?
                 .lock()
                 .await
                 .reclaim_bookmarked(wal.covered)
                 .await?;
-            let entries = MultiFileWalReader::open(wal_path(&engine.config))?
-                .required_tail(wal.covered, wal.accepted)?;
+            let entries = MultiFileWalReader::open_for_replay(
+                wal_path(&engine.config),
+                engine.segment_store.replay.as_deref(),
+                segment_cfg_hash(&engine.config),
+            )?
+            .required_tail(wal.covered, wal.accepted)?;
             let bundles = entries.map(move |entry| {
                 let entry = entry?;
                 let mut bundle = ReplayBundle::from_wal_entry(&entry).ok_or(
@@ -847,6 +865,12 @@ impl QuiverEngine {
             .ok_or_else(|| {
                 QuiverError::invalid_config("WAL admission position requires WAL durability")
             })
+    }
+
+    fn wal_writer(&self) -> Result<&Arc<TokioMutex<WalWriter>>> {
+        self.wal_writer
+            .as_ref()
+            .ok_or_else(|| QuiverError::invalid_config("segment-only replay store has no WAL"))
     }
 
     /// Durably release the prefix below `keep_from`. It is the owner's
@@ -1010,7 +1034,13 @@ impl QuiverEngine {
     /// Call this before dropping the engine to capture final stats.
     #[cfg(test)]
     pub(crate) async fn wal_stats(&self) -> WalStats {
-        let writer = self.wal_writer.lock().await;
+        let Some(writer) = &self.wal_writer else {
+            return WalStats {
+                rotation_count: 0,
+                purge_count: 0,
+            };
+        };
+        let writer = writer.lock().await;
         WalStats {
             rotation_count: writer.rotation_count(),
             purge_count: writer.purge_count(),
@@ -1344,7 +1374,7 @@ impl QuiverEngine {
                 self.finalize_segment_impl().await?;
                 continue;
             }
-            let mut writer = Arc::clone(&self.wal_writer).lock_owned().await;
+            let mut writer = Arc::clone(self.wal_writer()?).lock_owned().await;
             let prepared = writer
                 .prepare_group(bundles, byte_limit)
                 .await
@@ -1736,7 +1766,7 @@ impl QuiverEngine {
             // so subsequent restarts don't re-scan the same expired WAL tail.
             if replayed_count == 0 {
                 let cursor = *self.segment_cursor.lock();
-                let mut wal_writer = self.wal_writer.lock().await;
+                let mut wal_writer = self.wal_writer()?.lock().await;
                 wal_writer.persist_cursor(&cursor).await?;
             }
         }
@@ -1767,7 +1797,7 @@ impl QuiverEngine {
     ) -> Result<crate::wal::WalOffset> {
         // First attempt
         let first_result = {
-            let mut writer = self.wal_writer.lock().await;
+            let mut writer = self.wal_writer()?.lock().await;
             writer.append_bundle(bundle).await
         };
 
@@ -1783,7 +1813,7 @@ impl QuiverEngine {
                 self.finalize_segment_impl().await?;
 
                 // Retry the append after finalization freed space
-                let mut writer = self.wal_writer.lock().await;
+                let mut writer = self.wal_writer()?.lock().await;
                 writer.append_bundle(bundle).await.map_err(Into::into)
             }
             Err(e) => Err(e.into()),
@@ -1909,7 +1939,7 @@ impl QuiverEngine {
                 Ok((size, bookmark, permit))
             });
             let size = if self.config.durability == DurabilityMode::Wal {
-                let wal = Arc::clone(&self.wal_writer);
+                let wal = Arc::clone(self.wal_writer()?);
                 tokio::spawn(async move {
                     let (size, bookmark, _permit) = publication
                         .await
@@ -2001,7 +2031,7 @@ impl QuiverEngine {
 
         // Step 5: Advance WAL cursor now that segment is durable
         {
-            let mut wal_writer = self.wal_writer.lock().await;
+            let mut wal_writer = self.wal_writer()?.lock().await;
             wal_writer.persist_cursor(&cursor).await.map_err(|e| {
                 otel_error!(
                     "quiver.segment.flush",
@@ -2659,7 +2689,7 @@ async fn initialize_wal_writer(
     config: &QuiverConfig,
     budget: &Arc<crate::budget::DiskBudget>,
     set_permissions_supported: bool,
-    replay: Option<crate::wal::WalCoverage>,
+    owner: Option<Arc<ReplayBookmark>>,
 ) -> Result<WalWriter> {
     use crate::wal::FlushPolicy;
 
@@ -2675,7 +2705,8 @@ async fn initialize_wal_writer(
         .with_rotation_target(config.wal.rotation_target_bytes.get())
         .with_budget(budget.clone())
         .with_enforce_file_readonly(set_permissions_supported);
-    options.replay = replay;
+    options.replay = owner.as_ref().and_then(|b| b.wal_coverage());
+    options.owner = owner;
     Ok(WalWriter::open(options).await?)
 }
 
@@ -2965,7 +2996,8 @@ mod tests {
 
     async fn flush_wal_for_replay(engine: &QuiverEngine) {
         engine
-            .wal_writer
+            .wal_writer()
+            .expect("WAL fixture")
             .lock()
             .await
             .flush()
@@ -6219,6 +6251,251 @@ mod tests {
                 .is_err()
         );
         assert!(builder().build().await.is_err());
+    }
+
+    /// Scenario: The active WAL file or its directory is replaced between two group admissions.
+    /// Guarantees: The second group changes neither file and receives no receipt; after restoring the namespace only the original admission replays.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn substituted_active_wal_stops_admission() {
+        for replace_dir in [false, true] {
+            let parent = tempdir().unwrap();
+            let config = QuiverConfig::builder()
+                .data_dir(parent.path().join("store"))
+                .segment(SegmentConfig {
+                    max_open_duration: Duration::MAX,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let engine = QuiverEngine::builder(config.clone())
+                .create_replay_bookmark("owner", 81)
+                .build()
+                .await
+                .unwrap();
+            engine.ingest(&DummyBundle::with_rows(3)).await.unwrap();
+            let accepted = engine.replay_wal_accepted_end().unwrap();
+            let active = wal_path(&config);
+            let previous = fs::read(&active).unwrap();
+            let saved = parent.path().join("original");
+            let original_file = if replace_dir {
+                let dir = active.parent().unwrap();
+                fs::rename(dir, &saved).unwrap();
+                fs::create_dir(dir).unwrap();
+                saved.join("quiver.wal")
+            } else {
+                fs::rename(&active, &saved).unwrap();
+                saved.clone()
+            };
+            fs::write(&active, &previous).unwrap();
+            assert!(engine.ingest(&DummyBundle::with_rows(2)).await.is_err());
+            assert!(engine.replay_wal_accepted_end().is_err());
+            assert_eq!(fs::read(&active).unwrap(), previous);
+            assert_eq!(fs::read(original_file).unwrap(), previous);
+            drop(engine);
+            fs::remove_file(&active).unwrap();
+            if replace_dir {
+                let dir = active.parent().unwrap();
+                fs::remove_dir(dir).unwrap();
+                fs::rename(saved, dir).unwrap();
+            } else {
+                fs::rename(saved, active).unwrap();
+            }
+            let resumed = QuiverEngine::builder(config)
+                .resume_replay_bookmark("owner", 81)
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(resumed.replay_wal_accepted_end().unwrap(), accepted);
+            resumed.flush().await.unwrap();
+            assert_eq!(
+                resumed
+                    .segment_store()
+                    .bundle_count(SegmentSeq::new(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    /// Scenario: A rotated WAL is aliased by a hard link or a noncanonical numeric name while the active file contains speculative bytes.
+    /// Guarantees: Resume rejects the inventory before trimming the active tail or removing the rotation.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn aliased_wal_preserves_speculative_tail_on_failed_open() {
+        use std::io::Write;
+        for hard_link in [false, true] {
+            let parent = tempdir().unwrap();
+            let mut config = QuiverConfig::builder()
+                .data_dir(parent.path().join("store"))
+                .build()
+                .unwrap();
+            config.wal.rotation_target_bytes = NonZeroU64::MIN;
+            config.segment.max_open_duration = Duration::MAX;
+            let engine = QuiverEngine::builder(config.clone())
+                .create_replay_bookmark("owner", 85)
+                .build()
+                .await
+                .unwrap();
+            engine.ingest(&DummyBundle::new()).await.unwrap();
+            drop(engine);
+            let active = wal_path(&config);
+            let rotation = active.with_extension("wal.1");
+            let previous = fs::read(&rotation).unwrap();
+            if hard_link {
+                fs::hard_link(&rotation, parent.path().join("alias")).unwrap();
+            } else {
+                fs::rename(&rotation, active.with_extension("wal.01")).unwrap();
+            }
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&active)
+                .unwrap()
+                .write_all(b"speculative")
+                .unwrap();
+            let speculative = fs::read(&active).unwrap();
+            assert!(
+                QuiverEngine::builder(config)
+                    .resume_replay_bookmark("owner", 85)
+                    .build()
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&active).unwrap(), speculative);
+            assert_eq!(
+                fs::read(if hard_link {
+                    rotation
+                } else {
+                    active.with_extension("wal.01")
+                })
+                .unwrap(),
+                previous
+            );
+        }
+    }
+
+    /// Scenario: A crash leaves no active header after rotation; the only copy of an admitted frame fails CRC in the rotated file.
+    /// Guarantees: Failed recovery neither creates the replacement header nor removes the rotation. Restoring the frame permits normal recovery and purge.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn validates_required_rotation_before_repairing_active() {
+        let parent = tempdir().unwrap();
+        let mut config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .build()
+            .unwrap();
+        config.wal.rotation_target_bytes = NonZeroU64::MIN;
+        config.segment.max_open_duration = Duration::MAX;
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 82)
+            .build()
+            .await
+            .unwrap();
+        engine.ingest(&DummyBundle::new()).await.unwrap();
+        drop(engine);
+        let wal = wal_path(&config);
+        fs::remove_file(&wal).unwrap();
+        let rotation = wal.with_extension("wal.1");
+        let original = parent.path().join("original");
+        fs::rename(&rotation, &original).unwrap();
+        let mut bytes = fs::read(&original).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&rotation, &bytes).unwrap();
+        assert!(
+            QuiverEngine::builder(config.clone())
+                .resume_replay_bookmark("owner", 82)
+                .build()
+                .await
+                .is_err()
+        );
+        assert!(!wal.exists());
+        assert_eq!(fs::read(&rotation).unwrap(), bytes);
+        fs::remove_file(&rotation).unwrap();
+        fs::rename(original, &rotation).unwrap();
+        let resumed = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 82)
+            .build()
+            .await
+            .unwrap();
+        resumed.flush().await.unwrap();
+        assert!(wal.is_file());
+        assert!(!rotation.exists());
+        assert_eq!(
+            resumed
+                .segment_store()
+                .bundle_count(SegmentSeq::new(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    /// Scenario: A different regular file occupies the next rotation name immediately before an admitted group crosses the rotation target.
+    /// Guarantees: Rotation never overwrites that file. Reopening after the conflict is resolved recovers the already accepted group without resubmission.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn rotation_refuses_unexpected_destination() {
+        let parent = tempdir().unwrap();
+        let mut config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .build()
+            .unwrap();
+        config.wal.rotation_target_bytes = NonZeroU64::MIN;
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 83)
+            .build()
+            .await
+            .unwrap();
+        let dest = wal_path(&config).with_extension("wal.1");
+        fs::write(&dest, b"foreign").unwrap();
+        assert!(engine.ingest(&DummyBundle::new()).await.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"foreign");
+        drop(engine);
+        fs::remove_file(dest).unwrap();
+        let resumed = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 83)
+            .build()
+            .await
+            .unwrap();
+        resumed.flush().await.unwrap();
+        assert_eq!(
+            resumed
+                .segment_store()
+                .bundle_count(SegmentSeq::new(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    /// Scenario: A segment-only bookmarked store is created and reopened with an unrelated artifact at the conventional WAL location.
+    /// Guarantees: Neither provisioning nor resume initializes or repairs a WAL for a mode whose recovery authority is exclusively segments.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn segment_only_replay_never_opens_wal() {
+        let parent = tempdir().unwrap();
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .durability(DurabilityMode::SegmentOnly)
+            .build()
+            .unwrap();
+        drop(
+            QuiverEngine::builder(config.clone())
+                .create_replay_bookmark("owner", 84)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let dir = config.data_dir.join("wal");
+        assert!(!dir.exists());
+        fs::write(&dir, b"leave alone").unwrap();
+        let engine = QuiverEngine::builder(config)
+            .resume_replay_bookmark("owner", 84)
+            .build()
+            .await
+            .unwrap();
+        engine.ingest(&DummyBundle::new()).await.unwrap();
+        engine.flush().await.unwrap();
+        assert_eq!(engine.replay_finalized_end(), Some(SegmentSeq::new(1)));
+        assert_eq!(fs::read(dir).unwrap(), b"leave alone");
     }
 
     /// Scenario: The segments directory is replaced after WAL admission but before segment finalization.

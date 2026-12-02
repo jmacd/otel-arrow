@@ -2,15 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::ReplayBookmark;
-use super::atomic_head::{DIR, open_regular, verify};
+use super::atomic_head::{DIR, open_regular, unlink_pinned, verify};
 use crate::segment::SegmentSeq;
 use nix::dir::Dir;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
-use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 
 impl ReplayBookmark {
     pub(crate) fn segment_entries(&self) -> io::Result<Dir> {
@@ -48,18 +46,7 @@ impl ReplayBookmark {
 
     pub(crate) fn unlink_segment(&self, seq: SegmentSeq, file: &File) -> io::Result<()> {
         let dir = self.registry.segment_dir()?;
-        let name = seq.filename();
-        match verify(dir, &name, file) {
-            Ok(()) => unlinkat(dir, name.as_str(), UnlinkatFlags::NoRemoveDir)?,
-            // A previous unlink may have succeeded before its directory sync
-            // failed. Absence of the name alone does not prove reclamation.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        if file.metadata()?.nlink() != 0 {
-            return Err(io::Error::other("released segment inode is still linked"));
-        }
-        dir.sync_all()?;
+        unlink_pinned(dir, &seq.filename(), file)?;
         let _ = self.registry.segment_dir()?;
         Ok(())
     }

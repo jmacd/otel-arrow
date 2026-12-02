@@ -16,6 +16,7 @@ fn open(root: &Path, create: bool, mode: DurabilityMode) -> Result<Arc<ReplayBoo
         create,
         name: "counter".into(),
         incarnation: 42,
+        max_rotated_files: 10,
     };
     Ok(ReplayBookmark::open(root, Some(request), mode)?.expect("explicit replay owner"))
 }
@@ -27,6 +28,36 @@ fn segment(text: &str) -> OpenSegment {
     let mut segment = OpenSegment::new();
     let _ = segment.append(&bundle).expect("append checkpoint fixture");
     segment
+}
+
+/// Scenario: A covered WAL rotation is renamed away, then a different regular file occupies its name.
+/// Guarantees: Purge retains the pin until it can unlink the original, and an independent recovery reader cannot redirect the live append cursor.
+#[test]
+fn wal_purge_requires_the_original_rotation() {
+    use std::io::{Seek, SeekFrom, Write};
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("store");
+    let owner = open(&root, true, DurabilityMode::Wal).unwrap();
+    let files = owner.wal_files().unwrap();
+    let mut writer = files.active_writer(true).unwrap();
+    writer.write_all(b"first").unwrap();
+    let mut reader = files.reader(None).unwrap();
+    let _ = reader.seek(SeekFrom::Start(2)).unwrap();
+    writer.write_all(b" tail").unwrap();
+    files.rotate(1, false).unwrap();
+    let canonical = root.join("wal").join("quiver.wal.1");
+    let saved = parent.path().join("saved");
+    fs::rename(&canonical, &saved).unwrap();
+    fs::write(&canonical, b"other").unwrap();
+    assert!(files.purge(1).is_err());
+    assert_eq!(files.rotations(), [1]);
+    assert_eq!(fs::read(&canonical).unwrap(), b"other");
+    assert_eq!(fs::read(&saved).unwrap(), b"first tail");
+    fs::remove_file(&canonical).unwrap();
+    fs::rename(saved, &canonical).unwrap();
+    files.purge(1).unwrap();
+    assert!(!canonical.exists());
+    assert!(files.rotations().is_empty());
 }
 
 /// Scenario: The previously published owner head exactly fits its byte budget; the proposed successor exceeds it.

@@ -16,11 +16,11 @@ Bind it, `(WriterId, Incarnation)` and both store IDs in a durable namespace
 under the [engine state directory][root]. Edge A and region B have distinct
 namespaces and writer identities. Hold an exclusive OS lock through recovery,
 operation and shutdown. On Linux, use the [validated directory descriptor][cap]
-with constrained, no-follow descendant opens. The replay bookmark, raw
+with constrained, no-follow descendant opens. The replay bookmark, WAL, raw
 segments and [integrator checkpoint head](commits.md#local-minute-checkpoints)
 now use held directories under one writer lock. The raw store still opens
-from a trusted path. The WAL and remaining startup metadata need the same
-handle-relative discipline before engine registration.
+from a trusted path. Binding that root to the engine capability and moving
+the remaining startup metadata off pathnames precede engine registration.
 Reject an absent capability, unsupported platform, duplicate
 writer or partial namespace. Only initialize a proved fresh namespace; never
 provision a replacement for lost state as part of ordinary startup.

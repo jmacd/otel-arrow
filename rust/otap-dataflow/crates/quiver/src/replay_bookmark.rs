@@ -26,6 +26,8 @@ mod registry;
 #[cfg(unix)]
 mod segments;
 #[cfg(unix)]
+mod wal_files;
+#[cfg(unix)]
 use registry::Registry;
 #[cfg(all(test, unix))]
 mod tests;
@@ -38,7 +40,7 @@ struct Registry;
 
 #[cfg(not(unix))]
 impl Registry {
-    fn open(_: &Path, _: bool, _: DurabilityMode) -> Result<(Self, Option<File>)> {
+    fn open(_: &Path, _: bool, _: DurabilityMode, _: u16) -> Result<(Self, Option<File>)> {
         Err(QuiverError::invalid_config(
             "replay bookmarks require Unix directory fsync",
         ))
@@ -62,6 +64,7 @@ pub(crate) struct BookmarkOpen {
     pub(crate) create: bool,
     pub(crate) name: String,
     pub(crate) incarnation: u128,
+    pub(crate) max_rotated_files: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +151,8 @@ impl ReplayBookmark {
                 "invalid replay bookmark name (use 1-64 ASCII letters, digits, hyphens or underscores)",
             ));
         }
-        let (registry, existing) = Registry::open(root, request.create, durability)?;
+        let (registry, existing) =
+            Registry::open(root, request.create, durability, request.max_rotated_files)?;
         let bookmark = Self {
             directory,
             registry,

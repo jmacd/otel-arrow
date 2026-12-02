@@ -127,8 +127,8 @@ requires reopen. Raw segments are also discovered and created relative to a
 held `segments` directory. Standard reads and memory maps use the verified
 file, not a second lookup. Only singly linked regular segment files qualify;
 an aliased required segment or speculative tail stops recovery before WAL
-repair. Keep the raw store in a trusted directory: its root and WAL still
-open by pathname. Existing segment and bookmark formats are unchanged.
+repair. The raw store still starts from a trusted path. Existing segment,
+bookmark and WAL formats are unchanged.
 
 A replay store keeps one open descriptor per loaded segment or pending
 unlink; provision the process file-descriptor limit for the retained
@@ -137,6 +137,18 @@ the inode it selected and syncs the directory
 before crediting reclaimed bytes. If a released file is renamed away or
 replaced, a retry leaves the replacement alone and keeps the original
 charge. Ordinary stores retain their existing path-based cleanup behavior.
+
+In bookmarked WAL mode the writer pins the `wal` directory, its active
+`quiver.wal` file, and the canonical `quiver.wal.N` rotations. The WAL files
+must be singly linked regular files. Allow an extra read descriptor per
+rotation and active file during recovery. Recovery verifies the required
+frames before repairing a missing active header or trimming speculative
+bytes. Rotation checks that its destination is absent, and purge checks
+the original inode and syncs the directory before releasing its bytes.
+If the store retains more rotations than `max_rotated_files`, reopen with
+a sufficient limit so normal reclamation can run. A segment-only bookmark
+does not create, recover or clean up any WAL, including an unused one from
+an older run.
 
 ```rust,ignore
 let config = QuiverConfig::builder()

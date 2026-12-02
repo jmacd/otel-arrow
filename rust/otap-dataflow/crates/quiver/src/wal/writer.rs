@@ -124,6 +124,7 @@ use super::WalCoverage;
 use crate::budget::DiskBudget;
 use crate::logging::{otel_debug, otel_error, otel_info, otel_warn};
 use crate::record_bundle::{PayloadRef, RecordBundle, SlotId};
+use crate::replay_bookmark::ReplayBookmark;
 
 use super::cursor_sidecar::CursorSidecar;
 use super::header::{WAL_HEADER_MIN_LEN, WalHeader};
@@ -213,6 +214,8 @@ pub(crate) struct WalWriterOptions {
     /// For an explicitly resumed replay store, the bookmark is authoritative
     /// for both segment coverage and the last durable admission.
     pub(crate) replay: Option<WalCoverage>,
+    /// Filesystem authority supplied by the engine for a bookmarked WAL.
+    pub(crate) owner: Option<Arc<ReplayBookmark>>,
     /// Path to the active WAL file (e.g., `wal/quiver.wal`).
     pub path: PathBuf,
     /// Hash of segment configuration; mismatches reject existing files.
@@ -249,6 +252,7 @@ impl WalWriterOptions {
     pub const fn new(path: PathBuf, segment_cfg_hash: [u8; 16], flush_policy: FlushPolicy) -> Self {
         Self {
             replay: None,
+            owner: None,
             path,
             segment_cfg_hash,
             flush_policy,
@@ -342,6 +346,49 @@ impl WalWriterOptions {
             ));
         }
         Ok(())
+    }
+
+    async fn sync_directory(&self) -> WalResult<()> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.owner {
+            owner.wal_io(|wal| wal.sync_dir()).await?;
+            return Ok(());
+        }
+        sync_parent_dir(&self.path).await
+    }
+
+    async fn validate_tail(&self, wal: WalCoverage) -> WalResult<()> {
+        let path = self.path.clone();
+        let owner = self.owner.clone();
+        let hash = self.segment_cfg_hash;
+        tokio::task::spawn_blocking(move || {
+            for entry in super::MultiFileWalReader::open_for_replay(path, owner.as_deref(), hash)?
+                .required_tail(wal.covered, wal.accepted)?
+            {
+                let _ = super::ReplayBundle::from_wal_entry(&entry?)
+                    .ok_or(WalError::InvalidEntry("undecodable accepted WAL bundle"))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn active(&self, allow_create: bool) -> WalResult<File> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.owner {
+            let file = owner
+                .wal_io(move |wal| wal.active_writer(allow_create))
+                .await?;
+            return Ok(File::from_std(file));
+        }
+        Ok(OpenOptions::new()
+            .create(allow_create)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path)
+            .await?)
     }
 }
 
@@ -503,16 +550,18 @@ impl WalWriter {
                 "rotated WAL exceeds recorded admission",
             ));
         }
-        let mut file = OpenOptions::new()
-            .create(
+        if let Some(wal) = options.replay
+            && options.owner.is_some()
+        {
+            // Validate *before* repairing even a missing post-rotation header.
+            options.validate_tail(wal).await?;
+        }
+        let mut file = options
+            .active(
                 options
                     .replay
                     .is_none_or(|wal| wal.accepted == rotated_end.unwrap_or(0)),
             )
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&options.path)
             .await?;
 
         let metadata = file.metadata().await?;
@@ -590,28 +639,23 @@ impl WalWriter {
             }
             header.write_to(&mut file).await?;
             file.sync_all().await?;
-            sync_parent_dir(&options.path).await?;
+            options.sync_directory().await?;
         }
         if let Some(wal) = options.replay {
             // A previous rotation may have created this active file without
             // finishing its directory sync. Repair that barrier before admission.
             if !is_new_file {
                 file.sync_all().await?;
-                sync_parent_dir(&options.path).await?;
+                options.sync_directory().await?;
             }
             // Validate the required suffix before truncation, expiry or segment publication.
-            let path = options.path.clone();
-            tokio::task::spawn_blocking(move || -> WalResult<()> {
-                let tail = super::MultiFileWalReader::open(path)?
-                    .required_tail(wal.covered, wal.accepted)?;
-                for entry in tail {
-                    let _ = super::ReplayBundle::from_wal_entry(&entry?)
-                        .ok_or(WalError::InvalidEntry("undecodable accepted WAL bundle"))?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(io::Error::other)??;
+            if options.owner.is_none() {
+                options.validate_tail(wal).await?;
+            }
+            #[cfg(unix)]
+            if let Some(owner) = &options.owner {
+                owner.wal_files()?.verify()?;
+            }
             let accepted_len = wal
                 .accepted
                 .checked_sub(header.wal_position_start)
@@ -658,6 +702,10 @@ impl WalWriter {
         coordinator
             .restore_cursor_offsets(active_file.len())
             .await?;
+        #[cfg(unix)]
+        if let Some(owner) = &coordinator.options.owner {
+            owner.wal_io(|wal| wal.verify()).await?;
+        }
         coordinator.recalculate_aggregate_bytes(active_file.len());
 
         // Record existing WAL bytes in the shared disk budget (if provided)
@@ -779,6 +827,10 @@ impl WalWriter {
     }
 
     pub(crate) async fn write_prepared(&mut self, group: PreparedGroup) -> WalResult<()> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.coordinator.options.owner {
+            owner.wal_io(|wal| wal.verify_active()).await?;
+        }
         let active = &mut self.active_file;
         active
             .file
@@ -840,6 +892,11 @@ impl WalWriter {
     ///
     /// Call this after downstream has confirmed durability (e.g., segment flush).
     pub(crate) async fn persist_cursor(&mut self, cursor: &WalConsumerCursor) -> WalResult<()> {
+        if self.coordinator.options.replay.is_some() {
+            return Err(WalError::InvalidConsumerCursor(
+                "bookmarked coverage is not a sidecar cursor",
+            ));
+        }
         self.coordinator
             .persist_cursor(&self.active_file, cursor)
             .await
@@ -1328,15 +1385,26 @@ impl WalCoordinator {
     ///
     /// Note: Uses sync I/O via `WalReader` - this is acceptable because it's
     /// only called during startup/recovery.
-    fn scan_file_for_entries(&self, path: &Path) -> WalResult<ScanResult> {
-        if !path.exists() {
+    fn scan_file_for_entries(&self, path: &Path, rotation: Option<u64>) -> WalResult<ScanResult> {
+        if self.options.owner.is_none() && !path.exists() {
             return Ok(ScanResult {
                 last_sequence: None,
                 last_valid_offset: 0,
                 entry_boundaries: Vec::new(),
             });
         }
-        let mut reader = WalReader::open(path)?;
+        let mut reader = match &self.options.owner {
+            #[cfg(unix)]
+            Some(owner) => {
+                WalReader::from_file(owner.wal_files()?.reader(rotation)?, path.to_owned())?
+            }
+            #[cfg(not(unix))]
+            Some(_) => {
+                let _ = rotation;
+                return Err(io::Error::from(ErrorKind::Unsupported).into());
+            }
+            None => WalReader::open(path)?,
+        };
         let header_size = reader.header_size();
         let wal_position_start = reader.wal_position_start();
         let iter = reader.iter_from(0)?;
@@ -1386,7 +1454,7 @@ impl WalCoordinator {
     /// Note: Uses sync I/O via `WalReader` internally - this is acceptable because
     /// this method is only called during startup/recovery, not on the hot path.
     async fn detect_next_sequence(&mut self) -> WalResult<(u64, u64)> {
-        let scan = self.scan_file_for_entries(&self.options.path)?;
+        let scan = self.scan_file_for_entries(&self.options.path, None)?;
 
         // Populate entry_boundaries so cursor validation works during WAL replay
         self.entry_boundaries = scan.entry_boundaries;
@@ -1403,7 +1471,8 @@ impl WalCoordinator {
             .rev()
             .find(|f| !f.positions.is_empty())
         {
-            let rotated_scan = self.scan_file_for_entries(&most_recent.path)?;
+            let rotated_scan =
+                self.scan_file_for_entries(&most_recent.path, Some(most_recent.rotation_id))?;
             if let Some(s) = rotated_scan.last_sequence {
                 return Ok((s.wrapping_add(1), scan.last_valid_offset));
             }
@@ -1446,37 +1515,16 @@ impl WalCoordinator {
         if old_len <= self.active_header_size {
             return Ok(());
         }
-        self.aggregate_bytes = self.aggregate_bytes.saturating_sub(old_len);
-
         // Use monotonic naming: rename to wal.{next_rotation_id}
         let rotation_id = self.next_rotation_id;
-        self.next_rotation_id = self.next_rotation_id.saturating_add(1);
+        let next_rotation_id = self
+            .next_rotation_id
+            .checked_add(1)
+            .ok_or(WalError::InvalidConfig("WAL rotation id exhausted"))?;
 
         let new_rotated_path = rotated_wal_path(&self.options.path, rotation_id);
-        tokio::fs::rename(&self.options.path, &new_rotated_path).await?;
-
-        // Set rotated file to read-only to prevent accidental corruption.
-        // Rotated WAL files should never be modified.
-        // Skipped when the filesystem doesn't support chmod (e.g., certain
-        // Kubernetes volumeMounts, Azure Files SMB mounts).
-        if self.options.enforce_file_readonly {
-            // Note: Permission changes use std::fs as tokio doesn't wrap these
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(0o440);
-                std::fs::set_permissions(&new_rotated_path, permissions)?;
-            }
-
-            #[cfg(not(unix))]
-            {
-                let mut permissions = std::fs::metadata(&new_rotated_path)?.permissions();
-                permissions.set_readonly(true);
-                std::fs::set_permissions(&new_rotated_path, permissions)?;
-            }
-        }
-
-        sync_parent_dir(&self.options.path).await?;
+        self.rename_rotation(rotation_id, &new_rotated_path).await?;
+        self.next_rotation_id = next_rotation_id;
 
         let data_bytes = old_len.saturating_sub(self.active_header_size);
         let new_wal_position_end = self.active_wal_position_start.saturating_add(data_bytes);
@@ -1486,18 +1534,13 @@ impl WalCoordinator {
             file_bytes: old_len,
             positions: self.active_wal_position_start..new_wal_position_end,
         });
-        self.aggregate_bytes = self.aggregate_bytes.saturating_add(old_len);
+        // The renamed file was already charged as the active WAL.
 
         // New file's start position is the end of the last rotated file.
         // Update wal_position_start to match the new active file's header.
         let new_wal_start = new_wal_position_end;
         self.active_wal_position_start = new_wal_start;
-        let mut file = reopen_wal_file(
-            &self.options.path,
-            self.options.segment_cfg_hash,
-            new_wal_start,
-        )
-        .await?;
+        let mut file = reopen_wal_file(&self.options, new_wal_start).await?;
         let _ = file.seek(SeekFrom::End(0)).await?; // ensure positioned at end
 
         // New file has a fresh header - update active_header_size
@@ -1524,9 +1567,37 @@ impl WalCoordinator {
         if self.options.replay.is_none() {
             CursorSidecar::write_to(&self.sidecar_path, &self.cursor_state).await?;
         } else {
-            sync_parent_dir(&self.options.path).await?;
+            self.options.sync_directory().await?;
         }
         Ok(())
+    }
+
+    async fn rename_rotation(&self, rotation_id: u64, rotated: &Path) -> WalResult<()> {
+        #[cfg(unix)]
+        if let Some(owner) = &self.options.owner {
+            let readonly = self.options.enforce_file_readonly;
+            owner
+                .wal_io(move |wal| wal.rotate(rotation_id, readonly))
+                .await?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        let _ = rotation_id;
+        tokio::fs::rename(&self.options.path, rotated).await?;
+        if self.options.enforce_file_readonly {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(rotated, std::fs::Permissions::from_mode(0o440))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let mut permissions = std::fs::metadata(rotated)?.permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(rotated, permissions)?;
+            }
+        }
+        sync_parent_dir(&self.options.path).await
     }
 
     async fn persist_cursor(
@@ -1637,6 +1708,14 @@ impl WalCoordinator {
                 }
 
                 let purged_bytes = front.total_bytes();
+                #[cfg(unix)]
+                if let Some(owner) = &self.options.owner {
+                    let id = front.rotation_id;
+                    owner.wal_io(move |wal| wal.purge(id)).await?;
+                } else {
+                    tokio::fs::remove_file(&front.path).await?;
+                }
+                #[cfg(not(unix))]
                 tokio::fs::remove_file(&front.path).await?;
                 self.aggregate_bytes = self.aggregate_bytes.saturating_sub(purged_bytes);
 
@@ -1747,7 +1826,7 @@ const fn default_cursor_state() -> CursorSidecar {
     CursorSidecar::new(0)
 }
 
-fn rotated_wal_path(base_path: &Path, rotation_id: u64) -> PathBuf {
+pub(super) fn rotated_wal_path(base_path: &Path, rotation_id: u64) -> PathBuf {
     let mut name = base_path.as_os_str().to_os_string();
     name.push(format!(".{rotation_id}"));
     PathBuf::from(name)
@@ -1771,19 +1850,19 @@ fn check_wal_continuity(
     Ok(())
 }
 
-async fn reopen_wal_file(
-    path: &Path,
-    segment_hash: [u8; 16],
-    wal_position_start: u64,
-) -> WalResult<File> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .await?;
-    WalHeader::with_base_offset(segment_hash, wal_position_start)
+async fn reopen_wal_file(options: &WalWriterOptions, wal_position_start: u64) -> WalResult<File> {
+    let mut file = if options.owner.is_some() {
+        options.active(true).await?
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&options.path)
+            .await?
+    };
+    WalHeader::with_base_offset(options.segment_cfg_hash, wal_position_start)
         .write_to(&mut file)
         .await?;
     // The next cursor publication can release the last rotated file. Make
@@ -1807,10 +1886,27 @@ struct RotatedWalFile {
 
 impl RotatedWalFile {
     async fn load(options: &WalWriterOptions) -> WalResult<VecDeque<Self>> {
-        let discovered = discover_rotated_wal_files(&options.path)?;
+        let discovered = match &options.owner {
+            #[cfg(unix)]
+            Some(owner) => owner
+                .wal_files()?
+                .rotations()
+                .into_iter()
+                .map(|id| (id, rotated_wal_path(&options.path, id)))
+                .collect(),
+            #[cfg(not(unix))]
+            Some(_) => return Err(io::Error::from(ErrorKind::Unsupported).into()),
+            None => discover_rotated_wal_files(&options.path)?,
+        };
         let mut files = VecDeque::with_capacity(discovered.len());
         for (rotation_id, path) in discovered {
-            let mut file = File::open(&path).await?;
+            let mut file = match &options.owner {
+                #[cfg(unix)]
+                Some(owner) => File::from_std(owner.wal_files()?.reader(Some(rotation_id))?),
+                #[cfg(not(unix))]
+                Some(_) => return Err(io::Error::from(ErrorKind::Unsupported).into()),
+                None => File::open(&path).await?,
+            };
             let header = WalHeader::read_from(&mut file).await?;
             if header.segment_cfg_hash != options.segment_cfg_hash {
                 return Err(WalError::SegmentConfigMismatch {

@@ -67,6 +67,7 @@ use crc32fast::Hasher;
 
 use crate::logging::{otel_error, otel_warn};
 use crate::record_bundle::{SchemaFingerprint, SlotId};
+use crate::replay_bookmark::ReplayBookmark;
 
 use super::header::WalHeader;
 use super::{
@@ -122,7 +123,11 @@ impl WalReader {
     /// rationale. This is only called during engine startup/recovery.
     pub fn open(path: impl Into<PathBuf>) -> WalResult<Self> {
         let path = path.into();
-        let mut file = File::open(&path)?;
+        let file = File::open(&path)?;
+        Self::from_file(file, path)
+    }
+
+    pub(super) fn from_file(mut file: File, path: PathBuf) -> WalResult<Self> {
         let header = WalHeader::read_from_sync(&mut file)?;
         let header_size = header.header_size as u64;
         let wal_position_start = header.wal_position_start;
@@ -726,7 +731,7 @@ fn read_i64(body: &[u8], cursor: &mut usize, ctx: &'static str) -> WalResult<i64
 // -----------------------------------------------------------------------------
 
 /// Metadata about a WAL file discovered during scan.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct WalFileInfo {
     /// Path to the WAL file.
     path: PathBuf,
@@ -736,6 +741,8 @@ struct WalFileInfo {
     wal_position_start: u64,
     /// WAL position at the end of this file (exclusive).
     wal_position_end: u64,
+    /// Strict replay keeps this independent descriptor through iteration.
+    pinned: Option<WalReader>,
 }
 
 /// A reader that iterates across multiple WAL files (rotated + active) in order.
@@ -758,6 +765,60 @@ pub(crate) struct MultiFileWalReader {
 }
 
 impl MultiFileWalReader {
+    /// Strict recovery uses exactly the pinned inventory, even if a covered
+    /// rotation is unlinked while the accepted frames are later replayed.
+    pub(crate) fn open_for_replay(
+        base: PathBuf,
+        owner: Option<&ReplayBookmark>,
+        hash: [u8; 16],
+    ) -> WalResult<Self> {
+        let Some(owner) = owner else {
+            return Self::open(base);
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = (owner, hash);
+            Err(std::io::Error::from(ErrorKind::Unsupported).into())
+        }
+        #[cfg(unix)]
+        {
+            let wal = owner.wal_files()?;
+            wal.verify()?;
+            let mut files = Vec::new();
+            for id in wal
+                .rotations()
+                .into_iter()
+                .map(Some)
+                .chain(wal.has_active().then_some(None))
+            {
+                let file = wal.reader(id)?;
+                if id.is_none() && file.metadata()?.len() == 0 {
+                    continue;
+                }
+                let path = id.map_or_else(
+                    || base.clone(),
+                    |n| super::writer::rotated_wal_path(&base, n),
+                );
+                let reader = WalReader::from_file(file, path.clone())?;
+                if reader.segment_cfg_hash() != hash {
+                    return Err(WalError::SegmentConfigMismatch {
+                        expected: hash,
+                        found: reader.segment_cfg_hash(),
+                    });
+                }
+                files.push(WalFileInfo {
+                    path,
+                    rotation_id: id,
+                    wal_position_start: reader.wal_position_start(),
+                    wal_position_end: reader.wal_position_end()?,
+                    pinned: Some(reader),
+                });
+            }
+            files.sort_by_key(|f| (f.wal_position_start, f.wal_position_end));
+            Ok(Self { files })
+        }
+    }
+
     /// Read exactly the frames between two durable bookmark positions. The
     /// ordinary recovery iterator may skip inaccessible files; a missing
     /// byte, split boundary, or early EOF must be an error here.
@@ -811,6 +872,7 @@ impl MultiFileWalReader {
                     files.push(WalFileInfo {
                         path,
                         rotation_id: Some(rotation_id),
+                        pinned: None,
                         wal_position_start: reader.wal_position_start(),
                         wal_position_end,
                     });
@@ -837,6 +899,7 @@ impl MultiFileWalReader {
                     files.push(WalFileInfo {
                         path: base_path,
                         rotation_id: None,
+                        pinned: None,
                         wal_position_start: reader.wal_position_start(),
                         wal_position_end,
                     });
@@ -970,12 +1033,18 @@ impl Iterator for MultiFileWalIter {
 
             // Open and seek the current file if we haven't yet
             if self.current_reader.is_none() {
-                let file_info = &self.files[self.current_idx];
-                match WalReader::open(&file_info.path) {
+                let file_info = &mut self.files[self.current_idx];
+                let pinned = file_info.pinned.take();
+                let strict = pinned.is_some();
+                match pinned.map_or_else(|| WalReader::open(&file_info.path), Ok) {
                     Ok(mut reader) => {
                         // Seek to appropriate position within this file
                         let seek_pos = self.start_position.max(file_info.wal_position_start);
                         if let Err(e) = reader.seek_to_position(seek_pos) {
+                            if strict {
+                                self.current_idx = self.files.len();
+                                return Some(Err(e));
+                            }
                             otel_error!(
                                 "quiver.wal.file.init",
                                 path = %file_info.path.display(),

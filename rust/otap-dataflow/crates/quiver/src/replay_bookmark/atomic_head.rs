@@ -10,6 +10,7 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 
 pub(super) const DIR: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -147,7 +148,7 @@ fn stat_name(parent: &File, name: &str) -> nix::Result<FileStat> {
     fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
 }
 
-fn expect_absent(parent: &File, name: &str) -> io::Result<()> {
+pub(super) fn expect_absent(parent: &File, name: &str) -> io::Result<()> {
     match stat_name(parent, name) {
         Err(Errno::ENOENT) => Ok(()),
         Err(e) => Err(e.into()),
@@ -167,6 +168,14 @@ pub(super) fn same_object(held: &FileStat, named: &FileStat) -> io::Result<()> {
 }
 
 pub(super) fn open_regular(parent: &File, name: &str) -> io::Result<Option<File>> {
+    open_regular_with(parent, name, OFlag::O_RDONLY)
+}
+
+pub(super) fn open_regular_with(
+    parent: &File,
+    name: &str,
+    access: OFlag,
+) -> io::Result<Option<File>> {
     let before = match stat_name(parent, name) {
         Err(Errno::ENOENT) => return Ok(None),
         stat => stat?,
@@ -174,10 +183,25 @@ pub(super) fn open_regular(parent: &File, name: &str) -> io::Result<Option<File>
     if !regular(&before) {
         return Err(invalid("expected a singly linked regular file"));
     }
-    let file = File::from(openat(parent, name, FILE | OFlag::O_RDONLY, Mode::empty())?);
+    let file = File::from(openat(parent, name, FILE | access, Mode::empty())?);
     same_object(&before, &fstat(&file)?)?;
     verify(parent, name, &file)?;
     Ok(Some(file))
+}
+
+pub(super) fn unlink_pinned(parent: &File, name: &str, file: &File) -> io::Result<()> {
+    match verify(parent, name, file) {
+        Ok(()) => unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?,
+        // An earlier unlink may have succeeded before its directory sync.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if file.metadata()?.nlink() != 0 {
+        return Err(io::Error::other(
+            "released replay-store inode is still linked",
+        ));
+    }
+    parent.sync_all()
 }
 
 pub(super) fn verify(parent: &File, name: &str, file: &File) -> io::Result<()> {

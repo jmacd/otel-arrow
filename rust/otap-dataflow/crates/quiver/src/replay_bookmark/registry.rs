@@ -5,6 +5,7 @@
 //! bookmark opens, renames and directory barriers.
 
 use super::atomic_head::{AtomicHead, DIR, same_object, verify};
+use super::wal_files::WalFiles;
 use super::{DIRECTORY, DurabilityMode, Result, SegmentError};
 use nix::fcntl::{open, openat};
 use nix::sys::stat::{Mode, fstat, lstat, mkdirat};
@@ -20,6 +21,7 @@ pub(super) struct Registry {
     store_path: PathBuf,
     store: File,
     segments: File,
+    wal: Option<WalFiles>,
     locked: AtomicHead,
 }
 
@@ -28,6 +30,7 @@ impl Registry {
         root: &Path,
         create: bool,
         durability: DurabilityMode,
+        max_rotated_files: u16,
     ) -> Result<(Self, Option<File>)> {
         let (parent, store) = open_store(root, create).map_err(|e| SegmentError::io(root, e))?;
         let directory = root.join(DIRECTORY);
@@ -61,10 +64,21 @@ impl Registry {
             openat(&store, "segments", DIR, Mode::empty())
                 .map_err(|e| SegmentError::io(root.join("segments"), e.into()))?,
         );
+        let wal = if durability == DurabilityMode::Wal {
+            let path = root.join("wal");
+            let dir = File::from(
+                openat(&store, "wal", DIR, Mode::empty())
+                    .map_err(|e| SegmentError::io(&path, e.into()))?,
+            );
+            Some(WalFiles::open(dir, max_rotated_files).map_err(|e| SegmentError::io(path, e))?)
+        } else {
+            None
+        };
         let registry = Self {
             store_path: root.to_owned(),
             store,
             segments,
+            wal,
             locked: AtomicHead::open(locked, HEAD, STAGING, create).map_err(at_registry)?,
         };
         registry.verify_namespace().map_err(at_registry)?;
@@ -81,7 +95,19 @@ impl Registry {
         // acknowledge their progress in a detached or substituted namespace.
         same_object(&fstat(&self.store)?, &lstat(&self.store_path)?)?;
         verify(&self.store, DIRECTORY, &self.locked.dir)?;
-        verify(&self.store, "segments", &self.segments)
+        verify(&self.store, "segments", &self.segments)?;
+        if let Some(wal) = &self.wal {
+            verify(&self.store, "wal", &wal.dir)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn wal_files(&self) -> io::Result<&WalFiles> {
+        self.verify_namespace()?;
+        self.locked.verify_live()?;
+        self.wal
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no WAL in segment-only store"))
     }
 
     pub(super) fn segment_dir(&self) -> io::Result<&File> {
@@ -92,7 +118,13 @@ impl Registry {
 
     pub(super) fn replace(&self, bytes: &[u8]) -> io::Result<()> {
         self.locked.replace(
-            || self.verify_namespace(),
+            || {
+                self.verify_namespace()?;
+                if let Some(wal) = &self.wal {
+                    wal.verify()?;
+                }
+                Ok(())
+            },
             |f| f.write_all(bytes),
             |_| Ok(()),
         )
