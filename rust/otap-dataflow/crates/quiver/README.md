@@ -164,9 +164,24 @@ Groups are caller-supplied (1 to 256 bundles), with no queue or timer.
 For a multi-bundle group, its framed WAL size must fit the smaller of the
 segment target and 256 MiB, and its accounted Arrow buffers must fit the
 segment target. The store checks capacity for the entire group, including
-any rotation, before admission. Oversize groups must be split by the caller;
-a single bundle retains its existing `ingest` limits. These barriers apply
-irrespective of `wal.flush_interval`.
+any rotation, before admission. Oversize groups must be split by the caller.
+These barriers apply irrespective of `wal.flush_interval`.
+
+An embedder that owns the disk budget can enable
+`with_control_reserve(max_frame_bytes)` on both creation and resume. Ordinary
+`ingest` and `ingest_group` then leave space for one framed control record and
+a possible rotation header in the WAL. In the disk soft cap they also leave
+one segment target for an intervening finalization. The framed and Arrow
+group-size checks apply even to singleton inputs in this mode. Without the
+reserve, singletons retain their existing `ingest` limits.
+
+`ingest_control(&bundle)` admits one bounded frame using the full admission
+watermarks. The embedder decides which record kinds qualify. A control
+record can still be backpressured when the reserved space has already been
+spent. The WAL configuration must fit a full active file, one maximum group,
+the reserved frame and three headers (active and two possible rotations).
+As with ordinary Quiver budgets, the segment target is an estimate, not a
+bound on encoded file size or a filesystem space reservation.
 
 On restart, either the whole group is accepted or none of it is. A sole
 writer that gets an error can compare `replay_wal_accepted_end()` before

@@ -82,6 +82,25 @@ uncertain, drop the writer and resume; do not ACK or infer the outcome from
 the number of records submitted. A recorded cutoff becomes visible to
 readers only through an evaluation commit.
 
+Ordinary journal admissions leave room for a **standalone cutoff**. This
+includes a single metric, a mixed metric/cutoff group and a group of several
+cutoffs. Submit one `LocalInput::Cutoff` by itself to use the reserve. Its
+complete WAL frame must fit 4 KiB; it uses the same sync, acceptance record
+and ordinal sequence as metric data. A rejected mixed group stays atomic:
+resolve the backpressure or submit a separate cutoff for the already
+accepted prefix. The failed group's metrics are outside that cut.
+
+The ordinary disk watermark leaves a segment target for finalizing buffered
+input, plus the control frame and a possible new WAL header. The WAL byte
+cap independently protects the frame and header. If rotation slots are
+occupied, Quiver can finalize accepted bundles and retire covered rotations
+before retrying. Cutoffs still check their actual framed growth against the
+full WAL cap and raw soft cap. Evaluating a durable cutoff can then release
+space for ordinary intake. This reserve applies to Quiver's watermarks:
+an encoded segment larger than its finalization allowance can consume
+headroom, as can data already on disk when enabling the policy. It does
+not preallocate filesystem blocks or mask a write or sync failure.
+
 [journal]: ../../crates/core-nodes/src/processors/metrics_integrator.rs
 
 At B, the same admission operation covers a complete child commit's identity,

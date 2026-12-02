@@ -3289,6 +3289,46 @@ async fn group_shares_one_sync_and_keeps_independent_frames() {
     assert_eq!(next, range.end);
 }
 
+/// Scenario: Ordinary and control frames each require rotation and exactly fill the aggregate WAL byte cap.
+/// Guarantees: Ordinary preflight protects the successor header as well as its frame; both writes fit without exceeding the cap.
+#[tokio::test]
+async fn control_headroom_covers_both_wal_rotations() {
+    let (_dir, path) = temp_wal("reserve.wal");
+    let opts = WalWriterOptions::new(path.clone(), [28; 16], FlushPolicy::Immediate)
+        .with_rotation_target(1);
+    let bundle = single_slot_bundle(&logs_descriptor(), 1, &[7]);
+    let one = std::slice::from_ref(&bundle);
+    let mut writer = WalWriter::open(opts.clone()).await.unwrap();
+    let group = writer.prepare_group(one, 4096).await.unwrap();
+    let bytes = group.last.next_offset - group.start;
+    let cap = test_header_size() + 2 * (bytes + test_header_size());
+    drop(writer);
+    let mut writer = WalWriter::open(opts.with_max_wal_size(cap)).await.unwrap();
+    let first = writer.prepare_group(one, 4096).await.unwrap();
+    assert!(
+        writer
+            .check_control_headroom(&first, bytes + 1)
+            .unwrap_err()
+            .is_at_capacity()
+    );
+    writer.check_control_headroom(&first, bytes).unwrap();
+    writer.write_prepared(first).await.unwrap();
+    writer.finish_rotation().await.unwrap();
+    let second = writer.prepare_group(one, bytes as usize).await.unwrap();
+    assert_eq!(second.start, bytes);
+    writer.write_prepared(second).await.unwrap();
+    writer.finish_rotation().await.unwrap();
+    let physical: u64 = [
+        path.clone(),
+        rotated_path_for(&path, 1),
+        rotated_path_for(&path, 2),
+    ]
+    .iter()
+    .map(|p| std::fs::metadata(p).unwrap().len())
+    .sum();
+    assert_eq!(physical, cap);
+}
+
 /// Scenario: A WAL group fits its byte limit except for the final byte of the last frame.
 /// Guarantees: Preparation rejects the complete group without consuming bytes or sequence numbers; the exact-size retry fits.
 #[tokio::test]

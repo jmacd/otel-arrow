@@ -756,6 +756,28 @@ impl WalWriter {
         })
     }
 
+    /// Physical cost of creating a fresh active file on rotation.
+    pub(crate) const HEADER_BYTES: u64 = WalHeader::new([0; 16]).encoded_len();
+
+    pub(crate) fn check_control_headroom(
+        &self,
+        group: &PreparedGroup,
+        control_frame: u64,
+    ) -> WalResult<()> {
+        let ceiling = self.coordinator.options.max_wal_size - control_frame - Self::HEADER_BYTES;
+        if self
+            .coordinator
+            .aggregate_bytes
+            .checked_add(group.disk_growth)
+            .is_none_or(|n| n > ceiling)
+        {
+            return Err(WalError::WalAtCapacity(
+                "reserved control frame would not fit after admission",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn write_prepared(&mut self, group: PreparedGroup) -> WalResult<()> {
         let active = &mut self.active_file;
         active

@@ -95,6 +95,82 @@ fn cutoff() -> LocalInput {
     }
 }
 
+/// Scenario: Real metric WAL writes, rotations and finalized segments fill the ordinary raw quota before the first cutoff.
+/// Guarantees: Rejected metric and mixed groups consume no ordinals; one standalone cutoff survives restart, seals 7 and frees space for data.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn cutoff_progresses_after_metric_intake_fills() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut config = config(parent.path());
+    config.segment.target_size_bytes = NonZeroU64::new(64 << 10).unwrap();
+    config.wal.max_size_bytes = NonZeroU64::new(128 << 10).unwrap();
+    config.wal.rotation_target_bytes = NonZeroU64::MIN;
+    config.wal.max_rotated_files = 1;
+    let cap = 256 << 10;
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, cap, MINUTE)
+        .await
+        .unwrap();
+    let _first = counter
+        .admit(vec![LocalInput::Metrics(cells(
+            [90, 110, 100, 110],
+            [0, 3, 4, 11],
+        ))])
+        .await
+        .unwrap();
+    let padding = "q".repeat(8 << 10);
+    let filler = metrics!((
+        UnivariateMetrics,
+        ("id", UInt16, [0]),
+        ("resource.id", UInt16, [0]),
+        ("scope.id", UInt16, [0]),
+        ("name", Utf8, ["other"]),
+        ("description", Utf8, [padding.as_str()])
+    ));
+    let mut last = InputOrdinal::FIRST;
+    loop {
+        assert!(
+            last.0.get() < 64,
+            "retained input must backpressure this finite store"
+        );
+        match counter
+            .admit(vec![LocalInput::Metrics(filler.clone())])
+            .await
+        {
+            Ok(range) => last = *range.end(),
+            Err(JournalError::Storage(e)) if e.is_at_capacity() => break,
+            other => panic!("unexpected admission: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(counter.admit(vec![LocalInput::Metrics(filler.clone()), cutoff()]).await,
+        Err(JournalError::Storage(e)) if e.is_at_capacity())
+    );
+    assert_eq!(counter.journal.accepted_through().unwrap(), Some(last));
+    let marker = last.next().unwrap();
+    assert_eq!(
+        counter.admit(vec![cutoff()]).await.unwrap(),
+        marker..=marker
+    );
+    drop(counter);
+
+    let mut counter = FirstCounter::resume(config, INCARNATION, cap, MINUTE)
+        .await
+        .unwrap();
+    let sealed = counter.evaluate_next().await.unwrap().unwrap();
+    assert_eq!(
+        (sealed.processed_through, sealed.by_service["api"]),
+        (marker, 7)
+    );
+    let next = marker.next().unwrap();
+    assert_eq!(
+        counter
+            .admit(vec![LocalInput::Metrics(filler)])
+            .await
+            .unwrap(),
+        next..=next
+    );
+}
+
 /// Scenario: Two senders report 3 and 4 for api; a db cell shares their minute and an api cell for the following minute arrives early.
 /// Guarantees: Only eligible cells contribute, grouped by service, and repeating a source cell is an explicit error.
 #[test]
@@ -253,7 +329,7 @@ async fn releasing_input_restores_capacity_and_preserves_partial_segments() {
     let _ = counter.admit(vec![seal(2)]).await.unwrap();
     counter.journal.engine.flush().await.unwrap();
     let budget = Arc::clone(counter.journal.engine.budget());
-    let other_usage = budget.soft_cap_headroom() + 1;
+    let other_usage = budget.soft_cap_headroom();
     budget.add(other_usage);
     assert!(
         matches!(counter.admit(vec![seal(3)]).await, Err(JournalError::Storage(e)) if e.is_at_capacity())

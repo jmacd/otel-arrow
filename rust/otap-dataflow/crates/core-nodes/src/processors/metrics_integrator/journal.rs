@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use otel_arrow_dfe_quiver::{
 use super::{InputOrdinal, JournalError, LocalInput};
 
 const OWNER: &str = "metrics_integrator";
+// The v1 cutoff has only the fixed-width header table; the cap includes WAL framing.
+const CUTOFF_FRAME_BYTES: NonZeroU64 = NonZeroU64::new(4096).expect("positive frame limit");
 
 fn storage(config: QuiverConfig, raw_capacity: u64) -> Result<QuiverEngineBuilder, JournalError> {
     if config.durability != DurabilityMode::Wal {
@@ -27,7 +30,9 @@ fn storage(config: QuiverConfig, raw_capacity: u64) -> Result<QuiverEngineBuilde
         ));
     }
     let budget = DiskBudget::for_config(raw_capacity, &config, RetentionPolicy::Backpressure)?;
-    Ok(QuiverEngine::builder(config).with_budget(Arc::new(budget)))
+    Ok(QuiverEngine::builder(config)
+        .with_budget(Arc::new(budget))
+        .with_control_reserve(CUTOFF_FRAME_BYTES))
 }
 
 fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalError> {
@@ -184,6 +189,7 @@ impl InputJournal {
             ));
         }
         let first = successor(accepted)?;
+        let control = matches!(inputs.as_slice(), [LocalInput::Cutoff { .. }]);
         let mut last = first;
         let mut bundles = Vec::with_capacity(inputs.len());
         for input in inputs {
@@ -196,7 +202,12 @@ impl InputJournal {
         // No await between fencing this writer and submitting. Dropping
         // our future cannot cancel a WAL worker that already owns the group.
         self.position = Position::NeedsRecovery;
-        match self.engine.ingest_group(&bundles).await {
+        let result = if control {
+            self.engine.ingest_control(&bundles[0]).await
+        } else {
+            self.engine.ingest_group(&bundles).await
+        };
+        match result {
             Ok(_) => {
                 self.position = Position::Confirmed(Some(last));
                 Ok(first..=last)
@@ -341,7 +352,7 @@ mod tests {
     async fn recovers_admission_after_rotation_error() {
         let parent = tempfile::tempdir().expect("parent");
         let mut config = config(parent.path());
-        config.wal.rotation_target_bytes = std::num::NonZeroU64::MIN;
+        config.wal.rotation_target_bytes = NonZeroU64::MIN;
         let target = config.data_dir.join("wal").join("quiver.wal.1");
         let mut writer = InputJournal::create(config.clone(), INCARNATION, CAP)
             .await

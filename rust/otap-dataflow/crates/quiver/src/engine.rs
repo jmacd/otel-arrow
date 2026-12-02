@@ -133,6 +133,7 @@ pub struct QuiverEngine {
     config: QuiverConfig,
     /// Shared disk budget for enforcing storage caps.
     budget: Arc<crate::budget::DiskBudget>,
+    control_frame_bytes: Option<std::num::NonZeroU64>,
     /// Metrics for observability.
     metrics: PersistenceMetrics,
     /// Write-ahead log writer (uses tokio mutex for async lock across await points).
@@ -230,6 +231,7 @@ pub struct QuiverEngineBuilder {
     wal_item_counter: Option<WalItemCounter>,
     wal_byte_counter: Option<WalByteCounter>,
     replay: Option<BookmarkOpen>,
+    control_frame_bytes: Option<std::num::NonZeroU64>,
 }
 
 enum BookmarkAccess {
@@ -267,6 +269,7 @@ impl QuiverEngineBuilder {
             wal_item_counter: None,
             wal_byte_counter: None,
             replay: None,
+            control_frame_bytes: None,
         }
     }
 
@@ -278,6 +281,17 @@ impl QuiverEngineBuilder {
     #[must_use]
     pub fn with_budget(mut self, budget: Arc<crate::budget::DiskBudget>) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Leave room for one control frame in an exclusively budgeted bookmarked
+    /// WAL store. Ordinary admissions leave this many framed bytes plus a
+    /// rotation header in the WAL, and one additional segment target in the
+    /// disk watermark for finalizing ordinary input. A bounded singleton
+    /// submitted via [`QuiverEngine::ingest_control`] can use that headroom.
+    #[must_use]
+    pub const fn with_control_reserve(mut self, frame_bytes: std::num::NonZeroU64) -> Self {
+        self.control_frame_bytes = Some(frame_bytes);
         self
     }
 
@@ -376,6 +390,7 @@ impl QuiverEngineBuilder {
             self.wal_item_counter,
             self.wal_byte_counter,
             replay,
+            self.control_frame_bytes,
         );
         if owns_wal_recovery {
             // A cancelled opener must not release the namespace lock while a
@@ -435,7 +450,7 @@ impl QuiverEngine {
         config: QuiverConfig,
         budget: Arc<crate::budget::DiskBudget>,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(config, budget, None, None, BookmarkAccess::Open(None)).await
+        Self::open_inner(config, budget, None, None, BookmarkAccess::Open(None), None).await
     }
 
     async fn open_inner(
@@ -444,6 +459,7 @@ impl QuiverEngine {
         wal_item_counter: Option<WalItemCounter>,
         wal_byte_counter: Option<WalByteCounter>,
         replay: BookmarkAccess,
+        control_frame_bytes: Option<std::num::NonZeroU64>,
     ) -> Result<Arc<Self>> {
         config.validate()?;
 
@@ -454,6 +470,40 @@ impl QuiverEngine {
         let segment_size = config.segment.target_size_bytes.get();
         let wal_max = crate::budget::DiskBudget::effective_wal_size(&config);
         let min_budget = crate::budget::DiskBudget::minimum_hard_cap(segment_size, wal_max);
+        if let Some(frame) = control_frame_bytes {
+            let frame = frame.get();
+            if matches!(replay, BookmarkAccess::Open(None))
+                || config.durability != DurabilityMode::Wal
+            {
+                return Err(QuiverError::invalid_config(
+                    "control reserve requires a bookmarked WAL",
+                ));
+            }
+            let max_group = segment_size.min(crate::wal::MAX_ROTATION_TARGET_BYTES);
+            if !(crate::wal::ENTRY_HEADER_LEN as u64 + 8..=max_group).contains(&frame) {
+                return Err(QuiverError::invalid_config(
+                    "control reserve must fit a complete WAL frame within the group byte limit",
+                ));
+            }
+            let active = config
+                .wal
+                .rotation_target_bytes
+                .get()
+                .min(crate::wal::MAX_ROTATION_TARGET_BYTES);
+            // After covering all rotations the active file may still be at
+            // its target. It must not strand the next group behind the reserve.
+            let headers = 3 * WalWriter::HEADER_BYTES; // active + two possible rotations
+            let working = max_group + headers + frame;
+            if active + working > wal_max
+                || segment_size
+                    .checked_add(working)
+                    .is_none_or(|n| n > budget.soft_cap())
+            {
+                return Err(QuiverError::invalid_config(
+                    "WAL or disk budget too small for ordinary input and a reserved control frame",
+                ));
+            }
+        }
         if budget.hard_cap() < min_budget && budget.hard_cap() != u64::MAX {
             let message = format!(
                 "disk budget must be at least 2x segment size to prevent deadlock: \
@@ -611,6 +661,7 @@ impl QuiverEngine {
         // WAL replay will populate these through the normal ingest path
         let engine = Arc::new(Self {
             config,
+            control_frame_bytes,
             metrics: PersistenceMetrics::new(),
             wal_writer: Arc::new(TokioMutex::new(wal_writer)),
             open_segment: Mutex::new(OpenSegment::new()),
@@ -939,13 +990,13 @@ impl QuiverEngine {
         if let Some(bookmark) = &self.segment_store.replay {
             if self.config.durability == DurabilityMode::Wal {
                 return self
-                    .ingest_bookmarked_wal(std::slice::from_ref(bundle), bookmark)
+                    .ingest_bookmarked_wal(std::slice::from_ref(bundle), bookmark, false)
                     .await
                     .map(|_| ());
             }
             bookmark.check_writable()?;
         }
-        self.check_ingest_capacity(0)?;
+        self.check_ingest_capacity(0, self.budget.soft_cap())?;
 
         // Step 1: Append to WAL for durability (if enabled)
         // WAL bytes are tracked in the shared disk budget by the WalWriter/WalCoordinator.
@@ -978,7 +1029,8 @@ impl QuiverEngine {
     /// bundles the framed byte limit is the segment target size or 256 MiB,
     /// whichever is smaller, and their Arrow buffers must fit the segment
     /// target. There is no timer or implicit waiting for peers.
-    /// A singleton retains the ordinary `ingest` limit.
+    /// Without a control reserve, a singleton retains the ordinary `ingest`
+    /// limit. With a reserve, the group limits apply to singletons too.
     ///
     /// # Errors
     ///
@@ -1004,15 +1056,41 @@ impl QuiverEngine {
                 Self::MAX_INGEST_GROUP_BUNDLES
             )));
         }
-        self.ingest_bookmarked_wal(bundles, bookmark).await
+        self.ingest_bookmarked_wal(bundles, bookmark, false).await
     }
 
-    fn check_ingest_capacity(&self, required: u64) -> Result<()> {
-        let fits = || self.budget.used().saturating_add(required) <= self.budget.soft_cap();
+    /// Admit one bounded control bundle at the normal WAL and disk caps.
+    /// Requires [`QuiverEngineBuilder::with_control_reserve`]. Control uses
+    /// the same WAL framing, sync and byte-range receipt as data.
+    /// An owner must authorize the record kind; a group cannot use this path.
+    pub async fn ingest_control<B: RecordBundle>(
+        &self,
+        bundle: &B,
+    ) -> Result<std::ops::Range<u64>> {
+        self.metrics.record_ingest_attempt();
+        let bookmark = self
+            .segment_store
+            .replay
+            .as_ref()
+            .filter(|_| self.control_frame_bytes.is_some())
+            .ok_or_else(|| {
+                QuiverError::invalid_config("no reserved control admission configured")
+            })?;
+        self.ingest_bookmarked_wal(std::slice::from_ref(bundle), bookmark, true)
+            .await
+    }
+
+    fn check_ingest_capacity(&self, required: u64, ceiling: u64) -> Result<()> {
+        let fits = || {
+            self.budget
+                .used()
+                .checked_add(required)
+                .is_some_and(|n| n <= ceiling)
+        };
         if fits() {
             return Ok(());
         }
-        if required > self.budget.soft_cap() {
+        if required > ceiling {
             return Err(QuiverError::invalid_config(
                 "WAL admission group exceeds the disk budget",
             ));
@@ -1025,8 +1103,8 @@ impl QuiverEngine {
         }
         if !fits() {
             return Err(QuiverError::StorageAtCapacity {
-                available: self.budget.soft_cap_headroom(),
-                soft_cap: self.budget.soft_cap(),
+                available: ceiling.saturating_sub(self.budget.used()),
+                soft_cap: ceiling,
             });
         }
         Ok(())
@@ -1092,9 +1170,18 @@ impl QuiverEngine {
         &self,
         bundles: &[B],
         bookmark: &Arc<ReplayBookmark>,
+        control: bool,
     ) -> Result<std::ops::Range<u64>> {
         let target = self.config.segment.target_size_bytes.get();
-        let byte_limit = if bundles.len() == 1 {
+        let exact = self.control_frame_bytes.is_some() || bundles.len() > 1;
+        let reserve = self.control_frame_bytes.filter(|_| !control);
+        let ceiling = self.budget.soft_cap()
+            - reserve.map_or(0, |n| target + n.get() + WalWriter::HEADER_BYTES);
+        let byte_limit = if control {
+            self.control_frame_bytes
+                .expect("configured control admission")
+                .get() as usize
+        } else if !exact {
             usize::MAX
         } else {
             target.min(crate::wal::MAX_ROTATION_TARGET_BYTES) as usize
@@ -1102,8 +1189,8 @@ impl QuiverEngine {
         let mut retried = false;
         loop {
             let permit = bookmark.lock_update().await?;
-            if bundles.len() == 1 {
-                self.check_ingest_capacity(0)?;
+            if !exact {
+                self.check_ingest_capacity(0, ceiling)?;
             } else if !self.open_segment.lock().can_append_group(bundles, target)? {
                 drop(permit);
                 self.finalize_segment_impl().await?;
@@ -1115,8 +1202,11 @@ impl QuiverEngine {
                 .await
                 .map_err(QuiverError::from)
                 .and_then(|group| {
-                    if bundles.len() > 1 {
-                        self.check_ingest_capacity(group.disk_growth)?;
+                    if let Some(reserve) = reserve {
+                        writer.check_control_headroom(&group, reserve.get())?;
+                    }
+                    if exact {
+                        self.check_ingest_capacity(group.disk_growth, ceiling)?;
                     }
                     Ok(group)
                 });
@@ -6385,6 +6475,60 @@ mod tests {
             .await
             .expect("freed shared budget");
         assert_eq!(retry, first.end..first.end + frames);
+    }
+
+    /// Scenario: Only one small control frame fits below the disk watermark; an ordinary frame of the same size and an oversized control are submitted first.
+    /// Guarantees: Only the bounded control is admitted, at the exact byte limit, without borrowing segment-finalization headroom or consuming offsets on rejection.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn only_bounded_controls_spend_the_reserved_bytes() {
+        let parent = tempdir().unwrap();
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .segment(SegmentConfig {
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let budget = Arc::new(
+            DiskBudget::for_config(256 << 20, &config, RetentionPolicy::Backpressure).unwrap(),
+        );
+        let engine = QuiverEngine::builder(config)
+            .with_budget(Arc::clone(&budget))
+            .with_control_reserve(NonZeroU64::new(4096).unwrap())
+            .create_replay_bookmark("owner", 28)
+            .build()
+            .await
+            .unwrap();
+        let bundle = DummyBundle::with_rows(3);
+        let first = engine
+            .ingest_group(std::slice::from_ref(&bundle))
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        let frame = first.end - first.start;
+        budget.add(budget.soft_cap_headroom() - frame);
+        assert!(engine.ingest(&bundle).await.unwrap_err().is_at_capacity());
+        assert!(
+            engine
+                .ingest_control(&DummyBundle::with_rows(2048))
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.replay_wal_accepted_end().unwrap(), first.end);
+        assert_eq!(
+            engine.ingest_control(&bundle).await.unwrap(),
+            first.end..first.end + frame
+        );
+        assert_eq!(budget.used(), budget.soft_cap());
+        assert!(
+            engine
+                .ingest_control(&bundle)
+                .await
+                .unwrap_err()
+                .is_at_capacity()
+        );
     }
 
     /// Scenario: A numeric segment path cannot be read as a regular file during startup.
