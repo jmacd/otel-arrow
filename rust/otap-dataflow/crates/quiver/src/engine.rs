@@ -717,8 +717,7 @@ impl QuiverEngine {
                 .await?;
             let entries = MultiFileWalReader::open(wal_path(&engine.config))?
                 .required_tail(wal.covered, wal.accepted)?;
-            let mut count = 0;
-            for entry in entries {
+            let bundles = entries.map(move |entry| {
                 let entry = entry?;
                 let mut bundle = ReplayBundle::from_wal_entry(&entry).ok_or(
                     crate::wal::WalError::InvalidEntry("undecodable accepted WAL bundle"),
@@ -729,15 +728,26 @@ impl QuiverEngine {
                     wal_item_counter.as_ref(),
                     wal_byte_counter.as_ref(),
                 );
-                engine
-                    .append_to_segment_and_maybe_finalize(
-                        &bundle,
-                        Some(WalConsumerCursor::after(&entry)),
-                    )
-                    .await?;
-                count += 1;
+                Ok::<_, QuiverError>((bundle, WalConsumerCursor::after(&entry)))
+            });
+            if let Some(frame) = engine.control_frame_bytes {
+                let owner = Arc::clone(&engine);
+                tokio::task::spawn_blocking(move || {
+                    owner.restore_reserved_segment(bundles, frame.get())
+                })
+                .await
+                .map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))??
+            } else {
+                let mut count = 0;
+                for item in bundles {
+                    let (bundle, cursor) = item?;
+                    engine
+                        .append_to_segment_and_maybe_finalize(&bundle, Some(cursor))
+                        .await?;
+                    count += 1;
+                }
+                count
             }
-            count
         } else if engine.segment_store.replay.is_some() {
             0
         } else {
@@ -1030,7 +1040,8 @@ impl QuiverEngine {
     /// whichever is smaller, and their Arrow buffers must fit the segment
     /// target. There is no timer or implicit waiting for peers.
     /// Without a control reserve, a singleton retains the ordinary `ingest`
-    /// limit. With a reserve, the group limits apply to singletons too.
+    /// limit. With a reserve, the group limits apply to singletons too, and
+    /// the encoded segment must fit the target before any frame is admitted.
     ///
     /// # Errors
     ///
@@ -1142,6 +1153,10 @@ impl QuiverEngine {
         for bundle in bundles {
             let _ = segment.append(bundle)?;
         }
+        Ok(self.finish_buffering(&segment, cursor))
+    }
+
+    fn finish_buffering(&self, segment: &OpenSegment, cursor: Option<WalConsumerCursor>) -> bool {
         if let Some(c) = cursor {
             *self.segment_cursor.lock() = c;
         }
@@ -1163,7 +1178,86 @@ impl QuiverEngine {
         let max_streams = self.config.segment.max_stream_count as usize;
         let streams_exceeded = stream_count >= max_streams;
 
-        Ok(size_exceeded || time_exceeded || streams_exceeded)
+        size_exceeded || time_exceeded || streams_exceeded
+    }
+
+    // Called on the blocking pool during exclusive open. Timer/size cuts
+    // between recovered frames would pay for files never reserved at admission.
+    fn restore_reserved_segment(
+        &self,
+        bundles: impl Iterator<Item = Result<(ReplayBundle, WalConsumerCursor)>>,
+        control_bytes: u64,
+    ) -> Result<usize> {
+        let mut tail = OpenSegment::new();
+        let mut last = None;
+        for item in bundles {
+            let (bundle, cursor) = item?;
+            let _ = tail.append(&bundle)?;
+            last = Some(cursor);
+        }
+        let Some(cursor) = last else {
+            return Ok(0);
+        };
+        let used = self.budget.used();
+        let target = self.config.segment.target_size_bytes.get();
+        // An older tail can exceed one target only if actual spare space
+        // covers the excess without borrowing the control allocation.
+        let spare = self
+            .budget
+            .soft_cap()
+            .saturating_sub(used)
+            .saturating_sub(control_bytes + WalWriter::HEADER_BYTES);
+        let limit = target
+            .max(spare)
+            .min(self.budget.hard_cap().saturating_sub(used));
+        if !SegmentWriter::certify_size(&mut tail, limit)? {
+            return Err(QuiverError::invalid_config(
+                "accepted WAL tail cannot fit its encoded finalization budget; increase raw capacity and reopen",
+            ));
+        }
+        let count = tail.bundle_count();
+        *self.open_segment.lock() = tail;
+        *self.segment_cursor.lock() = cursor;
+        Ok(count)
+    }
+
+    /// `None` means finalize the existing prefix and retry with an empty segment.
+    async fn certified_append<B: RecordBundle, L: Send + 'static>(
+        &self,
+        bundles: &[B],
+        wal_bytes: u64,
+        lease: L,
+    ) -> Result<(L, Option<OpenSegment>)> {
+        let mut candidate = {
+            let segment = self.open_segment.lock();
+            // Charge prefix re-encoding to the new input, with a 4 KiB
+            // floor for fixed IPC/manifest work. A long run of tiny groups
+            // must not repeatedly traverse an arbitrarily large prefix.
+            let work_limit = wal_bytes.max(4096) * 8;
+            if segment
+                .certified_bytes
+                .unwrap_or(0)
+                .max(segment.estimated_size_bytes() as u64)
+                > work_limit
+            {
+                return Ok((lease, None));
+            }
+            segment.clone()
+        };
+        let empty = candidate.is_empty();
+        for bundle in bundles {
+            let _ = candidate.append(bundle)?;
+        }
+        let target = self.config.segment.target_size_bytes.get();
+        tokio::task::spawn_blocking(move || {
+            let fits = SegmentWriter::certify_size(&mut candidate, target)?;
+            if empty && !fits {
+                return Err(QuiverError::invalid_config(
+                    "group's encoded segment exceeds the segment target; split the group or increase the target",
+                ));
+            }
+            Ok((lease, fits.then_some(candidate)))
+        }).await.map_err(|e| SegmentError::io_no_path(std::io::Error::other(e)))?
     }
 
     async fn ingest_bookmarked_wal<B: RecordBundle>(
@@ -1223,8 +1317,33 @@ impl QuiverEngine {
             };
             let range = group.start..group.last.next_offset;
             let cursor = WalConsumerCursor::from_offset(&group.last);
+            let (permit, candidate) = if self.control_frame_bytes.is_some() {
+                // Keep one sizing worker per namespace even across cancellation.
+                let ((permit, _owner), checked) = self
+                    .certified_append(
+                        bundles,
+                        range.end - range.start,
+                        (permit, Arc::clone(bookmark)),
+                    )
+                    .await?;
+                let Some(candidate) = checked else {
+                    drop(writer);
+                    drop(permit);
+                    self.finalize_segment_impl().await?;
+                    continue;
+                };
+                (permit, Some(candidate))
+            } else {
+                (permit, None)
+            };
             let admission = bookmark.begin_admission(permit);
-            let should_finalize = self.buffer_group(bundles, Some(cursor))?;
+            let should_finalize = if let Some(candidate) = candidate {
+                let mut segment = self.open_segment.lock();
+                *segment = candidate;
+                self.finish_buffering(&segment, Some(cursor))
+            } else {
+                self.buffer_group(bundles, Some(cursor))?
+            };
             // Only one transaction owns the update permit. No borrowed input
             // crosses the task boundary: IPC bytes are already in the writer.
             let (start, end) = (range.start, range.end);
@@ -6528,6 +6647,130 @@ mod tests {
                 .await
                 .unwrap_err()
                 .is_at_capacity()
+        );
+    }
+
+    // Schema strings occur once in each WAL stream but again in the IPC
+    // file footer. Small Arrow buffers therefore understate these segments.
+    fn metadata_heavy_bundle(seed: u8) -> DummyBundleWithFingerprint {
+        let mut bundle = DummyBundleWithFingerprint::new([seed; 32], 2);
+        let schema = bundle
+            .batch
+            .schema_ref()
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([(
+                "description".into(),
+                format!("{seed:02x}").repeat(4096),
+            )]));
+        bundle.batch =
+            arrow_array::RecordBatch::try_new(Arc::new(schema), bundle.batch.columns().to_vec())
+                .unwrap();
+        bundle
+    }
+
+    fn one_encoded_bundle_config(dir: &Path) -> QuiverConfig {
+        let mut one = OpenSegment::new();
+        let _ = one.append(&metadata_heavy_bundle(1)).unwrap();
+        assert!(SegmentWriter::certify_size(&mut one, 1 << 20).unwrap());
+        QuiverConfig::builder()
+            .data_dir(dir.join("store"))
+            .segment(SegmentConfig {
+                target_size_bytes: NonZeroU64::new(one.certified_bytes.unwrap()).unwrap(),
+                max_open_duration: Duration::MAX,
+                ..Default::default()
+            })
+            .build()
+            .unwrap()
+    }
+
+    /// Scenario: Two schema-heavy frames fit the WAL group and Arrow buffer limits, but only one fits in the final segment.
+    /// Guarantees: The pair is rejected before acceptance. Separate submissions roll, replay in order and fit the physical target.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn encoded_size_gates_the_whole_reserved_group() {
+        let dir = tempdir().unwrap();
+        let config = one_encoded_bundle_config(dir.path());
+        let open = || {
+            QuiverEngine::builder(config.clone())
+                .with_control_reserve(NonZeroU64::new(4096).unwrap())
+        };
+        let engine = open()
+            .create_replay_bookmark("owner", 29)
+            .build()
+            .await
+            .unwrap();
+        let pair = [metadata_heavy_bundle(1), metadata_heavy_bundle(2)];
+        assert!(
+            matches!(engine.ingest_group(&pair).await, Err(QuiverError::InvalidConfig { message }) if message.contains("encoded segment"))
+        );
+        assert_eq!(engine.replay_wal_accepted_end().unwrap(), 0);
+        for bundle in &pair {
+            engine.ingest(bundle).await.unwrap();
+        }
+        assert_eq!(engine.segment_store().segment_count(), 1);
+        drop(engine);
+        let engine = open()
+            .resume_replay_bookmark("owner", 29)
+            .build()
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        for (i, bundle) in pair.iter().enumerate() {
+            let seq = SegmentSeq::new(i as u64);
+            assert!(
+                engine.segment_store().segment_file_size(seq).unwrap()
+                    <= config.segment.target_size_bytes.get()
+            );
+            let row = engine
+                .segment_store()
+                .read_bundle(BundleRef::new(seq, crate::BundleIndex::new(0)))
+                .unwrap();
+            assert_eq!(row.payload(SlotId::new(0)), Some(&bundle.batch));
+        }
+    }
+
+    /// Scenario: Enabling a reserve on an existing store finds an accepted WAL tail whose combined IPC files exceed one target.
+    /// Guarantees: A tight budget stops recovery before publication and preserves the WAL; sufficient spare space recovers both frames as one segment.
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+    async fn oversized_accepted_tail_requires_real_spare_capacity() {
+        let dir = tempdir().unwrap();
+        let mut config = one_encoded_bundle_config(dir.path());
+        let engine = QuiverEngine::builder(config.clone())
+            .create_replay_bookmark("owner", 30)
+            .build()
+            .await
+            .unwrap();
+        let pair = [metadata_heavy_bundle(1), metadata_heavy_bundle(2)];
+        let receipt = engine.ingest_group(&pair).await.unwrap();
+        drop(engine);
+        let wal = wal_path(&config);
+        let accepted_bytes = fs::read(&wal).unwrap();
+        config.segment.max_stream_count = 1;
+        let open = || {
+            QuiverEngine::builder(config.clone())
+                .with_control_reserve(NonZeroU64::new(4096).unwrap())
+                .resume_replay_bookmark("owner", 30)
+        };
+        let tight = Arc::new(
+            DiskBudget::for_config(256 << 20, &config, RetentionPolicy::Backpressure).unwrap(),
+        );
+        tight.add(tight.soft_cap() - accepted_bytes.len() as u64);
+        assert!(
+            matches!(open().with_budget(tight).build().await, Err(QuiverError::InvalidConfig { message }) if message.contains("accepted WAL tail"))
+        );
+        assert_eq!(fs::read(wal).unwrap(), accepted_bytes);
+        let engine = open().build().await.unwrap();
+        assert_eq!(engine.replay_wal_accepted_end().unwrap(), receipt.end);
+        assert_eq!(engine.segment_store().segment_count(), 0);
+        engine.flush().await.unwrap();
+        assert_eq!(
+            engine
+                .segment_store()
+                .bundle_count(SegmentSeq::new(0))
+                .unwrap(),
+            2
         );
     }
 

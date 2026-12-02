@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use otel_arrow_dfe_quiver::segment::SegmentSeq;
+use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentSeq, SegmentWriter};
 use otel_arrow_dfe_quiver::{
     BundleIndex, BundleRef, DiskBudget, DurabilityMode, QuiverConfig, QuiverEngine,
     QuiverEngineBuilder, RetentionPolicy, SegmentProvider, SegmentStore,
@@ -18,7 +18,10 @@ const OWNER: &str = "metrics_integrator";
 // The v1 cutoff has only the fixed-width header table; the cap includes WAL framing.
 const CUTOFF_FRAME_BYTES: NonZeroU64 = NonZeroU64::new(4096).expect("positive frame limit");
 
-fn storage(config: QuiverConfig, raw_capacity: u64) -> Result<QuiverEngineBuilder, JournalError> {
+async fn storage(
+    config: QuiverConfig,
+    raw_capacity: u64,
+) -> Result<QuiverEngineBuilder, JournalError> {
     if config.durability != DurabilityMode::Wal {
         return Err(JournalError::Invalid(
             "the input journal requires WAL durability",
@@ -30,6 +33,24 @@ fn storage(config: QuiverConfig, raw_capacity: u64) -> Result<QuiverEngineBuilde
         ));
     }
     let budget = DiskBudget::for_config(raw_capacity, &config, RetentionPolicy::Backpressure)?;
+    // Every cutoff has the same fixed-width physical shape. Reject a target
+    // too small to finalize one before creating or reopening the namespace.
+    let target = config.segment.target_size_bytes.get();
+    tokio::task::spawn_blocking(move || {
+        let cutoff = LocalInput::Cutoff {
+            boundary_unix_nano: 0,
+        }
+        .into_bundle(InputOrdinal::FIRST)?;
+        let mut segment = OpenSegment::new();
+        let _ = segment.append(&cutoff)?;
+        if !SegmentWriter::certify_size(&mut segment, target)? {
+            return Err(JournalError::Invalid(
+                "raw segment target cannot hold a finalized cutoff",
+            ));
+        }
+        Ok(())
+    })
+    .await??;
     Ok(QuiverEngine::builder(config)
         .with_budget(Arc::new(budget))
         .with_control_reserve(CUTOFF_FRAME_BYTES))
@@ -96,7 +117,8 @@ impl InputJournal {
         incarnation: u128,
         raw_capacity: u64,
     ) -> Result<Self, JournalError> {
-        let engine = storage(config, raw_capacity)?
+        let engine = storage(config, raw_capacity)
+            .await?
             .create_replay_bookmark(OWNER, incarnation)
             .build()
             .await?;
@@ -127,7 +149,8 @@ impl InputJournal {
         raw_capacity: u64,
         load: impl FnOnce(SegmentSeq) -> Result<(RecoveryStart, T), JournalError> + Send + 'static,
     ) -> Result<(Self, T), JournalError> {
-        let (engine, (start, state)) = storage(config, raw_capacity)?
+        let (engine, (start, state)) = storage(config, raw_capacity)
+            .await?
             .resume_replay_bookmark(OWNER, incarnation)
             .build_with_replay_check(move |pinned| {
                 let (start, state) = load(pinned.end)?;
@@ -252,6 +275,23 @@ mod tests {
         LocalInput::Cutoff { boundary_unix_nano }
     }
 
+    /// Scenario: A new raw journal has no room to serialize the fixed cutoff table and its file metadata.
+    /// Guarantees: Provisioning reports the encoded cutoff limit before creating a partial store.
+    #[tokio::test]
+    async fn refuses_unfinalizable_cutoff_before_provisioning() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut config = config(parent.path());
+        config.segment.target_size_bytes = NonZeroU64::MIN;
+        let root = config.data_dir.clone();
+        assert!(matches!(
+            InputJournal::create(config, INCARNATION, CAP).await,
+            Err(JournalError::Invalid(
+                "raw segment target cannot hold a finalized cutoff"
+            ))
+        ));
+        assert!(!root.exists());
+    }
+
     /// Scenario: A group is backpressured after segment publication; a later admission reaches only the WAL before restart.
     /// Guarantees: Rejection consumes no ordinals and the next writer continues after both the segment and WAL records.
     #[tokio::test]
@@ -302,6 +342,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("parent");
         let config = config(parent.path());
         let engine = storage(config.clone(), CAP)
+            .await
             .unwrap()
             .create_replay_bookmark(OWNER, INCARNATION)
             .build()

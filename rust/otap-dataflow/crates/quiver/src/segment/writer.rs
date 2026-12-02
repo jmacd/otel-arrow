@@ -554,14 +554,14 @@ impl SegmentWriter {
                 item_count_builder.append_value(entry.item_count());
             }
             if let Some(byte_count_builder) = &mut byte_count_builder {
-                // Include validity storage as well as the fixed-width values.
-                byte_count_builder.append_option(if sizing && entry.bundle_index == 0 {
-                    None
-                } else if sizing {
-                    Some(0)
+                // A singleton only emits this column for a known count.
+                // For multiple rows allow both values and validity storage.
+                let count = if sizing {
+                    (entries.len() == 1 || entry.bundle_index != 0).then_some(0)
                 } else {
                     entry.exact_byte_count()
-                });
+                };
+                byte_count_builder.append_option(count);
             }
 
             // Get the struct builder from the list builder
@@ -750,6 +750,35 @@ mod tests {
         assert_eq!(SegmentReader::open(path).unwrap().bundle_count(), 2);
         let _ = open.append(&a).unwrap();
         assert!(!SegmentWriter::certify_size(&mut open, size).unwrap());
+    }
+
+    /// Scenario: Two compact dictionaries fit separately, but unifying their vocabularies makes Quiver write repeated strings as native values.
+    /// Guarantees: Certifying the combined segment accounts for the native representation, rather than adding the two dictionary file sizes.
+    #[test]
+    fn certification_includes_native_dictionary_fallback() {
+        use crate::segment::OpenSegment;
+        use crate::segment::test_utils::{TestBundle, slot_descriptors};
+        use arrow_array::{DictionaryArray, StringArray, UInt16Array, types::UInt16Type};
+        let label = "y".repeat(512);
+        let values = StringArray::from_iter_values(
+            std::iter::once(label.as_str()).chain(std::iter::repeat_n("", 32_768)),
+        );
+        let dict =
+            DictionaryArray::<UInt16Type>::new(UInt16Array::from(vec![0; 4096]), Arc::new(values));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "label",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dict)]).unwrap();
+        let bundle =
+            TestBundle::new(slot_descriptors()).with_payload(SlotId::new(0), [7; 32], batch);
+        let mut segment = OpenSegment::new();
+        let _ = segment.append(&bundle).unwrap();
+        assert!(SegmentWriter::certify_size(&mut segment, 1 << 20).unwrap());
+        let two_independent = 2 * segment.certified_bytes.unwrap();
+        let _ = segment.append(&bundle).unwrap();
+        assert!(!SegmentWriter::certify_size(&mut segment, two_independent).unwrap());
     }
 
     #[tokio::test]

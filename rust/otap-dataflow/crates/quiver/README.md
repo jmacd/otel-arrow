@@ -171,17 +171,26 @@ An embedder that owns the disk budget can enable
 `with_control_reserve(max_frame_bytes)` on both creation and resume. Ordinary
 `ingest` and `ingest_group` then leave space for one framed control record and
 a possible rotation header in the WAL. In the disk soft cap they also leave
-one segment target for an intervening finalization. The framed and Arrow
-group-size checks apply even to singleton inputs in this mode. Without the
-reserve, singletons retain their existing `ingest` limits.
+one segment target for an intervening finalization. Before advancing the WAL
+receipt, Quiver checks that the proposed segment's complete IPC encoding
+fits that target, including optional count columns used in recovery. If it
+doesn't fit alongside earlier input, Quiver finalizes the earlier segment
+and retries. A group that cannot fit alone is rejected without consuming a
+WAL position. This also applies to singletons, including control records.
+Without the reserve, existing ingest limits and segment sizing are unchanged.
 
 `ingest_control(&bundle)` admits one bounded frame using the full admission
 watermarks. The embedder decides which record kinds qualify. A control
 record can still be backpressured when the reserved space has already been
 spent. The WAL configuration must fit a full active file, one maximum group,
 the reserved frame and three headers (active and two possible rotations).
-As with ordinary Quiver budgets, the segment target is an estimate, not a
-bound on encoded file size or a filesystem space reservation.
+Quiver sizes the candidate on the blocking pool and may close a large
+segment early rather than re-encode a large prefix for a small append.
+On restart it sizes the admitted, unfinalized tail as one segment rather
+than introducing extra files between frames. If a tail admitted under an
+older policy needs more than a segment target, recovery requires spare
+budget for its actual encoding. Increase capacity and resume if necessary;
+do not discard the accepted WAL. The budget does not preallocate disk space.
 
 Embedders writing segments directly can use
 `SegmentWriter::certify_size(&mut segment, max_bytes)` before publication.

@@ -96,10 +96,13 @@ cap independently protects the frame and header. If rotation slots are
 occupied, Quiver can finalize accepted bundles and retire covered rotations
 before retrying. Cutoffs still check their actual framed growth against the
 full WAL cap and raw soft cap. Evaluating a durable cutoff can then release
-space for ordinary intake. This reserve applies to Quiver's watermarks:
-an encoded segment larger than its finalization allowance can consume
-headroom, as can data already on disk when enabling the policy. It does
-not preallocate filesystem blocks or mask a write or sync failure.
+space for ordinary intake. Before opening the journal, the integrator checks
+that even a standalone cutoff fits the encoded segment target. On admission,
+Quiver checks the actual IPC layout before acknowledging a group; shared
+schemas, file metadata or dictionary expansion cannot silently spend the
+cutoff allowance. A group that cannot fit by itself must be split, or the
+target increased. Existing data still counts against the raw budget; this
+is not filesystem preallocation, and write or sync failures remain errors.
 
 [journal]: ../../crates/core-nodes/src/processors/metrics_integrator.rs
 
