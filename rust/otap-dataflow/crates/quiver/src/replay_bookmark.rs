@@ -5,7 +5,7 @@
 //! the exact admitted byte range not yet covered by those segments.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +16,32 @@ use crate::config::DurabilityMode;
 use crate::error::{QuiverError, Result};
 use crate::segment::{SegmentError, SegmentSeq};
 use crate::wal::WalCoverage;
+
+#[cfg(unix)]
+mod registry;
+#[cfg(unix)]
+use registry::Registry;
+#[cfg(all(test, unix))]
+mod tests;
+
+// Ordinary Quiver stores are portable. An explicit replay open has no
+// pathname fallback on platforms without the directory lock and sync.
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct Registry;
+
+#[cfg(not(unix))]
+impl Registry {
+    fn open(_: &Path, _: bool, _: DurabilityMode) -> Result<(Self, Option<File>)> {
+        Err(QuiverError::invalid_config(
+            "replay bookmarks require Unix directory fsync",
+        ))
+    }
+
+    fn replace(&self, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 
 const DIRECTORY: &str = "quiver.replay";
 const MAGIC: &[u8; 8] = b"QREPLAY1";
@@ -49,8 +75,9 @@ struct WalFrontiers {
 /// writer lock and the update permit until its directory sync finishes.
 #[derive(Debug)]
 pub(crate) struct ReplayBookmark {
+    // Diagnostics only; the registry handle owns all bookmark I/O.
     directory: PathBuf,
-    lock: File,
+    registry: Registry,
     name: String,
     incarnation: u128,
     updates: Arc<Mutex<()>>,
@@ -104,11 +131,6 @@ impl ReplayBookmark {
                 )),
             };
         };
-        if !cfg!(unix) {
-            return Err(QuiverError::invalid_config(
-                "replay bookmarks require Unix directory fsync",
-            ));
-        }
         if request.name.is_empty()
             || request.name.len() > MAX_NAME
             || !request
@@ -120,36 +142,10 @@ impl ReplayBookmark {
                 "invalid replay bookmark name (use 1-64 ASCII letters, digits, hyphens or underscores)",
             ));
         }
-        if request.create {
-            // Never install a pin on an already-open or previously reclaimed suffix.
-            fs::create_dir(root).map_err(|e| SegmentError::io(root, e))?;
-            fs::create_dir(&directory).map_err(|e| SegmentError::io(&directory, e))?;
-            let segments = root.join("segments");
-            fs::create_dir(&segments).map_err(|e| SegmentError::io(segments, e))?;
-            if durability == DurabilityMode::Wal {
-                let wal = root.join("wal");
-                fs::create_dir(&wal).map_err(|e| SegmentError::io(wal, e))?;
-            }
-        }
-        let lock = File::open(&directory).map_err(|e| SegmentError::io(&directory, e))?;
-        lock.try_lock()
-            .map_err(|e| SegmentError::io(&directory, io::Error::other(e)))?;
-        // Repeat barriers on resume: the preceding process may have seen a
-        // successful rename before its directory sync completed.
-        for path in [
-            &directory,
-            root,
-            root.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        ] {
-            File::open(path)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| SegmentError::io(path, e))?;
-        }
+        let (registry, existing) = Registry::open(root, request.create, durability)?;
         let bookmark = Self {
             directory,
-            lock,
+            registry,
             name: request.name,
             incarnation: request.incarnation,
             updates: Arc::new(Mutex::new(())),
@@ -159,27 +155,25 @@ impl ReplayBookmark {
             failed: AtomicBool::new(false),
         };
         let path = bookmark.directory.join("bookmark");
-        if request.create {
-            bookmark
-                .persist(bookmark.range())
-                .map_err(|e| SegmentError::io(path, e))?;
-        } else {
-            let range = bookmark
-                .load(&path)
-                .map_err(|e| SegmentError::io(path, e))?;
+        if let Some(file) = existing {
+            let range = bookmark.load(file).map_err(|e| SegmentError::io(path, e))?;
             bookmark.floor.store(range.floor, Ordering::Relaxed);
             bookmark.end.store(range.end, Ordering::Relaxed);
             if let (Some(frontiers), Some(wal)) = (&bookmark.wal, range.wal) {
                 frontiers.covered.store(wal.covered, Ordering::Relaxed);
                 frontiers.accepted.store(wal.accepted, Ordering::Relaxed);
             }
+        } else {
+            bookmark
+                .persist(bookmark.range())
+                .map_err(|e| SegmentError::io(path, e))?;
         }
         Ok(Some(Arc::new(bookmark)))
     }
 
-    fn load(&self, path: &Path) -> io::Result<Range> {
+    fn load(&self, file: File) -> io::Result<Range> {
         let mut bytes = Vec::new();
-        let _ = File::open(path)?
+        let _ = file
             .take((FIXED + 16 + MAX_NAME + 1) as u64)
             .read_to_end(&mut bytes)?;
         let invalid = || {
@@ -232,13 +226,7 @@ impl ReplayBookmark {
         }
         bytes.extend_from_slice(self.name.as_bytes());
         bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-        let temp = self.directory.join("bookmark.tmp");
-        let mut file = File::create(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(temp, self.directory.join("bookmark"))?;
-        self.lock.sync_all()
+        self.registry.replace(&bytes)
     }
 
     pub(crate) fn floor(&self) -> SegmentSeq {

@@ -116,6 +116,17 @@ same identity and durability mode. Creation refuses to replace an existing
 directory. Ordinary open cannot silently opt a bookmarked store out of
 protection.
 
+The Unix writer locks the `quiver.replay` directory and uses that same
+descriptor to read `bookmark`, create `bookmark.tmp` exclusively, rename
+it over the head and sync the directory. Both files must be regular files
+with a single hard link. A stale regular temporary from an interrupted
+write is left in place during recovery. The next publication removes that
+specific file and creates a fresh one; it never truncates or promotes the
+old temporary. A replaced store, registry or head detected during an update
+requires reopen. Keep the whole raw store in a trusted directory: the WAL
+and segment files still open by pathname. Existing bookmark bytes and WAL
+coordinates are unchanged.
+
 ```rust,ignore
 let config = QuiverConfig::builder()
     .data_dir(data_dir)
