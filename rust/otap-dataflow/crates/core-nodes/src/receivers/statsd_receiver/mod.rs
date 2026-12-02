@@ -6,8 +6,13 @@
 
 mod arrow;
 mod parse;
+#[cfg(feature = "statsd")]
+mod receiver;
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "statsd")]
+pub use receiver::{STATSD_RECEIVER, STATSD_RECEIVER_URN};
 
 use otel_arrow_dfe_pdata::otap::Metrics;
 use std::collections::BTreeMap;
@@ -22,11 +27,13 @@ const MAX_CELLS: usize = 2;
 const MAX_SERIES: usize = 1024;
 
 /// The grammar is a property of the socket, never inferred from a packet.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub enum Dialect {
     /// One value per line, no tags.
+    #[serde(rename = "statsd")]
     Statsd,
     /// Allows packed counter values and keyed point tags.
+    #[serde(rename = "dogstatsd-v1.1")]
     DogStatsdV11,
 }
 

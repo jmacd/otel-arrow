@@ -100,6 +100,7 @@ core-receivers = [
     "otap",
     "otlp",
     "prometheus",
+    "statsd",
     "syslog-cef",
     "topic",
 ]
@@ -125,6 +126,7 @@ topic = []
 host-metrics = []
 journald = []
 prometheus = ["dep:prometheus-expfmt"]
+statsd = []
 syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef"]
 
 # Processors.

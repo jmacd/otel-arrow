@@ -20,10 +20,12 @@ use std::net::SocketAddr;
 // TODO(#3687): Replace controller-owned receiver schema extraction with
 // receiver-declared listener identities. Distinguish declared-none from
 // undeclared before listener snapshots drive coordination.
+const STATSD_RECEIVER_URN: &str = "urn:otel:receiver:statsd";
 const KNOWN_RECEIVER_URNS: &[&str] = &[
     "urn:otel:receiver:otlp",
     "urn:otel:receiver:otap",
     "urn:otel:receiver:syslog_cef",
+    STATSD_RECEIVER_URN,
 ];
 
 fn parse_listening_addr(value: &serde_json::Value) -> Option<Result<SocketAddr, String>> {
@@ -74,7 +76,11 @@ fn listener_addresses(
         receiver_urn,
         "listening_addr",
         config,
-        ListenerProtocol::Tcp,
+        if receiver_urn == STATSD_RECEIVER_URN {
+            ListenerProtocol::Udp
+        } else {
+            ListenerProtocol::Tcp
+        },
     );
 
     if let Some(protocols) = config.get("protocols") {
@@ -249,11 +255,10 @@ nodes:
         assert_eq!(snapshot.plans[0].expected_members.len(), 2);
     }
 
-    /// Scenario: an OTAP receiver exposes a top-level listening address.
-    /// Guarantees: listener planning recognizes the OTAP bind identity as a
-    /// TCP listener group.
+    /// Scenario: OTAP and StatsD receivers specify the same numeric top-level listening address.
+    /// Guarantees: listener planning identifies OTAP as TCP and StatsD as UDP without conflating the endpoints.
     #[test]
-    fn extracts_otap_top_level_listener_group() {
+    fn extracts_top_level_listener_protocols() {
         let pipeline = resolved_pipeline(
             r#"
 nodes:
@@ -261,14 +266,28 @@ nodes:
     type: "urn:otel:receiver:otap"
     config:
       listening_addr: "127.0.0.1:9000"
+  statsd:
+    type: "urn:otel:receiver:statsd"
+    config:
+      listening_addr: "127.0.0.1:9000"
+      dialect: statsd
 "#,
         );
 
         let snapshot = snapshot_for_pipeline(&pipeline, &placement(), 0);
 
-        assert_eq!(snapshot.plans.len(), 1);
-        assert_eq!(snapshot.plans[0].key.receiver_node_id.as_ref(), "otap");
-        assert_eq!(snapshot.plans[0].key.protocol, ListenerProtocol::Tcp);
+        assert_eq!(snapshot.plans.len(), 2);
+        let addr = "127.0.0.1:9000".parse().unwrap();
+        assert!(
+            snapshot
+                .plan_for("otap", addr, ListenerProtocol::Tcp)
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .plan_for("statsd", addr, ListenerProtocol::Udp)
+                .is_some()
+        );
     }
 
     /// Scenario: multiple listener-capable receiver nodes are discovered in a

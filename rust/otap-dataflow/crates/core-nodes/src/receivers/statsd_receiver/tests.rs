@@ -20,7 +20,10 @@ fn text(attr: &KeyValue) -> &str {
     value
 }
 
-fn counts_at(batch: Metrics, end: u64) -> BTreeMap<(String, Vec<(String, String)>), i64> {
+pub(super) fn counts_at(
+    batch: Metrics,
+    end: u64,
+) -> BTreeMap<(String, Vec<(String, String)>), i64> {
     let mut rows = BTreeMap::new();
     for r in decode_metrics(batch.into()).resource_metrics {
         let resource = r.resource.unwrap();

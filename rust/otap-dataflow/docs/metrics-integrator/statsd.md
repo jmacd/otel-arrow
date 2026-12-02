@@ -2,7 +2,7 @@
 
 [Worklist](../metrics-integrator-worklist.md) | [Local example](examples.md)
 
-The proposed `receiver:statsd` is a UDP metrics receiver. Configure **one
+`receiver:statsd` is an experimental UDP counter receiver. Configure **one
 wire dialect per listening socket**, `statsd` or `dogstatsd-v1.1`. Do not
 sniff a packet to select a grammar. TCP, Unix sockets, events, service checks
 and extensions after DogStatsD v1.1 are out of scope.
@@ -117,11 +117,13 @@ receipts through a horizon, call `flush_next(horizon)` until it returns
 Arrow: one resource per peer, a `statsd` scope, and one integer delta Sum
 point per series. The owner must deliver that batch to the downstream
 admission path. A delayed flush preserves interval ends; an arrival behind
-the closed horizon cannot reopen a cell. Continuous engine scheduling and
-additional metric types remain separate steps.
+the closed horizon cannot reopen a cell. The [engine receiver][node] owns
+this timer, the socket and downstream handoff. Additional metric types
+remain separate work.
 
 [ingress]: ../../crates/core-nodes/src/receivers/statsd_receiver/mod.rs
 [udp-example]: examples.md#seed-the-same-counter-from-udp
+[node]: ../../crates/core-nodes/src/receivers/statsd_receiver/README.md
 
 ## Serving the socket
 

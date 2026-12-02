@@ -58,8 +58,10 @@ The [embedded example][embedded] parses the literal DogStatsD datagram
 durable counter, and serves a protobuf GET using the [named reader
 configuration][route]. `seed` supplies a fixed receipt time for a repeatable
 fixture; `seed-udp` below uses the socket peer and UTC clock. Both run on
-one Tokio thread with Unix directory locking and fsync. The continuous
-receiver, text codecs and engine node wiring remain F1 work.
+one Tokio thread with Unix directory locking and fsync. For continuous
+ingress, the [StatsD console pipeline](../../configs/statsd-console.yaml)
+runs the registered receiver. The durable integrator is still embedded;
+its engine node and text codecs remain F1 work.
 
 From `rust/otap-dataflow` on Linux, choose a **new** state directory under
 an existing parent and a numeric incarnation. Reuse both on every `serve`:
