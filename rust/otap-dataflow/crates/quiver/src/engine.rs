@@ -314,28 +314,49 @@ impl QuiverEngineBuilder {
     /// on a Unix filesystem supporting locks, atomic rename, and directory sync.
     /// Choose a unique incarnation for each new store; persist it with its owner.
     #[must_use]
-    pub fn create_replay_bookmark(mut self, owner: impl Into<String>, incarnation: u128) -> Self {
-        self.replay = Some(BookmarkOpen {
-            create: true,
-            name: owner.into(),
-            incarnation,
-            max_rotated_files: self.config.wal.max_rotated_files,
-        });
-        self
+    pub fn create_replay_bookmark(self, owner: impl Into<String>, incarnation: u128) -> Self {
+        self.replay_request(true, owner.into(), incarnation)
     }
 
     /// Reopen the named replay bookmark without resetting it. A missing
     /// registry, different owner/incarnation or durability mode, or a gap
     /// in required segment or WAL history fails recovery before retention runs.
     #[must_use]
-    pub fn resume_replay_bookmark(mut self, owner: impl Into<String>, incarnation: u128) -> Self {
+    pub fn resume_replay_bookmark(self, owner: impl Into<String>, incarnation: u128) -> Self {
+        self.replay_request(false, owner.into(), incarnation)
+    }
+
+    fn replay_request(mut self, create: bool, name: String, incarnation: u128) -> Self {
+        let directory = self.replay.take().and_then(|r| r.directory);
         self.replay = Some(BookmarkOpen {
-            create: false,
-            name: owner.into(),
+            directory,
+            create,
+            name,
             incarnation,
             max_rotated_files: self.config.wal.max_rotated_files,
         });
         self
+    }
+
+    /// Locate the selected replay store by one child name under a provisioned,
+    /// private POSIX directory. Duplicates `parent`, replacing `config.data_dir`
+    /// with a diagnostic name only. Create is exclusive; resume creates nothing.
+    /// This journal accepts owner checkpoints, not Quiver delivery subscribers.
+    #[cfg(unix)]
+    pub fn with_owner_directory(
+        mut self,
+        parent: std::os::fd::BorrowedFd<'_>,
+        child: &str,
+    ) -> Result<Self> {
+        let request = self.replay.as_mut().ok_or_else(|| {
+            QuiverError::invalid_config("select create or resume before binding an owner directory")
+        })?;
+        request.directory = Some(
+            crate::replay_bookmark::OwnerDirectory::new(parent, child)
+                .map_err(|e| SegmentError::io(child, e))?,
+        );
+        self.config.data_dir = child.into();
+        Ok(self)
     }
 
     /// Builds the engine asynchronously, returning an `Arc<QuiverEngine>`.
@@ -602,7 +623,11 @@ impl QuiverEngine {
         // Some filesystems (e.g., Azure Files SMB mounts, certain k8s
         // volumeMounts) return EPERM on permission changes. When unsupported,
         // we skip read-only enforcement for segments and WAL files.
-        let set_permissions_supported = probe_set_permissions_support(&config.data_dir);
+        // The capability-backed profile requires POSIX permissions. Do not
+        // probe a diagnostic pathname or degrade a failed chmod in that mode.
+        let owner_only = replay.as_ref().is_some_and(|r| r.owner_only);
+        let set_permissions_supported =
+            owner_only || probe_set_permissions_support(&config.data_dir);
 
         // Create segment store with configured read mode and budget
         let mut segment_store =
@@ -616,7 +641,9 @@ impl QuiverEngine {
 
         // Create subscriber registry with segment store as provider
         let registry_config = RegistryConfig::new(&config.data_dir);
-        let registry =
+        let registry = if owner_only {
+            SubscriberRegistry::owner_only(registry_config, segment_store.clone())
+        } else {
             SubscriberRegistry::open(registry_config, segment_store.clone()).map_err(|e| {
                 otel_error!(
                     "quiver.engine.init",
@@ -625,7 +652,8 @@ impl QuiverEngine {
                     reason = "registry_open_failed",
                 );
                 SegmentError::io(config.data_dir.clone(), std::io::Error::other(e))
-            })?;
+            })?
+        };
 
         // Progress files may reference segments whose files were already
         // cleaned up. Reserve their sequence numbers as well as the ones seen

@@ -40,7 +40,7 @@ tracing.workspace = true
 memmap2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["dir"] }
+nix = { workspace = true, features = ["dir", "user"] }
 
 [dev-dependencies]
 criterion.workspace = true

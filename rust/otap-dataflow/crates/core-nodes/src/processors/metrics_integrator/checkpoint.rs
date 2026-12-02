@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::counter_pane::{CounterPane, MAX_LABEL, MAX_SERVICES, MINUTE, check_epoch};
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema};
+use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_quiver::record_bundle::{
     BundleDescriptor, PayloadRef, RecordBundle, SlotDescriptor, SlotId,
 };
@@ -21,7 +22,7 @@ use otel_arrow_dfe_quiver::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::journal::{RecoveryStart, visit_segment};
+use super::journal::{JournalLocation, RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
 mod reader;
@@ -506,8 +507,41 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
+        Self::create_at(
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+
+    /// Provision a fresh named instance under the engine's validated Linux
+    /// state root. An existing or partially provisioned namespace is never reset.
+    pub async fn create_in(
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<Self, JournalError> {
+        Self::create_at(
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+
+    async fn create_at(
+        location: JournalLocation<'_>,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<Self, JournalError> {
         check_epoch(epoch)?;
-        let journal = InputJournal::create(config, incarnation, raw_capacity).await?;
+        let journal = InputJournal::create_at(location, incarnation, raw_capacity).await?;
         let engine = Arc::clone(&journal.engine);
         let (checkpoint_files, head) = tokio::task::spawn_blocking(move || {
             let files = engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
@@ -531,9 +565,43 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
+        Self::resume_at(
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+
+    /// Resume the original instance, incarnation and epoch beneath this state
+    /// root descriptor. A missing namespace or incompatible subscriber state
+    /// fails closed rather than provisioning a replacement.
+    pub async fn resume_in(
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<Self, JournalError> {
+        Self::resume_at(
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+
+    async fn resume_at(
+        location: JournalLocation<'_>,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<Self, JournalError> {
         check_epoch(epoch)?;
         let (journal, (files, head)) = InputJournal::resume_with_checkpoint(
-            config,
+            location,
             incarnation,
             raw_capacity,
             move |recovery| {

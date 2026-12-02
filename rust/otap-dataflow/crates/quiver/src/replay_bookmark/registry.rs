@@ -5,6 +5,7 @@
 //! bookmark opens, renames and directory barriers.
 
 use super::atomic_head::{AtomicHead, DIR, same_object, verify};
+use super::owner_directory::{OwnerDirectory, check_layout, private_dir};
 use super::wal_files::WalFiles;
 use super::{DIRECTORY, DurabilityMode, Result, SegmentError};
 use nix::fcntl::{open, openat};
@@ -19,6 +20,7 @@ const STAGING: &str = "bookmark.tmp";
 #[derive(Debug)]
 pub(super) struct Registry {
     store_path: PathBuf,
+    owner_directory: Option<OwnerDirectory>,
     store: File,
     segments: File,
     wal: Option<WalFiles>,
@@ -31,8 +33,19 @@ impl Registry {
         create: bool,
         durability: DurabilityMode,
         max_rotated_files: u16,
+        owner_directory: Option<OwnerDirectory>,
     ) -> Result<(Self, Option<File>)> {
-        let (parent, store) = open_store(root, create).map_err(|e| SegmentError::io(root, e))?;
+        let (parent, store) = match &owner_directory {
+            Some(owner) => (
+                None,
+                owner.open(create).map_err(|e| SegmentError::io(root, e))?,
+            ),
+            None => {
+                let (parent, store) =
+                    open_store(root, create).map_err(|e| SegmentError::io(root, e))?;
+                (Some(parent), store)
+            }
+        };
         let directory = root.join(DIRECTORY);
         let at_registry = |e| SegmentError::io(&directory, e);
         if create {
@@ -41,6 +54,9 @@ impl Registry {
         let locked = File::from(
             openat(&store, DIRECTORY, DIR, Mode::empty()).map_err(|e| at_registry(e.into()))?,
         );
+        if owner_directory.is_some() {
+            private_dir(&locked).map_err(at_registry)?;
+        }
         locked
             .try_lock()
             .map_err(|e| at_registry(io::Error::other(e)))?;
@@ -56,9 +72,14 @@ impl Registry {
         // Repeat all barriers on resume, including after an interrupted rename.
         locked.sync_all().map_err(at_registry)?;
         store.sync_all().map_err(|e| SegmentError::io(root, e))?;
-        parent
-            .sync_all()
-            .map_err(|e| SegmentError::io(root.join(".."), e))?;
+        if let Some(parent) = parent {
+            parent
+                .sync_all()
+                .map_err(|e| SegmentError::io(root.join(".."), e))?;
+        }
+        if owner_directory.is_some() {
+            check_layout(&store, durability).map_err(|e| SegmentError::io(root, e))?;
+        }
 
         let segments = File::from(
             openat(&store, "segments", DIR, Mode::empty())
@@ -76,6 +97,7 @@ impl Registry {
         };
         let registry = Self {
             store_path: root.to_owned(),
+            owner_directory,
             store,
             segments,
             wal,
@@ -93,7 +115,11 @@ impl Registry {
     fn verify_namespace(&self) -> io::Result<()> {
         // Other raw-store operations still use this configured path. Never
         // acknowledge their progress in a detached or substituted namespace.
-        same_object(&fstat(&self.store)?, &lstat(&self.store_path)?)?;
+        if let Some(owner) = &self.owner_directory {
+            owner.verify(&self.store)?;
+        } else {
+            same_object(&fstat(&self.store)?, &lstat(&self.store_path)?)?;
+        }
         verify(&self.store, DIRECTORY, &self.locked.dir)?;
         verify(&self.store, "segments", &self.segments)?;
         if let Some(wal) = &self.wal {
@@ -146,6 +172,9 @@ impl Registry {
     pub(super) fn verify_child(&self, name: &str, file: &File) -> io::Result<()> {
         self.verify_namespace()?;
         self.locked.verify_live()?;
+        if self.owner_directory.is_some() {
+            private_dir(file)?;
+        }
         verify(&self.store, name, file)
     }
 }

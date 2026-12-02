@@ -18,12 +18,20 @@ namespaces and writer identities. Hold an exclusive OS lock through recovery,
 operation and shutdown. On Linux, use the [validated directory descriptor][cap]
 with constrained, no-follow descendant opens. The replay bookmark, WAL, raw
 segments and [integrator checkpoint head](commits.md#local-minute-checkpoints)
-now use held directories under one writer lock. The raw store still opens
-from a trusted path. Binding that root to the engine capability and moving
-the remaining startup metadata off pathnames precede engine registration.
-Reject an absent capability, unsupported platform, duplicate
-writer or partial namespace. Only initialize a proved fresh namespace; never
-provision a replacement for lost state as part of ordinary startup.
+use held directories under one writer lock. `FirstCounter::create_in` and
+`resume_in` take the Linux `StateDirectory`, instance ID, incarnation, raw
+capacity and epoch. The child name is `metrics_integrator.<instance>`;
+the bookmark records that same instance ID and incarnation. IDs are 1-64
+ASCII letters, digits, hyphens or underscores. The directory descriptor
+remains authoritative after a rename. Changing the child name does not
+relabel its stored owner.
+
+Creation requires an absent child. Resume requires the original private
+namespace and never provisions a replacement. This owner-only journal
+rejects Quiver subscriber progress and registrations, including before
+recovery can trim a WAL or clean up stale staging. It requires working
+POSIX permissions rather than probing the filesystem by pathname.
+The standalone example retains its separate path-based open contract.
 
 ## Input admission and acknowledgement
 

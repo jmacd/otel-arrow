@@ -13,6 +13,7 @@ use tempfile::tempdir;
 
 fn open(root: &Path, create: bool, mode: DurabilityMode) -> Result<Arc<ReplayBookmark>> {
     let request = BookmarkOpen {
+        directory: None,
         create,
         name: "counter".into(),
         incarnation: 42,
@@ -28,6 +29,55 @@ fn segment(text: &str) -> OpenSegment {
     let mut segment = OpenSegment::new();
     let _ = segment.append(&bundle).expect("append checkpoint fixture");
     segment
+}
+
+/// Scenario: A borrowed parent is not private, a child name escapes it, or a child directory is replaced while a writer is running.
+/// Guarantees: Invalid names and parents fail before provisioning; live name substitution fences admission without writing to the replacement.
+#[tokio::test]
+async fn owner_directory_is_one_private_child() {
+    use crate::{QuiverConfig, QuiverEngine};
+    use std::os::{fd::AsFd, unix::fs::PermissionsExt};
+    let parent = tempdir().unwrap();
+    let fd = File::open(parent.path()).unwrap();
+    let builder =
+        || QuiverEngine::builder(QuiverConfig::default()).create_replay_bookmark("owner", 1);
+    for bad in ["", ".", "..", "../store", "a/b", "/absolute"] {
+        assert!(builder().with_owner_directory(fd.as_fd(), bad).is_err());
+    }
+    fd.set_permissions(fs::Permissions::from_mode(0o750))
+        .unwrap();
+    assert!(
+        builder()
+            .with_owner_directory(fd.as_fd(), "store")
+            .unwrap()
+            .build()
+            .await
+            .is_err()
+    );
+    let store = parent.path().join("store");
+    assert!(!store.exists());
+    fd.set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+    let engine = builder()
+        .with_owner_directory(fd.as_fd(), "store")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let moved = parent.path().join("moved");
+    fs::rename(&store, &moved).unwrap();
+    fs::create_dir(&store).unwrap();
+    let files = fs::read(moved.join(DIRECTORY).join("bookmark")).unwrap();
+    assert!(
+        engine
+            .create_replay_checkpoint("metrics", NonZeroU64::MAX)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(moved.join(DIRECTORY).join("bookmark")).unwrap(),
+        files
+    );
+    assert!(fs::read_dir(store).unwrap().next().is_none());
 }
 
 /// Scenario: A covered WAL rotation is renamed away, then a different regular file occupies its name.

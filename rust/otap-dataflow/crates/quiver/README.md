@@ -138,6 +138,16 @@ before crediting reclaimed bytes. If a released file is renamed away or
 replaced, a retry leaves the replacement alone and keeps the original
 charge. Ordinary stores retain their existing path-based cleanup behavior.
 
+For an owner-only journal, select create or resume, then call
+`with_owner_directory(parent_fd, child)`. The parent must already be a
+provisioned, effective-UID-owned 0700 directory. The store is exactly one
+child beneath that descriptor, even if the parent's pathname changes.
+The child and its subdirectories must also be private. Opening this profile
+rejects unexpected root entries (including delivery progress), linked
+artifacts, and group- or world-writable files. It does not enroll delivery
+subscribers or probe a diagnostic pathname. The ordinary path-based API
+continues to support subscribers.
+
 In bookmarked WAL mode the writer pins the `wal` directory, its active
 `quiver.wal` file, and the canonical `quiver.wal.N` rotations. The WAL files
 must be singly linked regular files. Allow an extra read descriptor per

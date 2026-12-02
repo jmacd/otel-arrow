@@ -22,6 +22,13 @@ mod atomic_head;
 mod checkpoint;
 pub use checkpoint::ReplayCheckpoint;
 #[cfg(unix)]
+mod owner_directory;
+#[cfg(unix)]
+pub(crate) use owner_directory::OwnerDirectory;
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub(crate) enum OwnerDirectory {}
+#[cfg(unix)]
 mod registry;
 #[cfg(unix)]
 mod segments;
@@ -40,7 +47,13 @@ struct Registry;
 
 #[cfg(not(unix))]
 impl Registry {
-    fn open(_: &Path, _: bool, _: DurabilityMode, _: u16) -> Result<(Self, Option<File>)> {
+    fn open(
+        _: &Path,
+        _: bool,
+        _: DurabilityMode,
+        _: u16,
+        _: Option<OwnerDirectory>,
+    ) -> Result<(Self, Option<File>)> {
         Err(QuiverError::invalid_config(
             "replay bookmarks require Unix directory fsync",
         ))
@@ -61,6 +74,7 @@ const FIXED: usize = 8 + 16 + 8 + 8 + 4;
 
 #[derive(Debug)]
 pub(crate) struct BookmarkOpen {
+    pub(crate) directory: Option<OwnerDirectory>,
     pub(crate) create: bool,
     pub(crate) name: String,
     pub(crate) incarnation: u128,
@@ -87,6 +101,7 @@ pub(crate) struct ReplayBookmark {
     // Diagnostics only; the registry handle owns all bookmark I/O.
     directory: PathBuf,
     registry: Registry,
+    pub(crate) owner_only: bool,
     name: String,
     incarnation: u128,
     updates: Arc<Mutex<()>>,
@@ -151,11 +166,18 @@ impl ReplayBookmark {
                 "invalid replay bookmark name (use 1-64 ASCII letters, digits, hyphens or underscores)",
             ));
         }
-        let (registry, existing) =
-            Registry::open(root, request.create, durability, request.max_rotated_files)?;
+        let owner_only = request.directory.is_some();
+        let (registry, existing) = Registry::open(
+            root,
+            request.create,
+            durability,
+            request.max_rotated_files,
+            request.directory,
+        )?;
         let bookmark = Self {
             directory,
             registry,
+            owner_only,
             name: request.name,
             incarnation: request.incarnation,
             updates: Arc::new(Mutex::new(())),

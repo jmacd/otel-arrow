@@ -155,6 +155,7 @@ impl RegistryConfig {
 /// subscriber has its own lock for state updates.
 pub struct SubscriberRegistry<P: SegmentProvider> {
     config: RegistryConfig,
+    owner_only: bool,
     /// Per-subscriber state, keyed by subscriber ID.
     /// Each subscriber has its own RwLock to allow concurrent access.
     subscribers: RwLock<HashMap<SubscriberId, Arc<RwLock<SubscriberState>>>>,
@@ -265,16 +266,37 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
             }
         }
 
-        let registry = Arc::new(Self {
+        Ok(Self::from_loaded(
             config,
+            segment_provider,
+            subscribers,
+            highest_progress_segment,
+            false,
+        ))
+    }
+
+    /// The caller has checked the actual store for incompatible progress under
+    /// its writer lock. This empty registry does no path-based I/O.
+    pub(crate) fn owner_only(config: RegistryConfig, segment_provider: Arc<P>) -> Arc<Self> {
+        Self::from_loaded(config, segment_provider, HashMap::new(), None, true)
+    }
+
+    fn from_loaded(
+        config: RegistryConfig,
+        segment_provider: Arc<P>,
+        subscribers: HashMap<SubscriberId, Arc<RwLock<SubscriberState>>>,
+        highest_progress_segment: Option<SegmentSeq>,
+        owner_only: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            owner_only,
             subscribers: RwLock::new(subscribers),
             dirty_subscribers: Mutex::new(HashSet::new()),
             segment_provider,
             bundle_available: Arc::new(Notify::new()),
             highest_progress_segment,
-        });
-
-        Ok(registry)
+        })
     }
 
     /// Returns the highest segment sequence referenced by any progress file
@@ -303,6 +325,9 @@ impl<P: SegmentProvider> SubscriberRegistry<P> {
     ///
     /// Returns an error if the subscriber ID is invalid.
     pub fn register(&self, id: SubscriberId) -> Result<()> {
+        if self.owner_only {
+            return Err(SubscriberError::OwnerOnly);
+        }
         let mut subscribers = self.subscribers.write();
 
         if subscribers.contains_key(&id) {

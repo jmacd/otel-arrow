@@ -101,6 +101,86 @@ fn cutoff() -> LocalInput {
     }
 }
 
+/// Scenario: A Linux state root is renamed and its old pathname replaced before the integrator publishes and reopens.
+/// Guarantees: Only the held root is used; resume never provisions missing state, and the original instance retains its exclusive lock, identity and sealed value.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn state_root_survives_rename_and_selects_only_the_named_instance() {
+    use std::os::unix::fs::PermissionsExt;
+    let trusted = std::env::var_os("OTAP_STATE_DIR_TEST_PARENT")
+        .or_else(|| std::env::var_os("HOME"))
+        .unwrap();
+    let parent = tempfile::tempdir_in(trusted).unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = parent.path().join("state");
+    let held = parent.path().join("held");
+    let root = StateDirectory::provision(&path).unwrap();
+    fs::rename(&path, &held).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(
+        FirstCounter::resume_in(&root, "edge", INCARNATION, CAP, MINUTE)
+            .await
+            .is_err()
+    );
+    assert!(!held.join("metrics_integrator.edge").exists());
+    let mut counter = FirstCounter::create_in(&root, "edge", INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert!(
+        FirstCounter::resume_in(&root, "edge", INCARNATION, CAP, MINUTE)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        counter.journal.engine.register_subscriber(
+            otel_arrow_dfe_quiver::SubscriberId::new("not-a-follower").unwrap()
+        ),
+        Err(otel_arrow_dfe_quiver::SubscriberError::OwnerOnly)
+    ));
+    let _ = counter
+        .admit(vec![LocalInput::Metrics(fixture())])
+        .await
+        .unwrap();
+    let _ = counter.on_wakeup(2 * MINUTE).await.unwrap().unwrap();
+    drop(counter);
+    let ns = held.join("metrics_integrator.edge");
+    let alias = held.join("metrics_integrator.another");
+    fs::rename(&ns, &alias).unwrap();
+    assert!(
+        FirstCounter::resume_in(&root, "another", INCARNATION, CAP, MINUTE)
+            .await
+            .is_err()
+    );
+    fs::rename(&alias, &ns).unwrap();
+    let stale = ns.join(DIRECTORY).join(STAGING);
+    fs::write(&stale, b"preserve until validation").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+    let progress = ns.join("quiver.sub.delivery");
+    fs::write(&progress, b"foreign progress").unwrap();
+    assert!(
+        FirstCounter::resume_in(&root, "edge", INCARNATION, CAP, MINUTE)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&stale).unwrap(), b"preserve until validation");
+    fs::remove_file(progress).unwrap();
+    let counter = FirstCounter::resume_in(&root, "edge", INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        counter
+            .checkpoint()
+            .unwrap()
+            .unwrap()
+            .point("api", CounterTemporality::Cumulative)
+            .unwrap()
+            .value,
+        7
+    );
+    assert!(!stale.exists());
+    assert!(fs::read_dir(path).unwrap().next().is_none());
+}
+
 /// Scenario: A reader selects the first commit, the writer advances and restarts, then publishes an idle third minute.
 /// Guarantees: Owned native snapshots outlive the writer; replay returns the same as-of data, and an empty seal, a future commit, a foreign token and expired history remain distinct.
 #[tokio::test]

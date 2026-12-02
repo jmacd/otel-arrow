@@ -15,6 +15,9 @@ pub type Result<T> = std::result::Result<T, SubscriberError>;
 /// Errors that can occur during subscriber operations.
 #[derive(Debug, thiserror::Error)]
 pub enum SubscriberError {
+    /// The raw journal uses its owner's replay bookmark, not delivery cursors.
+    #[error("delivery subscribers are not supported in an owner-only replay store")]
+    OwnerOnly,
     /// Invalid subscriber ID.
     #[error("invalid subscriber ID: {source}")]
     InvalidId {

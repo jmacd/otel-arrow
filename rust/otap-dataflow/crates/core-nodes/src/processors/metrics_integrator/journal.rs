@@ -6,6 +6,7 @@ use std::ops::ControlFlow;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentSeq, SegmentWriter};
 use otel_arrow_dfe_quiver::{
     BundleIndex, BundleRef, DiskBudget, DurabilityMode, QuiverConfig, QuiverEngine,
@@ -18,10 +19,33 @@ const OWNER: &str = "metrics_integrator";
 // The v1 cutoff has only the fixed-width header table; the cap includes WAL framing.
 const CUTOFF_FRAME_BYTES: NonZeroU64 = NonZeroU64::new(4096).expect("positive frame limit");
 
+pub(super) enum JournalLocation<'a> {
+    Standalone(QuiverConfig),
+    Instance(&'a StateDirectory, &'a str),
+}
+
 async fn storage(
-    config: QuiverConfig,
+    location: JournalLocation<'_>,
     raw_capacity: u64,
+    incarnation: u128,
+    create: bool,
 ) -> Result<QuiverEngineBuilder, JournalError> {
+    let (config, owner, root) = match location {
+        JournalLocation::Standalone(config) => (config, OWNER, None),
+        JournalLocation::Instance(root, instance) => {
+            if instance.is_empty()
+                || instance.len() > 64
+                || !instance
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(JournalError::Invalid(
+                    "expected a 1-64 byte ASCII instance ID (letters, digits, hyphens or underscores)",
+                ));
+            }
+            (QuiverConfig::default(), instance, Some(root))
+        }
+    };
     if config.durability != DurabilityMode::Wal {
         return Err(JournalError::Invalid(
             "the input journal requires WAL durability",
@@ -51,9 +75,30 @@ async fn storage(
         Ok(())
     })
     .await??;
-    Ok(QuiverEngine::builder(config)
+    let builder = QuiverEngine::builder(config)
         .with_budget(Arc::new(budget))
-        .with_control_reserve(CUTOFF_FRAME_BYTES))
+        .with_control_reserve(CUTOFF_FRAME_BYTES);
+    let builder = if create {
+        builder.create_replay_bookmark(owner, incarnation)
+    } else {
+        builder.resume_replay_bookmark(owner, incarnation)
+    };
+    if let Some(root) = root {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsFd;
+            return Ok(builder
+                .with_owner_directory(root.as_fd(), &format!("metrics_integrator.{owner}"))?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root;
+            return Err(JournalError::Invalid(
+                "engine-backed counter storage requires Linux",
+            ));
+        }
+    }
+    Ok(builder)
 }
 
 fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalError> {
@@ -124,9 +169,21 @@ impl InputJournal {
         incarnation: u128,
         raw_capacity: u64,
     ) -> Result<Self, JournalError> {
-        let engine = storage(config, raw_capacity)
+        Self::create_at(
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+        )
+        .await
+    }
+
+    pub(super) async fn create_at(
+        location: JournalLocation<'_>,
+        incarnation: u128,
+        raw_capacity: u64,
+    ) -> Result<Self, JournalError> {
+        let engine = storage(location, raw_capacity, incarnation, true)
             .await?
-            .create_replay_bookmark(OWNER, incarnation)
             .build()
             .await?;
         Ok(Self {
@@ -143,24 +200,26 @@ impl InputJournal {
         incarnation: u128,
         raw_capacity: u64,
     ) -> Result<Self, JournalError> {
-        Self::resume_with_checkpoint(config, incarnation, raw_capacity, |_| {
-            Ok((RecoveryStart::GENESIS, ()))
-        })
+        Self::resume_with_checkpoint(
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            |_| Ok((RecoveryStart::GENESIS, ())),
+        )
         .await
         .map(|(journal, ())| journal)
     }
 
     pub(super) async fn resume_with_checkpoint<T: Send + 'static>(
-        config: QuiverConfig,
+        location: JournalLocation<'_>,
         incarnation: u128,
         raw_capacity: u64,
         load: impl FnOnce(ReplayRecovery<'_>) -> Result<(RecoveryStart, T), JournalError>
         + Send
         + 'static,
     ) -> Result<(Self, T), JournalError> {
-        let (engine, (start, state)) = storage(config, raw_capacity)
+        let (engine, (start, state)) = storage(location, raw_capacity, incarnation, false)
             .await?
-            .resume_replay_bookmark(OWNER, incarnation)
             .build_with_replay_owner(move |recovery| {
                 let pinned = recovery.segments();
                 let (start, state) = load(recovery)?;
@@ -377,13 +436,17 @@ mod tests {
     async fn refuses_interior_gap() {
         let parent = tempfile::tempdir().expect("parent");
         let config = config(parent.path());
-        let engine = storage(config.clone(), CAP)
-            .await
-            .unwrap()
-            .create_replay_bookmark(OWNER, INCARNATION)
-            .build()
-            .await
-            .unwrap();
+        let engine = storage(
+            JournalLocation::Standalone(config.clone()),
+            CAP,
+            INCARNATION,
+            true,
+        )
+        .await
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
         let first = InputOrdinal::FIRST;
         let second = first.next().unwrap();
         let third = second.next().unwrap();
