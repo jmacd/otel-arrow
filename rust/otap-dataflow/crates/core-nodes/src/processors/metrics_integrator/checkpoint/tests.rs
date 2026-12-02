@@ -184,6 +184,111 @@ async fn reads_native_snapshots_by_incarnation_and_commit() {
     );
 }
 
+/// Scenario: A protobuf GET spans another publication, a second GET competes for its lease, and encoding is attempted with an undersized response budget.
+/// Guarantees: Each success decodes to one commit, concurrent reads backpressure until the last body clone drops, and failed encoding releases the lease without a partial body.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn http_pull_serves_one_codec_encoded_commit() {
+    use crate::exporters::http_pull::SnapshotRoute;
+    use http::{Request, StatusCode, header};
+    use otel_arrow_dfe_otap::http::otlp::PROTOBUF_CONTENT_TYPE;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::{
+        collector::metrics::v1::ExportMetricsServiceRequest,
+        common::v1::any_value,
+        metrics::v1::{metric, number_data_point},
+    };
+    use otel_arrow_dfe_pdata_codec::{CodecService, PdataEncoding};
+    use prost::Message;
+    use std::num::{NonZeroU16, NonZeroUsize};
+
+    let parent = tempfile::tempdir().unwrap();
+    let mut counter = FirstCounter::create(config(parent.path()), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let reader = counter.bind_reader(NonZeroU16::MIN).unwrap();
+    let service = CodecService::new().unwrap();
+    let path = "/snapshot/metrics";
+    let bind = |limit| {
+        SnapshotRoute::bind(
+            path,
+            reader.clone().http_source(CounterTemporality::Cumulative),
+            service.clone(),
+            &[(PROTOBUF_CONTENT_TYPE, PdataEncoding::OTLP)],
+            limit,
+        )
+        .unwrap()
+    };
+    let route = bind(NonZeroUsize::new(4096).unwrap());
+    let get = Request::get(path)
+        .header(header::ACCEPT, PROTOBUF_CONTENT_TYPE)
+        .body(())
+        .unwrap();
+    assert_eq!(
+        route.respond(&get).unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let _ = counter
+        .admit(vec![LocalInput::Metrics(fixture())])
+        .await
+        .unwrap();
+    let _ = counter.on_wakeup(2 * MINUTE).await.unwrap();
+    let first = route.respond(&get).unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::CONTENT_TYPE], PROTOBUF_CONTENT_TYPE);
+    let slow = first.body().clone();
+    drop(first);
+    let _ = counter.on_wakeup(3 * MINUTE).await.unwrap();
+    assert_eq!(
+        route.respond(&get).unwrap_err().response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let read = |bytes| {
+        let request = ExportMetricsServiceRequest::decode(bytes).unwrap();
+        let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(metric::Data::Sum(sum)) = &metric.data else {
+            panic!("expected cumulative requests")
+        };
+        let api = sum.data_points.iter().find(|p| p.attributes.iter().any(|a| a.key == "service" &&
+            matches!(a.value.as_ref().and_then(|v| v.value.as_ref()), Some(any_value::Value::StringValue(v)) if v == "api"))).unwrap();
+        (api.start_time_unix_nano, api.time_unix_nano, api.value)
+    };
+    assert_eq!(
+        read(slow),
+        (MINUTE, 2 * MINUTE, Some(number_data_point::Value::AsInt(7)))
+    );
+    let tiny = bind(NonZeroUsize::MIN);
+    let failure = tiny.respond(&get).unwrap_err().response();
+    assert_eq!(failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(failure.body().is_empty());
+    assert_eq!(
+        read(route.respond(&get).unwrap().into_body()),
+        (MINUTE, 3 * MINUTE, Some(number_data_point::Value::AsInt(9)))
+    );
+    let _ = counter.on_wakeup(4 * MINUTE).await.unwrap();
+    let delta = SnapshotRoute::bind(
+        path,
+        reader.clone().http_source(CounterTemporality::Delta),
+        service.clone(),
+        &[(PROTOBUF_CONTENT_TYPE, PdataEncoding::OTLP)],
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let idle = delta.respond(&get).unwrap();
+    assert_eq!(idle.status(), StatusCode::OK);
+    assert!(
+        ExportMetricsServiceRequest::decode(idle.into_body())
+            .unwrap()
+            .resource_metrics
+            .is_empty()
+    );
+    drop(counter);
+    assert_eq!(
+        route.respond(&get).unwrap_err().response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
 /// Scenario: Two routes bind one reader slot; a cancelled read frees it and an as-of read of commit one spans eviction and a writer restart.
 /// Guarantees: Handles share admission, an outstanding lease keeps exactly its original projection after history eviction, and closed handles cannot serve the reopened writer.
 #[tokio::test]

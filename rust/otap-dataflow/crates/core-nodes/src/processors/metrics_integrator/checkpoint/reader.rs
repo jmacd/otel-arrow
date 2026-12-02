@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::exporters::http_pull::{SnapshotHttpError, SnapshotSource};
+use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
+
 use super::{
     CounterCheckpoint, CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History,
     JournalError, snapshot,
@@ -68,6 +72,18 @@ impl Drop for ReadSlot {
 }
 
 impl CounterReader {
+    /// Bind one output temporality for an HTTP pull route.
+    #[must_use]
+    pub fn http_source(
+        self,
+        temporality: CounterTemporality,
+    ) -> impl SnapshotSource<Lease = CounterReadLease> {
+        CounterSource {
+            reader: self,
+            temporality,
+        }
+    }
+
     /// Pin latest or a retained token. Missing/future commits return `None`;
     /// a full reader returns `ReadLimit` immediately rather than queuing.
     pub fn try_pin(
@@ -101,6 +117,33 @@ impl CounterReader {
 /// The sole publishing capability. Closing the writer revokes all handles
 /// and drops the catalog; previously granted leases retain only their cut.
 pub(super) struct ReaderBinding(CounterReader);
+
+struct CounterSource {
+    reader: CounterReader,
+    temporality: CounterTemporality,
+}
+
+impl SnapshotSource for CounterSource {
+    type Lease = CounterReadLease;
+
+    fn signal(&self) -> SignalType {
+        SignalType::Metrics
+    }
+
+    fn latest(&self) -> Result<Option<(OtapArrowRecords, Self::Lease)>, SnapshotHttpError> {
+        let lease = self
+            .reader
+            .try_pin(None)
+            .map_err(|e| SnapshotHttpError::Unavailable(Box::new(e)))?;
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let snapshot = lease
+            .snapshot(self.temporality)
+            .map_err(|e| SnapshotHttpError::Projection(Box::new(e)))?;
+        Ok(Some((snapshot.metrics.into(), lease)))
+    }
+}
 
 impl ReaderBinding {
     fn new(incarnation: u128, limit: NonZeroU16, history: &History) -> Self {

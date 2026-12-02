@@ -45,6 +45,34 @@ reader at startup. Other snapshot sources can supply the same semantics.
    cancellation or timeout. A GET never flushes the receiver, advances the
    seal or a follower cursor, or starts a new output epoch.
 
+## Embedded response handler
+
+[`SnapshotRoute`][route] binds one exact path to a `SnapshotSource` and the
+pipeline's `CodecService`. Supply 1 to 16 ordered `(media type, encoding)`
+offers and a nonzero response-byte limit. For the embedded counter, use
+`reader.http_source(temporality)`; for `/snapshot/metrics` offer
+`application/x-protobuf` with `PdataEncoding::OTLP`. The first offer is the
+default. Codec resolution and signal checks happen at bind time.
+
+`respond(&request)` negotiates before asking for the latest snapshot. It
+accepts up to 32 ASCII media ranges across at most 8 KiB of `Accept` fields,
+with up to 16 parameters per range. Malformed fields return `400`; excess
+header bytes or ranges return `431`. An unsupported representation returns
+`406`, and a non-GET on the route returns `405` with `Allow: GET`. This slice
+serves latest only and rejects query parameters.
+
+Before the first commit the response is `204`. A published empty snapshot
+is `200` with the selected codec's complete empty representation. Responses
+carry `Vary: Accept` and `Cache-Control: no-store`. The encoded body owns
+the lease until its last byte-buffer reference drops; another publication
+cannot change its contents. Source and encoder errors retain their causes
+for server diagnostics. `error.response()` produces a body-free `503` for
+an unavailable source or busy codec, or `500` for encoding, size or other
+internal failures. No partial payload is returned. The handler itself opens
+no socket; the embedding server must enforce request/transport deadlines.
+
+[route]: ../../crates/core-nodes/src/exporters/http_pull/mod.rs
+
 ## Two routes for the same metrics
 
 The first example uses a cumulative reader and two representations of its

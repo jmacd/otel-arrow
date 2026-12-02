@@ -7,6 +7,9 @@ pub mod noop_exporter;
 /// Console exporter.
 pub mod console_exporter;
 
+/// Embedded HTTP pull routes for read-only pipeline snapshots.
+pub mod http_pull;
+
 /// OTLP JSON file exporter.
 #[cfg(feature = "file")]
 pub mod file_exporter;
