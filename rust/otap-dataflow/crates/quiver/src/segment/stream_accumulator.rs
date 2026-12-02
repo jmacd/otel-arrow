@@ -62,6 +62,7 @@ use crate::record_bundle::{SchemaFingerprint, SlotId};
 /// This is an in-memory buffer that collects batches during segment
 /// accumulation. On finalization, it produces Arrow IPC file bytes
 /// suitable for memory-mapped reads.
+#[derive(Clone)]
 pub struct StreamAccumulator {
     /// Unique identifier for this stream within the segment.
     stream_id: StreamId,
@@ -238,15 +239,21 @@ impl StreamAccumulator {
     /// Returns [`SegmentError::AccumulatorFinalized`] if already finalized.
     /// Returns [`SegmentError::Arrow`] if IPC serialization fails.
     pub fn write_to<W: std::io::Write>(
-        mut self,
+        self,
+        writer: &mut W,
+        byte_offset: u64,
+    ) -> Result<StreamMetadata, SegmentError> {
+        self.write_ref(writer, byte_offset)
+    }
+
+    pub(super) fn write_ref<W: std::io::Write>(
+        &self,
         writer: &mut W,
         byte_offset: u64,
     ) -> Result<StreamMetadata, SegmentError> {
         if self.finalized {
             return Err(SegmentError::AccumulatorFinalized);
         }
-        self.finalized = true;
-
         let chunk_count = self.chunk_count();
         let row_count = self.row_count;
 

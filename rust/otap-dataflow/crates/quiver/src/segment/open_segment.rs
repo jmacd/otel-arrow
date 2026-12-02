@@ -37,6 +37,7 @@ use crate::record_bundle::{RecordBundle, SlotId};
 ///
 /// Routes incoming `RecordBundle` payloads to per-stream accumulators and
 /// tracks the batch manifest for later reconstruction.
+#[derive(Clone)]
 pub struct OpenSegment {
     /// Maps `(slot_id, schema_fingerprint)` to the stream accumulator.
     streams: HashMap<StreamKey, StreamAccumulator>,
@@ -48,6 +49,8 @@ pub struct OpenSegment {
     finalized: bool,
     /// Timestamp when the first bundle was appended (None if empty).
     opened_at: Option<Instant>,
+    /// Physical encoding budget verified before reserved WAL admission.
+    pub(crate) certified_bytes: Option<u64>,
 }
 
 impl OpenSegment {
@@ -60,6 +63,7 @@ impl OpenSegment {
             manifest: Vec::new(),
             finalized: false,
             opened_at: None,
+            certified_bytes: None,
         }
     }
 
@@ -185,6 +189,7 @@ impl OpenSegment {
     /// Returns [`SegmentError::InvalidFormat`] if adding this bundle would
     /// exceed segment limits.
     pub fn append<B: RecordBundle>(&mut self, bundle: &B) -> Result<ManifestEntry, SegmentError> {
+        self.certified_bytes = None;
         if self.finalized {
             return Err(SegmentError::AccumulatorFinalized);
         }
@@ -291,6 +296,7 @@ impl OpenSegment {
         if self.finalized {
             return Err(SegmentError::AccumulatorFinalized);
         }
+
         if self.manifest.is_empty() {
             return Err(SegmentError::EmptySegment);
         }
@@ -302,6 +308,16 @@ impl OpenSegment {
 
         let accumulators = stream_entries.into_iter().map(|(_, acc)| acc).collect();
         Ok((accumulators, self.manifest))
+    }
+
+    pub(super) fn sorted_streams(&self) -> Vec<&StreamAccumulator> {
+        let mut streams: Vec<_> = self.streams.values().collect();
+        streams.sort_unstable_by_key(|s| s.stream_id().raw());
+        streams
+    }
+
+    pub(super) fn entries(&self) -> &[ManifestEntry] {
+        &self.manifest
     }
 
     /// Returns an iterator over the manifest entries.

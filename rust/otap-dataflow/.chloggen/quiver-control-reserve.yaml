@@ -18,4 +18,4 @@ issues: [1951, 4137]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Set with_control_reserve on creation and resume, and submit a standalone control with ingest_control. Ordinary groups, including singleton data records, must fit without using the reserve.
+subtext: Set with_control_reserve on creation and resume, and submit a standalone control with ingest_control. Ordinary groups must fit without using the reserve. Direct segment writers can check the encoded file against a byte budget before writing it.

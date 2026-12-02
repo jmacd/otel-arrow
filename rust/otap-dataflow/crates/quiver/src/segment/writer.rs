@@ -69,8 +69,9 @@
 //!
 //! [`OpenSegment`]: super::OpenSegment
 
+use std::borrow::Borrow;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -194,6 +195,7 @@ impl SegmentWriter {
         segment: super::OpenSegment,
         create_new: bool,
     ) -> Result<(u64, u32), SegmentError> {
+        let limit = segment.certified_bytes;
         let (accumulators, manifest) = segment.into_parts()?;
         let file = if create_new {
             File::create_new(path)
@@ -202,7 +204,12 @@ impl SegmentWriter {
         }
         .map_err(|e| SegmentError::io(path, e))?;
         let mut writer = BufWriter::new(file);
-        let result = Self::write_streaming(&mut writer, accumulators, manifest, path)?;
+        let result = if let Some(limit) = limit {
+            let mut capped = CappedWriter::new(&mut writer, limit);
+            Self::write_streaming(&mut capped, accumulators, &manifest, path)?
+        } else {
+            Self::write_streaming(&mut writer, accumulators, &manifest, path)?
+        };
         let file = writer
             .into_inner()
             .map_err(|e| SegmentError::io(path, e.into_error()))?;
@@ -253,9 +260,68 @@ impl SegmentWriter {
     fn write_streaming<W: Write>(
         writer: &mut W,
         accumulators: Vec<super::StreamAccumulator>,
-        manifest: Vec<ManifestEntry>,
+        manifest: &[ManifestEntry],
         path: &Path,
     ) -> Result<(u64, u32), SegmentError> {
+        let mut hasher = Hasher::new();
+        let body = Self::write_contents(
+            &mut HashingWriter::new(writer, &mut hasher),
+            accumulators.into_iter(),
+            manifest,
+            path,
+            false,
+        )?;
+        let crc = hasher.finalize();
+        writer
+            .write_all(&crc.to_le_bytes())
+            .map_err(|e| SegmentError::io(path, e))?;
+        writer.flush().map_err(|e| SegmentError::io(path, e))?;
+        Ok((body + 4, crc))
+    }
+
+    /// Certify the complete physical layout without a file or a copy of the
+    /// segment image. Include both optional count columns, even when only a
+    /// recovery callback will supply them. Appending invalidates the proof.
+    pub fn certify_size(
+        segment: &mut super::OpenSegment,
+        limit: u64,
+    ) -> Result<bool, SegmentError> {
+        if segment.is_empty() {
+            return Err(SegmentError::EmptySegment);
+        }
+        if let Some(bytes) = segment.certified_bytes {
+            return Ok(bytes <= limit);
+        }
+        let mut sink = CappedWriter::new(io::sink(), limit);
+        let result = Self::write_contents(
+            &mut sink,
+            segment.sorted_streams().into_iter(),
+            segment.entries(),
+            Path::new("segment preflight"),
+            true,
+        );
+        if sink.exceeded {
+            return Ok(false);
+        }
+        let bytes = result?
+            .checked_add(4)
+            .ok_or_else(|| SegmentError::InvalidFormat {
+                message: "segment size overflow".into(),
+            })?;
+        if bytes > limit {
+            return Ok(false);
+        }
+        segment.certified_bytes = Some(bytes);
+        Ok(true)
+    }
+
+    fn write_contents<W: Write, A: Borrow<super::StreamAccumulator>>(
+        writer: &mut W,
+        accumulators: impl ExactSizeIterator<Item = A>,
+        manifest: &[ManifestEntry],
+        path: &Path,
+        sizing: bool,
+    ) -> Result<u64, SegmentError> {
         // Validate limits before writing to prevent creating unreadable segments
         if accumulators.len() > MAX_STREAMS_PER_SEGMENT {
             return Err(SegmentError::InvalidFormat {
@@ -276,7 +342,6 @@ impl SegmentWriter {
             });
         }
 
-        let mut hasher = Hasher::new();
         let mut offset: u64 = 0;
 
         // ---------------------------------------------------------------------
@@ -292,13 +357,10 @@ impl SegmentWriter {
                 writer
                     .write_all(&pad_bytes)
                     .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-                hasher.update(&pad_bytes);
                 offset += padding;
             }
 
-            // Write stream directly to output, wrapped in a hashing writer
-            let mut hashing_writer = HashingWriter::new(writer, &mut hasher);
-            let metadata = accumulator.write_to(&mut hashing_writer, offset)?;
+            let metadata = accumulator.borrow().write_ref(writer, offset)?;
 
             offset += metadata.byte_length;
             stream_metadata_list.push(metadata);
@@ -312,7 +374,6 @@ impl SegmentWriter {
         writer
             .write_all(&directory_bytes)
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        hasher.update(&directory_bytes);
         offset += directory_bytes.len() as u64;
         let directory_length = directory_bytes.len() as u32;
 
@@ -320,11 +381,10 @@ impl SegmentWriter {
         // 3. Write batch manifest (as Arrow IPC)
         // ---------------------------------------------------------------------
         let manifest_offset = offset;
-        let manifest_bytes = Self::encode_manifest(&manifest)?;
+        let manifest_bytes = Self::encode_manifest(manifest, sizing)?;
         writer
             .write_all(&manifest_bytes)
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        hasher.update(&manifest_bytes);
         offset += manifest_bytes.len() as u64;
         let manifest_length = manifest_bytes.len() as u32;
 
@@ -345,7 +405,6 @@ impl SegmentWriter {
         writer
             .write_all(&footer_bytes)
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        hasher.update(&footer_bytes);
         offset += footer_bytes.len() as u64;
 
         // ---------------------------------------------------------------------
@@ -356,22 +415,10 @@ impl SegmentWriter {
         };
 
         let trailer_bytes = trailer.encode();
-        hasher.update(&trailer_bytes[..TRAILER_SIZE - 4]);
-        let crc = hasher.finalize();
-
         writer
             .write_all(&trailer_bytes[..TRAILER_SIZE - 4])
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        writer
-            .write_all(&crc.to_le_bytes())
-            .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-        offset += TRAILER_SIZE as u64;
-
-        writer
-            .flush()
-            .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
-
-        Ok((offset, crc))
+        Ok(offset + TRAILER_SIZE as u64 - 4)
     }
 
     /// Encodes the stream directory as Arrow IPC.
@@ -452,7 +499,7 @@ impl SegmentWriter {
     /// The `expect()` calls in this function cannot panic because the field
     /// builders are created with the exact same types in the same order as
     /// the indices used to access them.
-    fn encode_manifest(entries: &[ManifestEntry]) -> Result<Vec<u8>, SegmentError> {
+    fn encode_manifest(entries: &[ManifestEntry], sizing: bool) -> Result<Vec<u8>, SegmentError> {
         // Define the inner struct type for slot references.
         // Uses ArrowPrimitive::arrow_data_type() to ensure the Arrow schema stays
         // synchronized with the Rust primitive types.
@@ -462,12 +509,14 @@ impl SegmentWriter {
             Field::new("chunk_index", ChunkIndex::arrow_data_type(), false),
         ]);
 
-        let has_item_counts = entries
-            .iter()
-            .all(|entry| entry.exact_item_count().is_some());
-        let has_any_byte_counts = entries
-            .iter()
-            .any(|entry| entry.exact_byte_count().is_some());
+        let has_item_counts = sizing
+            || entries
+                .iter()
+                .all(|entry| entry.exact_item_count().is_some());
+        let has_any_byte_counts = sizing
+            || entries
+                .iter()
+                .any(|entry| entry.exact_byte_count().is_some());
         let mut fields = vec![Field::new("bundle_index", DataType::UInt32, false)];
         if has_item_counts {
             fields.push(Field::new("item_count", DataType::UInt64, false));
@@ -501,11 +550,18 @@ impl SegmentWriter {
 
         for entry in entries {
             bundle_index_builder.append_value(entry.bundle_index);
-            if let Some(item_count) = entry.exact_item_count() {
-                item_count_builder.append_value(item_count);
+            if has_item_counts {
+                item_count_builder.append_value(entry.item_count());
             }
             if let Some(byte_count_builder) = &mut byte_count_builder {
-                byte_count_builder.append_option(entry.exact_byte_count());
+                // Include validity storage as well as the fixed-width values.
+                byte_count_builder.append_option(if sizing && entry.bundle_index == 0 {
+                    None
+                } else if sizing {
+                    Some(0)
+                } else {
+                    entry.exact_byte_count()
+                });
             }
 
             // Get the struct builder from the list builder
@@ -572,6 +628,41 @@ fn encode_as_ipc(batch: &RecordBatch) -> Result<Vec<u8>, SegmentError> {
 // Helper Types
 // -----------------------------------------------------------------------------
 
+struct CappedWriter<W> {
+    inner: W,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<W> CappedWriter<W> {
+    const fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<W: Write> Write for CappedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "encoded segment exceeds its byte budget",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A writer wrapper that updates a CRC32 hasher as data is written.
 struct HashingWriter<'a, W> {
     inner: &'a mut W,
@@ -585,13 +676,13 @@ impl<'a, W> HashingWriter<'a, W> {
 }
 
 impl<W: Write> Write for HashingWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
         Ok(n)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
@@ -624,6 +715,41 @@ mod tests {
         // Empty segment should fail
         let result = writer.write_segment(&path, open_segment).await;
         assert!(matches!(result, Err(SegmentError::EmptySegment)));
+    }
+
+    /// Scenario: A two-stream segment has both known and unknown logical byte counts and must fit an exact file budget.
+    /// Guarantees: Preflight includes the directory, optional columns and final CRC; an append requires a new certificate.
+    #[tokio::test]
+    async fn certify_complete_segment_before_writing() {
+        use crate::segment::test_utils::{TestBundle, slot_descriptors};
+        use crate::segment::{OpenSegment, SegmentReader};
+        let dir = tempdir().unwrap();
+        let batch = make_batch(&test_schema(), &[1], &["a"]);
+        let a = TestBundle::new(slot_descriptors()).with_payload(
+            SlotId::new(0),
+            [1; 32],
+            batch.clone(),
+        );
+        let b = TestBundle::new(slot_descriptors())
+            .with_payload(SlotId::new(1), [2; 32], batch)
+            .with_byte_count(42);
+        let mut open = OpenSegment::new();
+        let _ = open.append(&a).unwrap();
+        let _ = open.append(&b).unwrap();
+        let writer = SegmentWriter::new(SegmentSeq::new(0), false);
+        let (size, _) = writer
+            .write_segment(dir.path().join("reference"), open.clone())
+            .await
+            .unwrap();
+        assert!(size > open.estimated_size_bytes() as u64);
+        assert!(!SegmentWriter::certify_size(&mut open, size - 1).unwrap());
+        assert!(SegmentWriter::certify_size(&mut open, size).unwrap());
+        let path = dir.path().join("certified");
+        let (written, _) = writer.write_segment(&path, open.clone()).await.unwrap();
+        assert_eq!(written, size);
+        assert_eq!(SegmentReader::open(path).unwrap().bundle_count(), 2);
+        let _ = open.append(&a).unwrap();
+        assert!(!SegmentWriter::certify_size(&mut open, size).unwrap());
     }
 
     #[tokio::test]
@@ -921,7 +1047,7 @@ mod tests {
 
         let entries = vec![entry0, entry1];
 
-        let ipc_bytes = SegmentWriter::encode_manifest(&entries).unwrap();
+        let ipc_bytes = SegmentWriter::encode_manifest(&entries, false).unwrap();
 
         // Should produce non-empty IPC
         assert!(!ipc_bytes.is_empty());
@@ -945,7 +1071,7 @@ mod tests {
             ManifestEntry::new_with_item_count(1, None),
         ];
 
-        let ipc_bytes = SegmentWriter::encode_manifest(&entries).unwrap();
+        let ipc_bytes = SegmentWriter::encode_manifest(&entries, false).unwrap();
 
         use arrow_ipc::reader::FileReader;
         use std::io::Cursor;

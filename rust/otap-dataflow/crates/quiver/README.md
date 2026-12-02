@@ -183,6 +183,13 @@ the reserved frame and three headers (active and two possible rotations).
 As with ordinary Quiver budgets, the segment target is an estimate, not a
 bound on encoded file size or a filesystem space reservation.
 
+Embedders writing segments directly can use
+`SegmentWriter::certify_size(&mut segment, max_bytes)` before publication.
+It runs the IPC encoder against a counting sink, including stream alignment,
+the directory, manifest and checksum. A successful check caps subsequent
+output for that unchanged segment. Appending another bundle requires a new
+check. Run the sizing operation off the pipeline thread.
+
 On restart, either the whole group is accepted or none of it is. A sole
 writer that gets an error can compare `replay_wal_accepted_end()` before
 submission and after the call returns. If both reads succeed and are equal,
