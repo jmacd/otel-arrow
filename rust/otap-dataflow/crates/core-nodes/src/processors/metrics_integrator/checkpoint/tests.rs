@@ -95,8 +95,8 @@ fn cutoff() -> LocalInput {
     }
 }
 
-/// Scenario: Real metric WAL writes, rotations and finalized segments fill the ordinary raw quota before the first cutoff.
-/// Guarantees: Rejected metric and mixed groups consume no ordinals; one standalone cutoff survives restart, seals 7 and frees space for data.
+/// Scenario: Metric WAL writes, rotations and segments fill the ordinary raw quota before the first timer deadline.
+/// Guarantees: Rejected groups do not schedule a cutoff; the due timer seals 7 using the reserve and intake resumes at the next ordinal after restart.
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn cutoff_progresses_after_metric_intake_fills() {
@@ -146,17 +146,24 @@ async fn cutoff_progresses_after_metric_intake_fills() {
         Err(JournalError::Storage(e)) if e.is_at_capacity())
     );
     assert_eq!(counter.journal.accepted_through().unwrap(), Some(last));
-    let marker = last.next().unwrap();
     assert_eq!(
-        counter.admit(vec![cutoff()]).await.unwrap(),
-        marker..=marker
+        counter.wakeup_delay(2 * MINUTE - 1).unwrap(),
+        Duration::from_nanos(1),
+        "the rejected mixed group did not record its cutoff"
+    );
+    let marker = last.next().unwrap();
+    let sealed = counter.on_wakeup(2 * MINUTE).await.unwrap().unwrap();
+    assert_eq!(
+        (sealed.processed_through, sealed.by_service["api"]),
+        (marker, 7)
     );
     drop(counter);
 
     let mut counter = FirstCounter::resume(config, INCARNATION, cap, MINUTE)
         .await
         .unwrap();
-    let sealed = counter.evaluate_next().await.unwrap().unwrap();
+    assert!(counter.on_wakeup(MINUTE).await.unwrap().is_none());
+    let sealed = counter.checkpoint().unwrap().unwrap();
     assert_eq!(
         (sealed.processed_through, sealed.by_service["api"]),
         (marker, 7)
@@ -186,6 +193,127 @@ fn groups_before_projecting_away_sender() {
         pane.observe(metrics, MINUTE, MINUTE, true),
         Err(JournalError::Invalid("duplicate sender/service cell"))
     ));
+}
+
+/// Scenario: Metrics reach only the WAL before shutdown; no new input arrives and the owner services an early, then on-time, then overdue wakeup.
+/// Guarantees: The first due turn seals 7 once, a repeated wakeup consumes no ordinal, and catch-up publishes at most one minute per turn.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn idle_wakeup_seals_recovered_metrics_once() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        counter.wakeup_delay(MINUTE).unwrap(),
+        Duration::from_nanos(MINUTE)
+    );
+    let _ = counter
+        .admit(vec![LocalInput::Metrics(cells(
+            [90, 110, 100, 110],
+            [0, 3, 4, 11],
+        ))])
+        .await
+        .unwrap();
+    drop(counter);
+
+    let mut counter = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let first = InputOrdinal::FIRST;
+    assert!(counter.on_wakeup(2 * MINUTE - 1).await.unwrap().is_none());
+    assert_eq!(counter.journal.accepted_through().unwrap(), Some(first));
+    let sealed = counter.on_wakeup(2 * MINUTE).await.unwrap().unwrap();
+    assert_eq!(
+        (sealed.processed_through, sealed.by_service["api"]),
+        (first.next().unwrap(), 7)
+    );
+    assert!(counter.on_wakeup(2 * MINUTE).await.unwrap().is_none());
+    assert_eq!(
+        counter.wakeup_delay(2 * MINUTE).unwrap(),
+        Duration::from_nanos(MINUTE)
+    );
+    drop(counter);
+
+    let mut counter = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert!(
+        counter.on_wakeup(MINUTE).await.unwrap().is_none(),
+        "a clock rollback does not reopen a seal"
+    );
+    let second = counter.on_wakeup(5 * MINUTE).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            second.sequence,
+            second.processed_through.0.get(),
+            second.boundary
+        ),
+        (2, 3, 3 * MINUTE)
+    );
+    assert!(second.by_service.is_empty());
+    assert_eq!(
+        second
+            .point("api", CounterTemporality::Cumulative)
+            .unwrap()
+            .value,
+        7
+    );
+    assert_eq!(counter.wakeup_delay(5 * MINUTE).unwrap(), Duration::ZERO);
+}
+
+/// Scenario: A single recoverable group has two cutoffs followed by a metric bundle, and the wall clock moves backwards.
+/// Guarantees: Each wakeup publishes the earliest recorded cut regardless of the clock; the trailing metric neither requests an immediate wakeup nor changes either cut.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn recovered_cutoffs_take_priority_over_clock() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let group = counter
+        .admit(vec![
+            cutoff(),
+            LocalInput::Cutoff {
+                boundary_unix_nano: 3 * MINUTE,
+            },
+            LocalInput::Metrics(cells([180, 180, 190, 190], [2, 3, 4, 11])),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(counter.wakeup_delay(0).unwrap(), Duration::ZERO);
+    drop(counter);
+    let mut counter = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    for (sequence, end) in [(1, 2 * MINUTE), (2, 3 * MINUTE)] {
+        assert_eq!(counter.wakeup_delay(0).unwrap(), Duration::ZERO);
+        let sealed = counter.on_wakeup(0).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                sealed.sequence,
+                sealed.processed_through.0.get(),
+                sealed.boundary
+            ),
+            (sequence, sequence, end)
+        );
+        assert!(sealed.by_service.is_empty());
+    }
+    assert_eq!(
+        counter.journal.accepted_through().unwrap(),
+        Some(*group.end())
+    );
+    assert_eq!(
+        counter.wakeup_delay(4 * MINUTE - 1).unwrap(),
+        Duration::from_nanos(1)
+    );
+    let third = counter.on_wakeup(4 * MINUTE).await.unwrap().unwrap();
+    assert_eq!(
+        (third.processed_through.0.get(), third.by_service["api"]),
+        (4, 9)
+    );
 }
 
 /// Scenario: Minute two arrives early; after the first seal three stale points and a genuine minute-three zero arrive before two more cutoffs.
@@ -585,8 +713,8 @@ async fn first_cut_is_atomic_and_repeatable() {
     check(instance.evaluate_first().await.unwrap().unwrap());
 }
 
-/// Scenario: A valid cutoff arrives with no metrics; staging fails and the process restarts with a non-authoritative temporary file.
-/// Guarantees: Only the checked head controls visibility, an empty seal invents no zero, and loss of that head is not treated as genesis.
+/// Scenario: An idle wakeup admits its cutoff but checkpoint staging fails; the writer resumes after the clock moves backwards.
+/// Guarantees: Recovery publishes the recorded empty minute without a second marker; only the checked head controls visibility.
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn staging_is_not_a_published_cutoff() {
@@ -597,9 +725,12 @@ async fn staging_is_not_a_published_cutoff() {
     let mut instance = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
         .await
         .unwrap();
-    let _range = instance.admit(vec![cutoff()]).await.unwrap();
     fs::create_dir(&tmp).unwrap();
-    assert!(instance.evaluate_first().await.is_err());
+    assert!(instance.on_wakeup(2 * MINUTE).await.is_err());
+    assert_eq!(
+        instance.journal.accepted_through().unwrap(),
+        Some(InputOrdinal::FIRST)
+    );
     assert!(instance.checkpoint().is_err());
     drop(instance);
     fs::remove_dir(&tmp).unwrap();
@@ -608,9 +739,14 @@ async fn staging_is_not_a_published_cutoff() {
         .await
         .unwrap();
     assert!(instance.checkpoint().unwrap().is_none());
-    let sealed = instance.evaluate_first().await.unwrap().unwrap();
+    assert_eq!(instance.wakeup_delay(MINUTE).unwrap(), Duration::ZERO);
+    let sealed = instance.on_wakeup(MINUTE).await.unwrap().unwrap();
     assert_eq!(sealed.processed_through, InputOrdinal::FIRST);
     assert!(sealed.by_service.is_empty());
+    assert_eq!(
+        instance.journal.accepted_through().unwrap(),
+        Some(InputOrdinal::FIRST)
+    );
     drop(instance);
     assert!(
         FirstCounter::resume(config.clone(), INCARNATION, CAP, 2 * MINUTE)

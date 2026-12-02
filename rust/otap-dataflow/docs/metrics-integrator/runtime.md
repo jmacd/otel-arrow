@@ -126,14 +126,33 @@ also block the checkpoint that can release input. Require at least Quiver's
 `wal_max + 2 * segment_target_size` for its raw store plus the other admitted
 working sets and reserves. Reject an infeasible configuration at bind/open.
 
-Arm the timer at startup; flush short segments and process [idle progress or
-cutoff decisions](windows.md) without inventing a sample. Bound bytes, rows,
-pending I/O and sync delay; offload blocking filesystem work and yield between
-chunks without reordering writes ([runtime guidance][async]). At the raw ceiling
-pause intake, not ACK processing, catch-up or a reserved checkpoint. Stop
-intake on shutdown, finish bounded sync/commit work, and release the lock only
-after no I/O can still mutate either store. At deadline leave the durable head
-and accepted WAL for recovery; do not report pending ACKs.
+Limit bytes, rows, pending I/O and sync delay; offload blocking filesystem
+work and yield between chunks without reordering writes ([runtime guidance][async]).
+At the raw ceiling pause intake, not ACK processing, catch-up or a reserved
+checkpoint. Stop intake on shutdown, finish bounded sync/commit work, and
+release the lock only after no I/O can still mutate either store. At deadline
+leave the durable head and accepted WAL for recovery; do not report pending ACKs.
+
+## Sealing an idle minute
+
+The embedded counter's owner supplies a **cutoff horizon** in UTC nanoseconds:
+its current clock less any allowance for late arrivals. Arm one local timer
+on creation or resume using `wakeup_delay(horizon)` and refresh it after
+admission or publication. Waiting on the timer need not borrow the writer.
+When it fires, sample the horizon again and await `on_wakeup(horizon)` on
+the writer. An early wakeup returns without writing. At or past the next
+boundary the writer admits a standalone cutoff and publishes that minute,
+even if no more metrics arrive. An idle cutoff asserts no upstream
+completeness and creates no observation.
+
+A durable, unpublished cutoff requests an **immediate** wakeup, even if the
+clock has moved back. The writer publishes the earliest such cutoff before
+making another clock decision. The journal tracks the latest accepted cutoff
+ordinal and rebuilds it while verifying the retained suffix; the input log
+remains the only authority for pending decisions. A late timer or a restart
+processes at most one minute per successful call. Re-arm for another turn
+if more work is due, and handle backpressure or recovery errors before
+retrying. Snapshot reads perform none of this work.
 
 ## Acceptance
 

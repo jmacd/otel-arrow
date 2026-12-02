@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 use std::ops::{ControlFlow, RangeInclusive};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::counter_pane::{CounterPane, MAX_LABEL, MAX_SERVICES, MINUTE, check_epoch};
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
@@ -268,6 +268,17 @@ fn boundary(epoch: u64, sequence: u64) -> Result<u64, JournalError> {
         ))
 }
 
+fn next_minute(
+    epoch: u64,
+    previous: Option<&CounterCheckpoint>,
+) -> Result<(u64, u64), JournalError> {
+    let sequence = previous
+        .map_or(0, |s| s.sequence)
+        .checked_add(1)
+        .ok_or(JournalError::Invalid("counter commit sequence exhausted"))?;
+    Ok((sequence, boundary(epoch, sequence)?))
+}
+
 fn cumulative_counts(
     previous: Option<&CounterCheckpoint>,
     delta: &BTreeMap<String, i64>,
@@ -494,6 +505,11 @@ enum Phase {
     Reconciling,
 }
 
+enum NextCutoff {
+    Recorded,
+    AwaitBoundary(u64),
+}
+
 impl FirstCounter {
     /// Provision a fresh Quiver namespace and its checked genesis head.
     pub async fn create(
@@ -678,6 +694,51 @@ impl FirstCounter {
         self.checkpoint_at(NonZeroU64::MIN)
     }
 
+    fn next_cutoff(&self) -> Result<NextCutoff, JournalError> {
+        self.check_ready()?;
+        let previous = self.head.last().map(AsRef::as_ref);
+        if self
+            .journal
+            .has_cutoff_after(previous.map(|s| s.processed_through))?
+        {
+            return Ok(NextCutoff::Recorded);
+        }
+        let (_, end) = next_minute(self.epoch, previous)?;
+        Ok(NextCutoff::AwaitBoundary(end))
+    }
+
+    /// Delay for the owner's local timer. Arm on create/resume, then refresh
+    /// after admission or publication. The horizon is UTC now less any time
+    /// the owner allows for lateness. A recorded decision is immediately ready.
+    pub fn wakeup_delay(&self, cutoff_horizon_unix_nano: u64) -> Result<Duration, JournalError> {
+        Ok(match self.next_cutoff()? {
+            NextCutoff::Recorded => Duration::ZERO,
+            NextCutoff::AwaitBoundary(end) => {
+                Duration::from_nanos(end.saturating_sub(cutoff_horizon_unix_nano))
+            }
+        })
+    }
+
+    /// Service one timer turn using a freshly sampled cutoff horizon. Publish
+    /// an already admitted decision first; otherwise journal a standalone
+    /// cutoff only if due. A stale/early wakeup performs no storage I/O.
+    pub async fn on_wakeup(
+        &mut self,
+        cutoff_horizon_unix_nano: u64,
+    ) -> Result<Option<&CounterCheckpoint>, JournalError> {
+        if let NextCutoff::AwaitBoundary(end) = self.next_cutoff()? {
+            if cutoff_horizon_unix_nano < end {
+                return Ok(None);
+            }
+            let _marker = self
+                .admit(vec![LocalInput::Cutoff {
+                    boundary_unix_nano: end,
+                }])
+                .await?;
+        }
+        self.evaluate_next().await
+    }
+
     /// Publish at most one new minute, returning `None` when its cutoff has
     /// not been admitted. Keep both snapshots visible together after sync.
     pub async fn evaluate_next(&mut self) -> Result<Option<&CounterCheckpoint>, JournalError> {
@@ -728,16 +789,12 @@ impl FirstCounter {
         previous: Option<&CounterCheckpoint>,
     ) -> Result<Option<CounterCheckpoint>, JournalError> {
         let previous_cut = previous.map(|s| s.processed_through);
-        if self.journal.accepted_through()? == previous_cut {
+        if !self.journal.has_cutoff_after(previous_cut)? {
             return Ok(None);
         }
         self.journal.engine.flush().await?;
         let epoch = self.epoch;
-        let sequence = previous
-            .map_or(0, |s| s.sequence)
-            .checked_add(1)
-            .ok_or(JournalError::Invalid("counter commit sequence exhausted"))?;
-        let end = boundary(epoch, sequence)?;
+        let (sequence, end) = next_minute(epoch, previous)?;
         let start = end - MINUTE;
         // An early bundle can contain cells for several panes. Revisit it
         // until none of its cells are in the future; otherwise start after C.
@@ -838,6 +895,8 @@ impl FirstCounter {
                 }));
             }
         }
-        Ok(None)
+        Err(JournalError::Invalid(
+            "accepted cutoff missing from the evaluation scan",
+        ))
     }
 }

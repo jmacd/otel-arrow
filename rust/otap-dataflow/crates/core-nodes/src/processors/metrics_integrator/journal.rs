@@ -84,8 +84,15 @@ pub struct InputJournal {
 }
 
 enum Position {
-    Confirmed(Option<InputOrdinal>),
+    Confirmed(Frontier),
     NeedsRecovery,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Frontier {
+    accepted: Option<InputOrdinal>,
+    // Only ordinals beyond the published cut matter to the wakeup driver.
+    last_cutoff: Option<InputOrdinal>,
 }
 
 /// Visit a pinned segment in logical order. The cutoff record itself is
@@ -124,7 +131,7 @@ impl InputJournal {
             .await?;
         Ok(Self {
             engine,
-            position: Position::Confirmed(None),
+            position: Position::Confirmed(Frontier::default()),
         })
     }
 
@@ -165,25 +172,36 @@ impl InputJournal {
         // Quiver has rebuilt the admitted WAL tail. Publish any remainder
         // so finalized records and WAL-only records use the same decoder.
         engine.flush().await?;
-        let mut accepted = start.before;
+        let mut frontier = Frontier {
+            accepted: start.before,
+            last_cutoff: None,
+        };
         // After WAL recovery the exclusive end is absolute, even when old
         // files have already been unlinked or some await reclamation.
         let end = engine.replay_finalized_end().expect("bookmarked store");
         for raw in start.segment.raw()..end.raw() {
             let store = Arc::clone(engine.segment_store());
-            accepted = tokio::task::spawn_blocking(move || {
-                let _ =
-                    visit_segment(&store, SegmentSeq::new(raw), 0, &mut accepted, |_, _, _| {
+            frontier = tokio::task::spawn_blocking(move || {
+                let _ = visit_segment(
+                    &store,
+                    SegmentSeq::new(raw),
+                    0,
+                    &mut frontier.accepted,
+                    |_, ordinal, input| {
+                        if matches!(input, LocalInput::Cutoff { .. }) {
+                            frontier.last_cutoff = Some(ordinal);
+                        }
                         Ok(ControlFlow::<()>::Continue(()))
-                    })?;
-                Ok::<_, JournalError>(accepted)
+                    },
+                )?;
+                Ok::<_, JournalError>(frontier)
             })
             .await??;
         }
         Ok((
             Self {
                 engine,
-                position: Position::Confirmed(accepted),
+                position: Position::Confirmed(frontier),
             },
             state,
         ))
@@ -191,8 +209,16 @@ impl InputJournal {
 
     /// Highest contiguous confirmed ordinal, or `None` for an empty journal.
     pub fn accepted_through(&self) -> Result<Option<InputOrdinal>, JournalError> {
+        Ok(self.frontier()?.accepted)
+    }
+
+    pub(super) fn has_cutoff_after(&self, cut: Option<InputOrdinal>) -> Result<bool, JournalError> {
+        Ok(self.frontier()?.last_cutoff > cut)
+    }
+
+    fn frontier(&self) -> Result<Frontier, JournalError> {
         match self.position {
-            Position::Confirmed(ordinal) => Ok(ordinal),
+            Position::Confirmed(frontier) => Ok(frontier),
             Position::NeedsRecovery => Err(JournalError::RecoveryRequired),
         }
     }
@@ -205,19 +231,23 @@ impl InputJournal {
         &mut self,
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
-        let accepted = self.accepted_through()?;
+        let current = self.frontier()?;
         if inputs.is_empty() || inputs.len() > QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
             return Err(JournalError::Invalid(
                 "input group outside the Quiver bundle count limit",
             ));
         }
-        let first = successor(accepted)?;
+        let first = successor(current.accepted)?;
         let control = matches!(inputs.as_slice(), [LocalInput::Cutoff { .. }]);
         let mut last = first;
+        let mut last_cutoff = current.last_cutoff;
         let mut bundles = Vec::with_capacity(inputs.len());
         for input in inputs {
             if !bundles.is_empty() {
                 last = successor(Some(last))?;
+            }
+            if matches!(input, LocalInput::Cutoff { .. }) {
+                last_cutoff = Some(last);
             }
             bundles.push(input.into_bundle(last)?);
         }
@@ -232,7 +262,10 @@ impl InputJournal {
         };
         match result {
             Ok(_) => {
-                self.position = Position::Confirmed(Some(last));
+                self.position = Position::Confirmed(Frontier {
+                    accepted: Some(last),
+                    last_cutoff,
+                });
                 Ok(first..=last)
             }
             Err(error) => {
@@ -241,7 +274,7 @@ impl InputJournal {
                     .replay_wal_accepted_end()
                     .is_ok_and(|end| end == before)
                 {
-                    self.position = Position::Confirmed(accepted);
+                    self.position = Position::Confirmed(current);
                     Err(error.into())
                 } else {
                     Err(JournalError::UncertainAdmission(error))
