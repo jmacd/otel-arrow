@@ -1,10 +1,11 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Codec-backed GET responses. The embedding server owns the listener,
-//! authentication, deadlines and transport compression.
+//! Codec-backed GET responses for pipeline snapshots. Serve one route on a
+//! loopback listener or embed the response handler in another HTTP server.
 
 mod accept;
+mod listener;
 #[cfg(test)]
 mod tests;
 

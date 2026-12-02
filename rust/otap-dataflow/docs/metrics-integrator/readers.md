@@ -45,7 +45,8 @@ the writer revokes its handles; reopening requires binding a new handle.
 The cap limits pinned checkpoints per writer, not response buffers or
 request duration. The [embedded HTTP handler](http-pull.md#embedded-response-handler)
 holds this lease in the encoded body and checks a per-response byte limit.
-Transport deadlines and durable followers remain separate work.
+The [loopback listener](http-pull.md#loopback-listener) holds it through
+the socket write and releases it on completion, disconnect or deadline.
 
 ## Pin for a read, register for delivery
 

@@ -22,9 +22,10 @@ this server.
 The embedded counter now supplies a [read-only handle](readers.md) for the
 one-core demo. A route can pin one commit and pass its owned native
 projection to the negotiated encoder, without opening the input log or
-calling the evaluator. The HTTP listener and binding routes to named
-instances remain to be implemented. Reject an unbound or inaccessible
-reader at startup. Other snapshot sources can supply the same semantics.
+calling the evaluator. The embedded loopback listener serves one such route.
+Pipeline configuration still needs to resolve named instances and reject an
+unbound or inaccessible reader at startup. Other snapshot sources can supply
+the same semantics.
 
 1. With no `Accept` header use the configured default. Otherwise determine
    each offer's effective quality from its most specific matching media
@@ -68,10 +69,30 @@ the lease until its last byte-buffer reference drops; another publication
 cannot change its contents. Source and encoder errors retain their causes
 for server diagnostics. `error.response()` produces a body-free `503` for
 an unavailable source or busy codec, or `500` for encoding, size or other
-internal failures. No partial payload is returned. The handler itself opens
-no socket; the embedding server must enforce request/transport deadlines.
+internal failures. No partial payload is returned on encoding failure.
 
 [route]: ../../crates/core-nodes/src/exporters/http_pull/mod.rs
+
+## Loopback listener
+
+An embedder can pass an open Tokio `TcpListener` to
+[`route.serve_loopback(listener, max_connections, connection_timeout_ms)`][listener].
+Use a loopback address: this HTTP/1 listener serves plaintext without
+authentication. It accepts one request per connection, rejects GET bodies,
+and stops accepting while all connection slots are in use. Pending connects
+use the OS backlog; they do not allocate snapshot leases or server tasks.
+The HTTP parser uses a 16 KiB buffer limit and accepts at most 64 headers.
+
+One deadline starts at accept and covers incomplete headers and slow writes.
+Projection and encoding run synchronously; if they finish past the deadline,
+the listener discards the result before sending headers. A deadline reached
+mid-write closes the socket, so a client can detect an incomplete response.
+The listener retains the snapshot through the final transport write, even
+when the HTTP library has already buffered its bytes. Dropping the serving
+future closes every accepted socket and releases its lease. Pipeline route
+configuration, authenticated remote access and compression remain separate.
+
+[listener]: ../../crates/core-nodes/src/exporters/http_pull/listener.rs
 
 ## Two routes for the same metrics
 
