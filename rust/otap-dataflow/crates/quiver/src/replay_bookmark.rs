@@ -18,6 +18,10 @@ use crate::segment::{SegmentError, SegmentSeq};
 use crate::wal::WalCoverage;
 
 #[cfg(unix)]
+mod atomic_head;
+mod checkpoint;
+pub use checkpoint::ReplayCheckpoint;
+#[cfg(unix)]
 mod registry;
 #[cfg(unix)]
 use registry::Registry;

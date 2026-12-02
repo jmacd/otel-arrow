@@ -134,10 +134,11 @@ pub use config::{
     DurabilityMode, QuiverConfig, RetentionConfig, RetentionPolicy, SegmentConfig, WalConfig,
 };
 pub use engine::{
-    MaintenanceStats, QuiverEngine, QuiverEngineBuilder, RetentionLossCounts,
+    MaintenanceStats, QuiverEngine, QuiverEngineBuilder, ReplayRecovery, RetentionLossCounts,
     RetentionLossSnapshot, WalByteCounter, WalItemCounter,
 };
 pub use error::{QuiverError, Result};
+pub use replay_bookmark::ReplayCheckpoint;
 
 pub use segment::SegmentError;
 pub use segment_store::{ScanResult, SegmentReadMode, SegmentStore};

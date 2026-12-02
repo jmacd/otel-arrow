@@ -4,10 +4,8 @@
 //! The latest two local counter commits share one atomically replaced segment.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
 use std::num::NonZeroU64;
 use std::ops::{ControlFlow, RangeInclusive};
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,8 +15,10 @@ use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema};
 use otel_arrow_dfe_quiver::record_bundle::{
     BundleDescriptor, PayloadRef, RecordBundle, SlotDescriptor, SlotId,
 };
-use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentReader, SegmentSeq, SegmentWriter};
-use otel_arrow_dfe_quiver::{BundleIndex, BundleRef, QuiverConfig, QuiverEngine, SegmentProvider};
+use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentReader, SegmentSeq};
+use otel_arrow_dfe_quiver::{
+    BundleIndex, BundleRef, QuiverConfig, ReplayCheckpoint, SegmentProvider,
+};
 use serde::{Deserialize, Serialize};
 
 use super::journal::{RecoveryStart, visit_segment};
@@ -32,12 +32,10 @@ pub use snapshot::{CounterCommit, CounterSnapshot};
 #[cfg(test)]
 mod tests;
 
-const DIRECTORY: &str = "metrics_checkpoints";
-const HEAD: &str = "head.qseg";
-const STAGING: &str = "head.tmp";
+const CHECKPOINT_NAME: &str = "metrics";
 const LEGACY_PROFILE: &str = "metrics_integrator.first_requests_minute.v1";
 const PROFILE: &str = "metrics_integrator.requests_minute.v2";
-const MAX_HEAD_BYTES: u64 = 1 << 20;
+const MAX_HEAD_BYTES: NonZeroU64 = NonZeroU64::new(1 << 20).expect("positive checkpoint limit");
 const RESULT: SlotId = SlotId::new(0);
 
 /// Reader-selected temporality for a sealed service counter.
@@ -418,14 +416,7 @@ fn decode(
     Ok(Some(snapshot))
 }
 
-fn load(path: &Path, incarnation: u128, epoch: u64) -> Result<History, JournalError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_HEAD_BYTES {
-        return Err(JournalError::Invalid(
-            "invalid checkpoint file type or length",
-        ));
-    }
-    let reader = SegmentReader::open(path)?;
+fn load(reader: SegmentReader, incarnation: u128, epoch: u64) -> Result<History, JournalError> {
     if !(1..=RETAINED).contains(&reader.bundle_count()) {
         return Err(JournalError::Invalid("invalid retained checkpoint count"));
     }
@@ -461,42 +452,27 @@ fn load(path: &Path, incarnation: u128, epoch: u64) -> Result<History, JournalEr
     Ok(history)
 }
 
-async fn publish(
-    engine: Arc<QuiverEngine>,
+fn publish(
+    files: ReplayCheckpoint,
     incarnation: u128,
     epoch: u64,
     history: History,
-) -> Result<History, JournalError> {
-    // The owned operation retains the raw namespace lock through the last
-    // directory sync, even if its caller is cancelled during staging.
-    tokio::spawn(async move {
-        let dir = engine.config().data_dir.join(DIRECTORY);
-        let tmp = dir.join(STAGING);
-        let mut segment = OpenSegment::new();
-        if history.is_empty() {
-            let _ = segment.append(&head_bundle(incarnation, epoch, None)?)?;
-        } else {
-            for snapshot in &history {
-                let _ = segment.append(&head_bundle(incarnation, epoch, Some(snapshot))?)?;
-            }
+) -> Result<(ReplayCheckpoint, History), JournalError> {
+    let mut segment = OpenSegment::new();
+    if history.is_empty() {
+        let _ = segment.append(&head_bundle(incarnation, epoch, None)?)?;
+    } else {
+        for snapshot in &history {
+            let _ = segment.append(&head_bundle(incarnation, epoch, Some(snapshot))?)?;
         }
-        let writer = SegmentWriter::new(
-            SegmentSeq::new(history.last().map_or(0, |s| s.sequence)),
-            false,
-        );
-        let _bytes = writer.write_segment(&tmp, segment).await?;
-        tokio::task::spawn_blocking(move || {
-            if load(&tmp, incarnation, epoch)? != history {
-                return Err(JournalError::Invalid("checkpoint readback mismatch"));
-            }
-            fs::rename(tmp, dir.join(HEAD))?;
-            File::open(dir)?.sync_all()?;
-            drop(engine);
-            Ok(history)
-        })
-        .await?
-    })
-    .await?
+    }
+    let files = files.publish(segment, |reader| {
+        if load(reader, incarnation, epoch)? != history {
+            return Err(JournalError::Invalid("checkpoint readback mismatch"));
+        }
+        Ok(())
+    })?;
+    Ok((files, history))
 }
 
 /// Embedded, single-writer fixed counter, retaining the current and preceding minute commits.
@@ -509,9 +485,10 @@ pub struct FirstCounter {
     phase: Phase,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Ready,
+    // The blocking publisher takes this handle, including the raw writer lock,
+    // and returns it only after directory sync. Cancellation leaves no writer.
+    Ready(ReplayCheckpoint),
     Publishing,
     Reconciling,
 }
@@ -532,20 +509,18 @@ impl FirstCounter {
         check_epoch(epoch)?;
         let journal = InputJournal::create(config, incarnation, raw_capacity).await?;
         let engine = Arc::clone(&journal.engine);
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let root = &engine.config().data_dir;
-            fs::create_dir(root.join(DIRECTORY))?;
-            File::open(root)?.sync_all()
+        let (checkpoint_files, head) = tokio::task::spawn_blocking(move || {
+            let files = engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
+            publish(files, incarnation, epoch, Vec::new())
         })
         .await??;
-        let head = publish(Arc::clone(&journal.engine), incarnation, epoch, Vec::new()).await?;
         Ok(Self {
             reader_binding: None,
             journal,
             incarnation,
             epoch,
             head,
-            phase: Phase::Ready,
+            phase: Phase::Ready(checkpoint_files),
         })
     }
 
@@ -557,11 +532,14 @@ impl FirstCounter {
         epoch: u64,
     ) -> Result<Self, JournalError> {
         check_epoch(epoch)?;
-        let dir = config.data_dir.join(DIRECTORY);
-        let (journal, head) =
-            InputJournal::resume_with_checkpoint(config, incarnation, raw_capacity, move |end| {
-                File::open(&dir)?.sync_all()?;
-                let head = load(&dir.join(HEAD), incarnation, epoch)?;
+        let (journal, (files, head)) = InputJournal::resume_with_checkpoint(
+            config,
+            incarnation,
+            raw_capacity,
+            move |recovery| {
+                let end = recovery.segments().end;
+                let files = recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
+                let head = load(files.read()?, incarnation, epoch)?;
                 let start = if let Some(s) = head.last() {
                     if s.marker.segment_seq >= end {
                         return Err(JournalError::Invalid(
@@ -572,13 +550,13 @@ impl FirstCounter {
                 } else {
                     RecoveryStart::GENESIS
                 };
-                Ok((start, head))
-            })
-            .await?;
+                Ok((start, (files, head)))
+            },
+        )
+        .await?;
         let engine = Arc::clone(&journal.engine);
         let accepted = journal.accepted_through()?;
-        let head = tokio::task::spawn_blocking(move || {
-            let dir = engine.config().data_dir.join(DIRECTORY);
+        let (checkpoint_files, head) = tokio::task::spawn_blocking(move || {
             let pinned = engine.replay_keep_from().expect("bookmarked store");
             for s in &head {
                 if Some(s.processed_through) > accepted {
@@ -624,13 +602,7 @@ impl FirstCounter {
                 }
             }
             // Only after validating the published head and its dependencies.
-            // Unlink interrupted staging rather than truncating an old inode.
-            if let Err(e) = fs::remove_file(dir.join(STAGING))
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-            Ok(head)
+            Ok((files.finish_recovery()?, head))
         })
         .await??;
         if let Some(s) = head.last() {
@@ -642,7 +614,7 @@ impl FirstCounter {
             incarnation,
             epoch,
             head,
-            phase: Phase::Ready,
+            phase: Phase::Ready(checkpoint_files),
         })
     }
 
@@ -657,7 +629,7 @@ impl FirstCounter {
 
     fn check_ready(&self) -> Result<(), JournalError> {
         let _ = self.checkpoint()?;
-        if self.phase == Phase::Reconciling {
+        if matches!(self.phase, Phase::Reconciling) {
             return Err(JournalError::Invalid(
                 "published checkpoint needs raw retention recovery; resume the instance",
             ));
@@ -671,7 +643,7 @@ impl FirstCounter {
     }
 
     fn readable_history(&self) -> Result<&History, JournalError> {
-        if self.phase == Phase::Publishing {
+        if matches!(self.phase, Phase::Publishing) {
             return Err(JournalError::PublicationUnresolved);
         }
         Ok(&self.head)
@@ -750,19 +722,19 @@ impl FirstCounter {
         };
         let mut history: History = self.head.last().cloned().into_iter().collect();
         history.push(Arc::new(next));
-        self.phase = Phase::Publishing;
+        let Phase::Ready(files) = std::mem::replace(&mut self.phase, Phase::Publishing) else {
+            unreachable!("check_ready requires the publishing handle");
+        };
         let notify = reader::PendingPublication::new(self.reader_binding.as_ref());
-        self.head = publish(
-            Arc::clone(&self.journal.engine),
-            self.incarnation,
-            self.epoch,
-            history,
-        )
-        .await?;
+        let (incarnation, epoch) = (self.incarnation, self.epoch);
+        let (files, head) =
+            tokio::task::spawn_blocking(move || publish(files, incarnation, epoch, history))
+                .await??;
+        self.head = head;
         notify.confirm(&self.head);
         self.phase = Phase::Reconciling;
         Self::release_prefix(&self.journal, self.head.last().expect("published a cutoff")).await?;
-        self.phase = Phase::Ready;
+        self.phase = Phase::Ready(files);
         self.checkpoint()
     }
 

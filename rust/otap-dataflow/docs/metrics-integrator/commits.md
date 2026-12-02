@@ -122,10 +122,18 @@ value; an observed zero has a delta of zero. Reading never advances a cutoff.
 In this slice the two most recent commits, with their cutoff references and
 complete reader projections, fit in one checksummed Quiver segment. Older
 as-of requests report a history gap; a future sequence is not yet available.
-The writer stages and verifies it, replaces `metrics_checkpoints/head.qseg`
-inside the locked journal namespace, and synchronizes the directory before
-exposing it. Creation publishes an explicit empty head; a missing head on
-resume is an error.
+The writer opens `metrics_checkpoints` relative to the journal's locked
+store. It creates `head.tmp` exclusively, streams at most 1 MiB, syncs
+that file, and reads back the same open file to verify the proposed cut.
+It replaces `head.qseg` relative to the held directory and syncs the
+directory before exposing the new commit. The publishing worker retains
+the raw writer lock through that barrier even if its caller is cancelled.
+
+Creation publishes an explicit empty head. Resume requires the original
+layout and a singly linked regular head; staging is never a substitute.
+Only after validating the head and its raw dependencies does recovery
+remove the staging inode it found on open. A changed directory, head or
+staging name during publication requires recovery before further writes.
 
 The latest head also records the first raw segment still needed (`K`).
 An early cell keeps its source segment. Otherwise, a cutoff partway through

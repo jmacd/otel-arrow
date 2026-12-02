@@ -16,10 +16,11 @@ Bind it, `(WriterId, Incarnation)` and both store IDs in a durable namespace
 under the [engine state directory][root]. Edge A and region B have distinct
 namespaces and writer identities. Hold an exclusive OS lock through recovery,
 operation and shutdown. On Linux, use the [validated directory descriptor][cap]
-with constrained, no-follow descendant opens. Quiver now reads and publishes
-the replay bookmark relative to its locked registry directory. Its raw store
-still opens from a trusted path, and the WAL, segments and integrator
-checkpoint head still need handle-relative I/O before engine registration.
+with constrained, no-follow descendant opens. Both the replay bookmark and
+the [integrator checkpoint head](commits.md#local-minute-checkpoints) now
+use held directories under one writer lock. The raw store still opens from
+a trusted path; the WAL and raw segment files still need handle-relative
+I/O before engine registration.
 Reject an absent capability, unsupported platform, duplicate
 writer or partial namespace. Only initialize a proved fresh namespace; never
 provision a replacement for lost state as part of ordinary startup.

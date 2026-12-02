@@ -32,7 +32,7 @@ use crate::config::{DurabilityMode, QuiverConfig, RetentionPolicy};
 use crate::error::{QuiverError, Result};
 use crate::logging::{otel_debug, otel_error, otel_info, otel_warn};
 use crate::record_bundle::RecordBundle;
-use crate::replay_bookmark::{BookmarkOpen, ReplayBookmark};
+use crate::replay_bookmark::{BookmarkOpen, ReplayBookmark, ReplayCheckpoint};
 use crate::segment::{OpenSegment, SegmentError, SegmentSeq, SegmentWriter};
 use crate::segment_store::SegmentStore;
 use crate::subscriber::{
@@ -352,8 +352,22 @@ impl QuiverEngineBuilder {
     /// the WAL, delete unpublished segments or run expiry. The blocking check
     /// may return decoded owner state; a failure leaves the files in place.
     pub async fn build_with_replay_check<T, E>(
-        mut self,
+        self,
         check: impl FnOnce(std::ops::Range<SegmentSeq>) -> std::result::Result<T, E> + Send + 'static,
+    ) -> std::result::Result<(Arc<QuiverEngine>, T), E>
+    where
+        T: Send + 'static,
+        E: From<QuiverError> + Send + 'static,
+    {
+        self.build_with_replay_owner(move |recovery| check(recovery.segments()))
+            .await
+    }
+
+    /// Like [`Self::build_with_replay_check`], with access to the owner's
+    /// checkpoint under the same lock, before any destructive recovery work.
+    pub async fn build_with_replay_owner<T, E>(
+        mut self,
+        check: impl FnOnce(ReplayRecovery<'_>) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<(Arc<QuiverEngine>, T), E>
     where
         T: Send + 'static,
@@ -370,7 +384,7 @@ impl QuiverEngineBuilder {
         let (locked, state) = tokio::task::spawn_blocking(move || {
             let locked = ReplayBookmark::open(&root, Some(request), durability)?
                 .expect("an explicit resume opens a bookmark");
-            let state = check(locked.floor()..SegmentSeq::new(locked.end()))?;
+            let state = check(ReplayRecovery(&locked))?;
             Ok::<_, E>((locked, state))
         })
         .await
@@ -401,6 +415,27 @@ impl QuiverEngineBuilder {
         } else {
             open.await
         }
+    }
+}
+
+/// Access to the locked replay store before its WAL and segments are recovered.
+pub struct ReplayRecovery<'a>(&'a Arc<ReplayBookmark>);
+
+impl ReplayRecovery<'_> {
+    /// Range of finalized segments still protected by the bookmark.
+    #[must_use]
+    pub fn segments(&self) -> std::ops::Range<SegmentSeq> {
+        self.0.floor()..SegmentSeq::new(self.0.end())
+    }
+
+    /// Open an existing owner checkpoint under `<name>_checkpoints`. A missing
+    /// directory or head is an error; resume never initializes a replacement.
+    pub fn open_checkpoint(
+        self,
+        name: &str,
+        max_bytes: std::num::NonZeroU64,
+    ) -> std::io::Result<ReplayCheckpoint> {
+        ReplayCheckpoint::open(Arc::clone(self.0), name, max_bytes, false)
     }
 }
 
@@ -776,6 +811,20 @@ impl QuiverEngine {
             .replay
             .as_ref()
             .map(|b| SegmentSeq::new(b.end()))
+    }
+
+    /// Exclusively create a fresh owner checkpoint directory in a bookmarked
+    /// store (blocking). Publish a genesis head before declaring it ready.
+    pub fn create_replay_checkpoint(
+        &self,
+        name: &str,
+        max_bytes: std::num::NonZeroU64,
+    ) -> std::io::Result<ReplayCheckpoint> {
+        let owner =
+            self.segment_store.replay.as_ref().ok_or_else(|| {
+                std::io::Error::other("owner checkpoints require a replay bookmark")
+            })?;
+        ReplayCheckpoint::open(Arc::clone(owner), name, max_bytes, true)
     }
 
     /// The published, exclusive WAL byte end of a writable bookmarked store.

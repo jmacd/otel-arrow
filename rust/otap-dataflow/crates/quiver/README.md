@@ -161,6 +161,16 @@ from the callback. `replay_finalized_end()` remains an absolute position even
 when cleanup has removed every segment. A deferred unlink in a bookmarked
 store continues to count against its budget until the file is gone.
 
+For a checkpoint stored as one Quiver segment, use `create_replay_checkpoint`
+when provisioning and `build_with_replay_owner` when reopening. The latter's
+callback can open the same `<name>_checkpoints/head.qseg` before WAL repair.
+Read and validate the head, check its raw dependencies, then call
+`finish_recovery` to discard only the staging file observed at open. Run
+these file operations on a blocking worker. `publish` verifies the synced
+staging file with the owner's callback, enforces the byte limit on both write
+and readback, and returns the publishing handle only after the atomic rename
+and directory sync. The handle keeps the raw store locked until dropped.
+
 In `SegmentOnly` mode only successfully finalized segments are durable. In a
 bookmarked `Wal` store, `ingest` synchronizes one bundle and durably records
 its accepted byte end before returning success. If several bundles are ready,

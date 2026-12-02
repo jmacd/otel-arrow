@@ -228,6 +228,22 @@ impl SegmentWriter {
         Ok(result)
     }
 
+    /// Serialize a checkpoint into a newly created file. The atomic-head
+    /// publisher owns the file sync, readback, rename, and directory barrier.
+    #[cfg(unix)]
+    pub(crate) fn write_checkpoint(
+        file: &mut File,
+        segment: super::OpenSegment,
+        limit: u64,
+        diagnostic: &Path,
+    ) -> Result<(), SegmentError> {
+        let limit = segment.certified_bytes.map_or(limit, |n| n.min(limit));
+        let (accumulators, manifest) = segment.into_parts()?;
+        let mut writer = CappedWriter::new(BufWriter::new(file), limit);
+        let _ = Self::write_streaming(&mut writer, accumulators, &manifest, diagnostic)?;
+        Ok(())
+    }
+
     /// Sets the file to read-only after writing to enforce immutability.
     fn set_readonly(path: &Path) -> Result<(), SegmentError> {
         #[cfg(unix)]

@@ -7,8 +7,14 @@ use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::{metrics, record_batch};
 use otel_arrow_dfe_quiver::SegmentConfig;
+use otel_arrow_dfe_quiver::segment::SegmentWriter;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
+const DIRECTORY: &str = "metrics_checkpoints";
+const HEAD: &str = "head.qseg";
+const STAGING: &str = "head.tmp";
 const CAP: u64 = 256 << 20;
 const INCARNATION: u128 = u128::MAX - 12;
 
@@ -1000,6 +1006,91 @@ async fn first_cut_is_atomic_and_repeatable() {
         .unwrap();
     check(instance.checkpoint().unwrap().unwrap());
     check(instance.evaluate_first().await.unwrap().unwrap());
+}
+
+/// Scenario: A byte-identical head or directory replaces the one selected at startup before a durable cutoff is published.
+/// Guarantees: The writer neither publishes into the replacement nor frees raw evidence; restoring the original permits the recorded minute to publish once.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn swapped_checkpoint_identity_fences_publication() {
+    for replace_directory in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let config = config(parent.path());
+        let mut writer = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+            .await
+            .unwrap();
+        let reader = writer.bind_reader(std::num::NonZeroU16::MIN).unwrap();
+        let _ = writer.admit(vec![cutoff()]).await.unwrap();
+        let dir = config.data_dir.join(DIRECTORY);
+        let head = dir.join(HEAD);
+        let old = parent.path().join("original");
+        let genesis = fs::read(&head).unwrap();
+        if replace_directory {
+            fs::rename(&dir, &old).unwrap();
+            fs::create_dir(&dir).unwrap();
+        } else {
+            fs::rename(&head, &old).unwrap();
+        }
+        fs::write(&head, &genesis).unwrap();
+        assert!(writer.evaluate_next().await.is_err());
+        assert!(matches!(
+            reader.try_pin(None),
+            Err(JournalError::PublicationUnresolved)
+        ));
+        assert_eq!(
+            writer.journal.engine.replay_keep_from(),
+            Some(SegmentSeq::new(0))
+        );
+        assert_eq!(fs::read(&head).unwrap(), genesis);
+        drop(writer);
+        fs::remove_file(&head).unwrap();
+        if replace_directory {
+            fs::remove_dir(&dir).unwrap();
+            fs::rename(old, dir).unwrap();
+        } else {
+            fs::rename(old, head).unwrap();
+        }
+        let mut resumed = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+            .await
+            .unwrap();
+        assert!(resumed.checkpoint().unwrap().is_none());
+        assert_eq!(
+            resumed
+                .on_wakeup(MINUTE)
+                .await
+                .unwrap()
+                .unwrap()
+                .processed_through,
+            InputOrdinal::FIRST
+        );
+        assert!(resumed.evaluate_next().await.unwrap().is_none());
+    }
+}
+
+/// Scenario: A valid checkpoint head acquires a second hard link while staging and an unpublished raw segment remain on disk.
+/// Guarantees: Reopen rejects the aliased head before either file can be discarded; it does not treat matching checkpoint bytes as sufficient authority.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn linked_checkpoint_preserves_startup_evidence() {
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    drop(
+        FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+            .await
+            .unwrap(),
+    );
+    let dir = config.data_dir.join(DIRECTORY);
+    fs::hard_link(dir.join(HEAD), parent.path().join("alias")).unwrap();
+    let speculative = raw_segment(&config, 0);
+    fs::write(&speculative, b"unpublished").unwrap();
+    fs::write(dir.join(STAGING), b"partial head").unwrap();
+    assert!(
+        FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(dir.join(STAGING)).unwrap(), b"partial head");
+    assert_eq!(fs::read(speculative).unwrap(), b"unpublished");
 }
 
 /// Scenario: An idle wakeup admits its cutoff but checkpoint staging fails; the writer resumes after the clock moves backwards.

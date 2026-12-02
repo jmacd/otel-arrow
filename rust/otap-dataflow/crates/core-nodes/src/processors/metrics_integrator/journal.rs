@@ -9,7 +9,7 @@ use std::sync::Arc;
 use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentSeq, SegmentWriter};
 use otel_arrow_dfe_quiver::{
     BundleIndex, BundleRef, DiskBudget, DurabilityMode, QuiverConfig, QuiverEngine,
-    QuiverEngineBuilder, RetentionPolicy, SegmentProvider, SegmentStore,
+    QuiverEngineBuilder, ReplayRecovery, RetentionPolicy, SegmentProvider, SegmentStore,
 };
 
 use super::{InputOrdinal, JournalError, LocalInput};
@@ -154,13 +154,16 @@ impl InputJournal {
         config: QuiverConfig,
         incarnation: u128,
         raw_capacity: u64,
-        load: impl FnOnce(SegmentSeq) -> Result<(RecoveryStart, T), JournalError> + Send + 'static,
+        load: impl FnOnce(ReplayRecovery<'_>) -> Result<(RecoveryStart, T), JournalError>
+        + Send
+        + 'static,
     ) -> Result<(Self, T), JournalError> {
         let (engine, (start, state)) = storage(config, raw_capacity)
             .await?
             .resume_replay_bookmark(OWNER, incarnation)
-            .build_with_replay_check(move |pinned| {
-                let (start, state) = load(pinned.end)?;
+            .build_with_replay_owner(move |recovery| {
+                let pinned = recovery.segments();
+                let (start, state) = load(recovery)?;
                 if pinned.start > start.segment || start.segment > pinned.end {
                     return Err(JournalError::Invalid(
                         "raw bookmark does not cover the checkpoint recovery range",

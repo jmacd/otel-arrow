@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::record_bundle::SlotId;
+use crate::segment::{
+    OpenSegment,
+    test_utils::{TestBundle, make_batch, slot_descriptors, test_fingerprint, test_schema},
+};
+use std::num::NonZeroU64;
 use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 
@@ -12,6 +18,86 @@ fn open(root: &Path, create: bool, mode: DurabilityMode) -> Result<Arc<ReplayBoo
         incarnation: 42,
     };
     Ok(ReplayBookmark::open(root, Some(request), mode)?.expect("explicit replay owner"))
+}
+
+fn segment(text: &str) -> OpenSegment {
+    let batch = make_batch(&test_schema(), &[1], &[text]);
+    let bundle =
+        TestBundle::new(slot_descriptors()).with_payload(SlotId::new(0), test_fingerprint(), batch);
+    let mut segment = OpenSegment::new();
+    let _ = segment.append(&bundle).expect("append checkpoint fixture");
+    segment
+}
+
+/// Scenario: The previously published owner head exactly fits its byte budget; the proposed successor exceeds it.
+/// Guarantees: Both reads and staged writes enforce the cap on the actual file, leaving a recoverable old head and at most one budget of speculative bytes.
+#[test]
+fn owner_checkpoint_enforces_the_physical_limit() {
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("store");
+    let owner = open(&root, true, DurabilityMode::SegmentOnly).unwrap();
+    let files = ReplayCheckpoint::open(owner.clone(), "metrics", NonZeroU64::MAX, true).unwrap();
+    drop(
+        files
+            .publish(segment("old"), |_| Ok::<_, SegmentError>(()))
+            .unwrap(),
+    );
+    let dir = root.join("metrics_checkpoints");
+    let previous = fs::read(dir.join("head.qseg")).unwrap();
+    let size = previous.len() as u64;
+    let files = ReplayCheckpoint::open(
+        owner.clone(),
+        "metrics",
+        NonZeroU64::new(size - 1).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        files.read(),
+        Err(SegmentError::InvalidFormat { .. })
+    ));
+    drop(files);
+    let files =
+        ReplayCheckpoint::open(owner, "metrics", NonZeroU64::new(size).unwrap(), false).unwrap();
+    assert_eq!(files.read().unwrap().file_size() as u64, size);
+    let files = files.finish_recovery().unwrap();
+    let result = files.publish(
+        segment(&"z".repeat(previous.len() * 2)),
+        |_| -> std::result::Result<(), SegmentError> {
+            panic!("over-budget bytes must not reach validation")
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(dir.join("head.qseg")).unwrap(), previous);
+    assert!(fs::metadata(dir.join("head.tmp")).unwrap().len() <= size);
+}
+
+/// Scenario: The staging name changes after the owner validates its segment, with the checkpoint handle as the only remaining lock holder.
+/// Guarantees: The worker retains the raw writer lock during readback and cannot install an unverified replacement under the head name.
+#[test]
+fn owner_readback_cannot_publish_swapped_staging() {
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("store");
+    let owner = open(&root, true, DurabilityMode::SegmentOnly).unwrap();
+    let files = ReplayCheckpoint::open(owner, "metrics", NonZeroU64::MAX, true).unwrap();
+    let files = files
+        .publish(segment("old"), |_| Ok::<_, SegmentError>(()))
+        .unwrap();
+    let dir = root.join("metrics_checkpoints");
+    let previous = fs::read(dir.join("head.qseg")).unwrap();
+    let result = files.publish(segment("next"), |staged| {
+        assert_eq!(staged.bundle_count(), 1);
+        assert!(open(&root, false, DurabilityMode::SegmentOnly).is_err());
+        fs::rename(dir.join("head.tmp"), parent.path().join("validated"))?;
+        fs::write(dir.join("head.tmp"), b"foreign temporary")?;
+        Ok::<_, SegmentError>(())
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(dir.join("head.tmp")).unwrap(),
+        b"foreign temporary"
+    );
+    assert_eq!(fs::read(dir.join("head.qseg")).unwrap(), previous);
 }
 
 async fn publish_first(owner: &Arc<ReplayBookmark>) -> Result<()> {

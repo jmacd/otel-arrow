@@ -361,15 +361,29 @@ impl SegmentReader {
     /// Returns [`SegmentError::ChecksumMismatch`] if CRC validation fails.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SegmentError> {
         let path = path.as_ref();
-        let mut file = File::open(path).map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
+        let file = File::open(path).map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
+        Self::read_file(&file, path, u64::MAX)
+    }
 
+    /// The caller positions the held file at zero. `path` is diagnostic only.
+    pub(crate) fn read_file(
+        mut file: &File,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Self, SegmentError> {
         let file_size = file
             .metadata()
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?
             .len();
 
         // Read entire file into buffer
-        let mut data = vec![0u8; file_size as usize];
+        let size = usize::try_from(file_size)
+            .ok()
+            .filter(|_| file_size <= limit)
+            .ok_or_else(|| SegmentError::InvalidFormat {
+                message: "segment exceeds reader size limit".into(),
+            })?;
+        let mut data = vec![0u8; size];
         file.read_exact(&mut data)
             .map_err(|e| SegmentError::io(path.to_path_buf(), e))?;
 
