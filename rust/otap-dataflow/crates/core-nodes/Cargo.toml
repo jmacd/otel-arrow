@@ -187,6 +187,11 @@ weaver_forge.workspace = true
 weaver_resolver.workspace = true
 weaver_semconv.workspace = true
 
+[[example]]
+name = "metrics_integrator_snapshot"
+required-features = ["durable-buffer"]
+test = true
+
 [[bench]]
 name = "temporal_reaggregation_processor"
 harness = false

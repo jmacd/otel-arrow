@@ -10,7 +10,7 @@ mod counter_pane;
 mod journal;
 pub use checkpoint::{
     CounterCheckpoint, CounterCommit, CounterPoint, CounterReadLease, CounterReader,
-    CounterSnapshot, CounterTemporality, FirstCounter,
+    CounterSnapshot, CounterSourceConfig, CounterTemporality, FirstCounter,
 };
 pub use journal::InputJournal;
 

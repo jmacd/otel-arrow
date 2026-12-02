@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use parking_lot::Mutex;
 use crate::exporters::http_pull::{SnapshotHttpError, SnapshotSource};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
+use serde::Deserialize;
 
 use super::{
     CounterCheckpoint, CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History,
@@ -36,6 +38,47 @@ enum View {
     Published(History),
     Unresolved,
     Closed,
+}
+
+impl View {
+    fn history(&self) -> Result<&History, JournalError> {
+        match self {
+            Self::Published(history) => Ok(history),
+            Self::Unresolved => Err(JournalError::PublicationUnresolved),
+            Self::Closed => Err(JournalError::ReaderClosed),
+        }
+    }
+}
+
+/// Select a fixed-counter instance and output temporality in an embedded pipeline.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterSourceConfig {
+    instance: String,
+    temporality: CounterTemporality,
+}
+
+impl CounterSourceConfig {
+    /// Only readers explicitly exported by the pipeline are visible. A live
+    /// genesis and a full set of lease slots are both valid at setup.
+    pub fn resolve(
+        self,
+        readers: &BTreeMap<String, CounterReader>,
+    ) -> Result<impl SnapshotSource<Lease = CounterReadLease> + use<>, SnapshotHttpError> {
+        if self.instance.trim().is_empty() {
+            return Err(SnapshotHttpError::InvalidRoute("expected an instance name"));
+        }
+        let reader = readers
+            .get(&self.instance)
+            .ok_or_else(|| SnapshotHttpError::UnknownSource(self.instance))?;
+        let _ = reader
+            .state
+            .lock()
+            .view
+            .history()
+            .map_err(|e| SnapshotHttpError::Unavailable(Box::new(e)))?;
+        Ok(reader.clone().http_source(self.temporality))
+    }
 }
 
 /// One selected immutable commit and one read slot. Keep it through the
@@ -91,11 +134,7 @@ impl CounterReader {
         at: Option<CounterCommit>,
     ) -> Result<Option<CounterReadLease>, JournalError> {
         let mut state = self.state.lock();
-        let history = match &state.view {
-            View::Published(history) => history,
-            View::Unresolved => return Err(JournalError::PublicationUnresolved),
-            View::Closed => return Err(JournalError::ReaderClosed),
-        };
+        let history = state.view.history()?;
         let Some(checkpoint) = snapshot::select(history, self.incarnation, at)? else {
             return Ok(None);
         };
@@ -210,6 +249,36 @@ mod tests {
     use super::*;
     use crate::processors::metrics_integrator::InputOrdinal;
     use otel_arrow_dfe_quiver::{BundleIndex, BundleRef, segment::SegmentSeq};
+
+    /// Scenario: A pipeline exposes a live genesis reader and another reader under a different name whose writer becomes unavailable.
+    /// Guarantees: Setup distinguishes missing, unresolved and closed sources, accepts genesis without a lease, and uses only the requested name and scope.
+    #[test]
+    fn resolves_only_the_accessible_named_reader() {
+        let live = ReaderBinding::new(1, NonZeroU16::MIN, &Vec::new());
+        let other = ReaderBinding::new(2, NonZeroU16::MIN, &Vec::new());
+        let readers = BTreeMap::from([
+            ("edge".into(), live.0.clone()),
+            ("other".into(), other.0.clone()),
+        ]);
+        let select = |name: &str| CounterSourceConfig {
+            instance: name.into(),
+            temporality: CounterTemporality::Delta,
+        };
+        assert!(
+            matches!(select("edge").resolve(&BTreeMap::new()), Err(SnapshotHttpError::UnknownSource(name)) if name == "edge")
+        );
+        drop(PendingPublication::new(Some(&other)));
+        assert!(
+            matches!(select("other").resolve(&readers), Err(SnapshotHttpError::Unavailable(e)) if matches!(e.downcast_ref::<JournalError>(), Some(JournalError::PublicationUnresolved)))
+        );
+        drop(other);
+        assert!(
+            matches!(select("other").resolve(&readers), Err(SnapshotHttpError::Unavailable(e)) if matches!(e.downcast_ref::<JournalError>(), Some(JournalError::ReaderClosed)))
+        );
+        let source = select("edge").resolve(&readers).unwrap();
+        drop(readers);
+        assert!(source.latest().unwrap().is_none());
+    }
 
     /// Scenario: A request pins the last confirmed head during staging and the publication future is dropped before confirmation.
     /// Guarantees: New pins report unresolved publication, while the granted lease can still project the prior sealed minute after closure.

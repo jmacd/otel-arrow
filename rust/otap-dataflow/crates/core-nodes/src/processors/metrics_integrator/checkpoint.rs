@@ -26,7 +26,7 @@ use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
 mod reader;
 mod snapshot;
-pub use reader::{CounterReadLease, CounterReader};
+pub use reader::{CounterReadLease, CounterReader, CounterSourceConfig};
 pub use snapshot::{CounterCommit, CounterSnapshot};
 
 #[cfg(test)]
@@ -41,7 +41,8 @@ const MAX_HEAD_BYTES: u64 = 1 << 20;
 const RESULT: SlotId = SlotId::new(0);
 
 /// Reader-selected temporality for a sealed service counter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum CounterTemporality {
     /// Only contributions in this sealed minute.
     Delta,

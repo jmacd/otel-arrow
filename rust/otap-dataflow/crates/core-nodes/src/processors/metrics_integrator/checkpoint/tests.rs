@@ -189,7 +189,7 @@ async fn reads_native_snapshots_by_incarnation_and_commit() {
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn http_pull_serves_one_codec_encoded_commit() {
-    use crate::exporters::http_pull::SnapshotRoute;
+    use crate::exporters::http_pull::{SnapshotRoute, SnapshotRouteConfig};
     use http::{Request, StatusCode, header};
     use otel_arrow_dfe_otap::http::otlp::PROTOBUF_CONTENT_TYPE;
     use otel_arrow_dfe_pdata::proto::opentelemetry::{
@@ -237,9 +237,22 @@ async fn http_pull_serves_one_codec_encoded_commit() {
     assert_eq!(first.headers()[header::CONTENT_TYPE], PROTOBUF_CONTENT_TYPE);
     let slow = first.body().clone();
     drop(first);
+    // Binding the delta route while the only lease is held must not itself
+    // read a checkpoint or take a second slot.
+    let declaration: SnapshotRouteConfig<CounterSourceConfig> =
+        serde_json::from_value(serde_json::json!({
+            "path": path, "source": {"instance": "edge", "temporality": "delta"},
+            "offers": [{"media_type": PROTOBUF_CONTENT_TYPE, "encoding": "otlp-bytes"}],
+            "max_response_bytes": 4096
+        }))
+        .unwrap();
+    let readers = BTreeMap::from([("edge".into(), reader.clone())]);
+    let delta = declaration
+        .bind(&service, |source| source.resolve(&readers))
+        .unwrap();
     let _ = counter.on_wakeup(3 * MINUTE).await.unwrap();
     assert_eq!(
-        route.respond(&get).unwrap_err().response().status(),
+        delta.respond(&get).unwrap_err().response().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
 
@@ -266,14 +279,6 @@ async fn http_pull_serves_one_codec_encoded_commit() {
         (MINUTE, 3 * MINUTE, Some(number_data_point::Value::AsInt(9)))
     );
     let _ = counter.on_wakeup(4 * MINUTE).await.unwrap();
-    let delta = SnapshotRoute::bind(
-        path,
-        reader.clone().http_source(CounterTemporality::Delta),
-        service.clone(),
-        &[(PROTOBUF_CONTENT_TYPE, PdataEncoding::OTLP)],
-        NonZeroUsize::new(4096).unwrap(),
-    )
-    .unwrap();
     let idle = delta.respond(&get).unwrap();
     assert_eq!(idle.status(), StatusCode::OK);
     assert!(

@@ -189,15 +189,18 @@ fn selected_codec_is_used_and_final_size_is_enforced() {
             .with_configuration(CodecsConfig::resolve([&config]))
             .build()
             .unwrap();
-    let route = |limit| {
-        SnapshotRoute::bind(
-            "/snapshot",
-            Logs,
-            codecs.clone(),
-            &[("application/x-pull-test", ENCODING)],
-            NonZeroUsize::new(limit).unwrap(),
-        )
-        .unwrap()
+    let route = |limit: usize| {
+        let declaration: SnapshotRouteConfig<String> = serde_json::from_value(serde_json::json!({
+            "path": "/snapshot", "source": "logs", "max_response_bytes": limit,
+            "offers": [{"media_type": "application/x-pull-test", "encoding": ENCODING.as_str()}]
+        }))
+        .unwrap();
+        declaration
+            .bind(&codecs, |name| match name.as_str() {
+                "logs" => Ok(Logs),
+                _ => Err(SnapshotHttpError::UnknownSource(name)),
+            })
+            .unwrap()
     };
     assert_eq!(
         route(5).respond(&get(&[])).unwrap().body().as_ref(),

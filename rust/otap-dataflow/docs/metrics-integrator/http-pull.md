@@ -23,9 +23,8 @@ The embedded counter now supplies a [read-only handle](readers.md) for the
 one-core demo. A route can pin one commit and pass its owned native
 projection to the negotiated encoder, without opening the input log or
 calling the evaluator. The embedded loopback listener serves one such route.
-Pipeline configuration still needs to resolve named instances and reject an
-unbound or inaccessible reader at startup. Other snapshot sources can supply
-the same semantics.
+An embedded pipeline can now select a named reader in its route declaration.
+Other snapshot sources can supply the same semantics.
 
 1. With no `Accept` header use the configured default. Otherwise determine
    each offer's effective quality from its most specific matching media
@@ -73,6 +72,25 @@ internal failures. No partial payload is returned on encoding failure.
 
 [route]: ../../crates/core-nodes/src/exporters/http_pull/mod.rs
 
+## Selecting a named reader
+
+The [example route YAML][yaml] selects instance `edge`, cumulative output,
+`/snapshot/metrics`, an ordered list of media type and encoding pairs, and
+a response-byte limit. `SnapshotRouteConfig<CounterSourceConfig>` takes the
+signal from the reader and checks each encoder against it. The pipeline
+owner supplies its `CodecService` and a table of explicitly exported
+`CounterReader` handles. Lookup happens once, before the listener opens.
+
+A missing name, closed writer or unresolved publication fails setup. A live
+reader at genesis is valid. Binding neither reads a snapshot nor takes a
+lease; the GET does that later. A route keeps the selected handle even if
+the table is dropped. After a writer restart, bind the route again to its
+new reader. See the [seed and restart walkthrough][walkthrough] for a
+runnable embedding; engine node registration is a separate step.
+
+[yaml]: ../../crates/core-nodes/examples/counter-route.yaml
+[walkthrough]: examples.md#serve-a-sealed-fixture-by-name
+
 ## Loopback listener
 
 An embedder can pass an open Tokio `TcpListener` to
@@ -89,8 +107,8 @@ the listener discards the result before sending headers. A deadline reached
 mid-write closes the socket, so a client can detect an incomplete response.
 The listener retains the snapshot through the final transport write, even
 when the HTTP library has already buffered its bytes. Dropping the serving
-future closes every accepted socket and releases its lease. Pipeline route
-configuration, authenticated remote access and compression remain separate.
+future closes every accepted socket and releases its lease. Authenticated
+remote access and compression remain separate.
 
 [listener]: ../../crates/core-nodes/src/exporters/http_pull/listener.rs
 

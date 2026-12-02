@@ -51,6 +51,49 @@ Select `requests` from `sums` and `aggregate every 1m` by the point's
 and seal. Require the same output series, value and restart behavior; this
 is not a requirement for broader OPL, KQL or PromQL support.
 
+### Serve a sealed fixture by name
+
+The [embedded example][embedded] starts **after ingress**: it supplies the
+aligned native cell that the packed DogStatsD count should produce. It
+exercises the durable counter and a codec-backed protobuf GET using the
+[named reader configuration][route]. It runs on one Tokio thread and uses
+Unix directory locking and fsync. The UDP receiver, text codecs and engine
+node wiring remain F1 work.
+
+From `rust/otap-dataflow` on Linux, choose a **new** state directory under
+an existing parent and a numeric incarnation. Reuse both on every `serve`:
+
+```sh
+run_snapshot() {
+  cargo run --locked -p otel-arrow-dfe-core-nodes --no-default-features \
+    --features durable-buffer --example metrics_integrator_snapshot -- "$@"
+}
+run_snapshot seed ./edge-fixture 42
+run_snapshot serve ./edge-fixture 42 crates/core-nodes/examples/counter-route.yaml
+```
+
+`seed` publishes `commit 1: requests{service="api"} = 7` and exits.
+`serve` recovers the checkpoint, resolves the YAML name `edge`, then prints
+its loopback address. In a second terminal in the same workspace, substitute
+that address below and decode the response with `protoc`:
+
+```sh
+url=http://127.0.0.1:PORT/snapshot/metrics
+proto=../../proto/opentelemetry-proto
+curl --fail --silent --show-error -H 'Accept: application/x-protobuf' "$url" |
+  protoc -I "$proto" \
+    --decode=opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest \
+    opentelemetry/proto/collector/metrics/v1/metrics_service.proto
+```
+
+Expect one monotonic cumulative `requests` Sum, `service="api"`, `as_int: 7`,
+start `60000000000` and end `120000000000`. Fetch again, stop the server with
+Ctrl-C, then repeat **only** `serve` and use its new address. Both reads
+return the same interval and count without re-admission or a new clock cut.
+
+[embedded]: ../../crates/core-nodes/examples/metrics_integrator_snapshot.rs
+[route]: ../../crates/core-nodes/examples/counter-route.yaml
+
 ## F2: Did retrying a minute count it twice?
 
 ```text

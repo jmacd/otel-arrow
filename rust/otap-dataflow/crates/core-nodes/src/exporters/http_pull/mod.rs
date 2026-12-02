@@ -5,10 +5,13 @@
 //! loopback listener or embed the response handler in another HTTP server.
 
 mod accept;
+mod config;
 mod listener;
 #[cfg(test)]
 mod tests;
 
+pub use config::SnapshotRouteConfig;
+use std::borrow::Borrow;
 use std::error::Error;
 use std::num::NonZeroUsize;
 
@@ -42,6 +45,9 @@ pub enum SnapshotHttpError {
     /// Invalid route declaration.
     #[error("invalid snapshot route: {0}")]
     InvalidRoute(&'static str),
+    /// The named instance did not export a reader to this pipeline.
+    #[error("no snapshot reader named {0:?} in this pipeline")]
+    UnknownSource(String),
     /// Source is busy, closed or awaiting recovery.
     #[error("snapshot unavailable: {0}")]
     Unavailable(#[source] Box<dyn Error + Send + Sync>),
@@ -98,6 +104,22 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
         offers: &[(&str, PdataEncoding)],
         max_bytes: NonZeroUsize,
     ) -> Result<Self, SnapshotHttpError> {
+        Self::bind_offers(
+            path,
+            source,
+            codecs,
+            offers.iter().map(|(name, encoding)| (*name, encoding)),
+            max_bytes,
+        )
+    }
+
+    fn bind_offers(
+        path: &str,
+        source: S,
+        codecs: CodecService,
+        offers: impl ExactSizeIterator<Item = (impl AsRef<str>, impl Borrow<PdataEncoding>)>,
+        max_bytes: NonZeroUsize,
+    ) -> Result<Self, SnapshotHttpError> {
         let target: PathAndQuery = path
             .parse()
             .map_err(|_| SnapshotHttpError::InvalidRoute("expected an absolute path"))?;
@@ -106,7 +128,7 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
                 "expected an exact path without query or fragment",
             ));
         }
-        if offers.is_empty() || offers.len() > 16 {
+        if !(1..=16).contains(&offers.len()) {
             return Err(SnapshotHttpError::InvalidRoute(
                 "expected 1 to 16 media offers",
             ));
@@ -117,13 +139,14 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
         };
         let mut bound: Vec<Offer> = Vec::with_capacity(offers.len());
         for (name, encoding) in offers {
+            let name = name.as_ref();
             let media = accept::offer(name)?;
             if bound.iter().any(|o| o.media.same_offer(&media)) {
                 return Err(SnapshotHttpError::InvalidRoute("duplicate media offer"));
             }
             let content_type = HeaderValue::from_str(name)
                 .map_err(|_| SnapshotHttpError::InvalidRoute("invalid Content-Type"))?;
-            let plan = EncodingPlan::resolve(codecs.registry(), encoding, policy)?;
+            let plan = EncodingPlan::resolve(codecs.registry(), encoding.borrow(), policy)?;
             plan.codec().require_encoder(signal)?;
             bound.push(Offer {
                 media,
