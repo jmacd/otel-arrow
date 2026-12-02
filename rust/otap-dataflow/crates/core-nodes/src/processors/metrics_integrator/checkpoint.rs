@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use super::journal::{RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
+mod snapshot;
+pub use snapshot::{CounterCommit, CounterSnapshot};
+
 #[cfg(test)]
 mod tests;
 
@@ -107,15 +110,19 @@ impl CounterCheckpoint {
     /// Read either projection at this cut, without consuming any state.
     #[must_use]
     pub fn point(&self, service: &str, temporality: CounterTemporality) -> Option<CounterPoint> {
-        let (start, value) = match temporality {
-            CounterTemporality::Delta => (self.boundary - MINUTE, self.by_service.get(service)?),
-            CounterTemporality::Cumulative => (self.epoch_start, self.cumulative.get(service)?),
-        };
+        let (start, counts) = self.projection(temporality);
         Some(CounterPoint {
             start,
             end: self.boundary,
-            value: *value,
+            value: *counts.get(service)?,
         })
+    }
+
+    fn projection(&self, temporality: CounterTemporality) -> (u64, &BTreeMap<String, i64>) {
+        match temporality {
+            CounterTemporality::Delta => (self.boundary - MINUTE, &self.by_service),
+            CounterTemporality::Cumulative => (self.epoch_start, &self.cumulative),
+        }
     }
 }
 

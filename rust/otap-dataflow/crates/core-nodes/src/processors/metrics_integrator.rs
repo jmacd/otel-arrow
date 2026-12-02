@@ -8,7 +8,10 @@
 mod checkpoint;
 mod counter_pane;
 mod journal;
-pub use checkpoint::{CounterCheckpoint, CounterPoint, CounterTemporality, FirstCounter};
+pub use checkpoint::{
+    CounterCheckpoint, CounterCommit, CounterPoint, CounterSnapshot, CounterTemporality,
+    FirstCounter,
+};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
@@ -111,6 +114,16 @@ pub enum JournalError {
         /// Error from the bookmark durability barrier.
         #[source]
         source: otel_arrow_dfe_quiver::QuiverError,
+    },
+    /// The caller's snapshot token belongs to a different store incarnation.
+    #[error(
+        "counter snapshot belongs to incarnation {requested}, not the open incarnation {current}"
+    )]
+    SnapshotIncarnation {
+        /// Incarnation in the requested token.
+        requested: u128,
+        /// Incarnation of the open instance.
+        current: u128,
     },
     /// An as-of read requested a commit older than the retained snapshots.
     #[error("counter commit {requested} expired; earliest available commit is {earliest}")]

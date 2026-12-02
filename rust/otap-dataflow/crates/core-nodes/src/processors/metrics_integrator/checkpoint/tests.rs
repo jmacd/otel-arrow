@@ -95,6 +95,95 @@ fn cutoff() -> LocalInput {
     }
 }
 
+/// Scenario: A reader selects the first commit, the writer advances and restarts, then publishes an idle third minute.
+/// Guarantees: Owned native snapshots outlive the writer; replay returns the same as-of data, and an empty seal, a future commit, a foreign token and expired history remain distinct.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn reads_native_snapshots_by_incarnation_and_commit() {
+    use CounterTemporality::{Cumulative, Delta};
+    use otel_arrow_dfe_pdata::testing::round_trip::decode_metrics;
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut counter = FirstCounter::create(config.clone(), INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let _ = counter
+        .admit(vec![LocalInput::Metrics(fixture())])
+        .await
+        .unwrap();
+    assert!(
+        counter.snapshot(None, Cumulative).unwrap().is_none(),
+        "a read must not seal raw input"
+    );
+    let _ = counter.on_wakeup(2 * MINUTE).await.unwrap().unwrap();
+    let first = counter.snapshot(None, Cumulative).unwrap().unwrap();
+    assert_eq!(
+        (
+            first.commit.incarnation,
+            first.commit.sequence.get(),
+            first.boundary
+        ),
+        (INCARNATION, 1, 2 * MINUTE)
+    );
+    let second_id = CounterCommit {
+        sequence: NonZeroU64::new(2).unwrap(),
+        ..first.commit
+    };
+    assert!(counter.snapshot(Some(second_id), Delta).unwrap().is_none());
+    let _ = counter.on_wakeup(3 * MINUTE).await.unwrap().unwrap();
+    let second = counter.snapshot(Some(second_id), Delta).unwrap().unwrap();
+    assert_eq!(second.metrics.num_items(), 1);
+    drop(counter);
+    let mut counter = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    let prior = counter
+        .snapshot(Some(first.commit), Cumulative)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.commit, first.commit);
+    assert_eq!(
+        decode_metrics(prior.metrics.into()),
+        decode_metrics(first.metrics.into())
+    );
+    assert_eq!(
+        counter
+            .snapshot(None, Cumulative)
+            .unwrap()
+            .unwrap()
+            .metrics
+            .num_items(),
+        2
+    );
+    let foreign = CounterCommit {
+        incarnation: 42,
+        ..second_id
+    };
+    assert!(matches!(
+        counter.snapshot(Some(foreign), Delta),
+        Err(JournalError::SnapshotIncarnation { .. })
+    ));
+    let _ = counter.on_wakeup(4 * MINUTE).await.unwrap().unwrap();
+    let idle = counter.snapshot(None, Delta).unwrap().unwrap();
+    assert_eq!((idle.commit.sequence.get(), idle.boundary), (3, 4 * MINUTE));
+    assert!(
+        decode_metrics(idle.metrics.into())
+            .resource_metrics
+            .is_empty()
+    );
+    assert!(matches!(
+        counter.snapshot(Some(first.commit), Cumulative),
+        Err(JournalError::HistoryExpired {
+            requested: 1,
+            earliest: 2
+        })
+    ));
+    assert_eq!(
+        counter.journal.accepted_through().unwrap().unwrap().0.get(),
+        4
+    );
+}
+
 /// Scenario: Metric WAL writes, rotations and segments fill the ordinary raw quota before the first timer deadline.
 /// Guarantees: Rejected groups do not schedule a cutoff; the due timer seals 7 using the reserve and intake resumes at the next ordinal after restart.
 #[tokio::test]

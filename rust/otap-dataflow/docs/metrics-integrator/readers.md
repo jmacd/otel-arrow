@@ -13,7 +13,22 @@ For the [embedded fixed counter](commits.md#local-minute-checkpoints),
 `checkpoint_at(P)` selects one of the two retained commits in the open
 incarnation. `point(service, temporality)` returns the interval and count
 for that commit. An observed zero is a point; a missing delta is `None`.
-HTTP read leases and durable follower cursors below are separate work.
+`snapshot(None, temporality)` selects the latest commit and returns an owned
+native OTAP projection. Pass its `CounterCommit` token back to
+`snapshot(Some(token), temporality)` to read that same cut in either
+temporality, including after reopening the instance. A future sequence or
+genesis returns no snapshot; an expired sequence or another incarnation
+returns an error.
+
+Nonempty projections contain one monotonic integer Sum named `requests`,
+unit `1`, in the `metrics_integrator` instrumentation scope. Each point has
+only the string `service` attribute. Delta uses the minute start; cumulative
+uses the output epoch start. Both end at the selected seal. A seal with no
+points for the requested projection still returns its token and boundary,
+with an empty metrics payload. Tokens and raw journal positions are not
+metric labels. The owned tables can be encoded after the writer advances or
+closes without pinning a journal segment. HTTP serving, request limits and
+durable follower cursors below are separate work.
 
 ## Pin for a read, register for delivery
 
