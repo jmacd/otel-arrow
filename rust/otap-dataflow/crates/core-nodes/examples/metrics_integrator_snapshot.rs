@@ -1,73 +1,99 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Seed the post-ingress edge-count fixture or serve a previously sealed cut.
+//! Seal a captured or live DogStatsD datagram, then serve the recovered cut.
 
 use otel_arrow_dfe_core_nodes::exporters::http_pull::SnapshotRouteConfig;
 use otel_arrow_dfe_core_nodes::processors::metrics_integrator::{
     CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
 };
+use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{CounterIngress, Dialect, LineCounts};
 use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
-use otel_arrow_dfe_pdata::encode::encode_metrics_otap_batch;
-use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
-use otel_arrow_dfe_pdata::proto::opentelemetry::{
-    common::v1::{AnyValue, InstrumentationScope, KeyValue},
-    metrics::v1::{
-        AggregationTemporality, Metric, MetricsData, NumberDataPoint, ResourceMetrics,
-        ScopeMetrics, Sum,
-    },
-    resource::v1::Resource,
-};
 use otel_arrow_dfe_quiver::QuiverConfig;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
-use tokio::net::TcpListener;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::{TcpListener, UdpSocket};
 
-const EPOCH: u64 = 60_000_000_000;
+const MINUTE: u64 = 60_000_000_000;
+const FIXTURE_EPOCH: u64 = MINUTE;
 const RAW_CAPACITY: u64 = 256 << 20;
 const TIMEOUT_MS: NonZeroU32 = NonZeroU32::new(5000).expect("positive example timeout");
-const USAGE: &str =
-    "expected: seed NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml";
+const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]";
 
-fn edge_count() -> Result<LocalInput, Box<dyn Error>> {
-    let point = NumberDataPoint::build()
-        .attributes(vec![KeyValue::new("service", AnyValue::new_string("api"))])
-        .start_time_unix_nano(EPOCH)
-        .time_unix_nano(EPOCH + 10_000_000_000)
-        .value_int(7i64)
-        .finish();
-    let metric = Metric::build()
-        .name("requests".to_owned())
-        .unit("1".to_owned())
-        .data_sum(Sum::new(AggregationTemporality::Delta, true, vec![point]))
-        .finish();
-    let data = MetricsData::new(vec![ResourceMetrics::new(
-        Resource::build()
-            .attributes(vec![KeyValue::new(
-                "network.peer.address",
-                AnyValue::new_string("127.0.0.1"),
-            )])
-            .finish(),
-        vec![ScopeMetrics::new(
-            InstrumentationScope::build()
-                .name("statsd".to_owned())
-                .finish(),
-            vec![metric],
-        )],
-    )]);
-    let OtapArrowRecords::Metrics(records) = encode_metrics_otap_batch(&data)? else {
-        return Err("fixture did not encode as native metrics".into());
-    };
-    Ok(LocalInput::Metrics(records))
+fn utc_now() -> Result<u64, Box<dyn Error>> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?)
 }
 
-async fn seed(config: QuiverConfig, incarnation: u128) -> Result<(), Box<dyn Error>> {
-    let mut writer = FirstCounter::create(config, incarnation, RAW_CAPACITY, EPOCH).await?;
-    let _ = writer.admit(vec![edge_count()?]).await?;
+async fn receive_one(
+    socket: &UdpSocket,
+    input: &mut CounterIngress,
+) -> Result<(u64, LineCounts), Box<dyn Error>> {
+    // Fit a full conventional UDP payload, including one over our parser's
+    // smaller byte limit. Never pass a truncated prefix to the parser.
+    let mut buffer = vec![0; 65536];
+    let (size, peer) = socket.recv_from(&mut buffer).await?;
+    let received = utc_now()?;
+    Ok((
+        received,
+        input.observe(peer.ip(), received, &buffer[..size])?,
+    ))
+}
+
+async fn wait_until(boundary: u64) -> Result<(), Box<dyn Error>> {
+    loop {
+        let remaining = boundary.saturating_sub(utc_now()?);
+        if remaining == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_nanos(remaining)).await;
+    }
+}
+
+async fn seed(config: QuiverConfig, incarnation: u128, live: bool) -> Result<(), Box<dyn Error>> {
+    let mut input = CounterIngress::new(Dialect::DogStatsdV11);
+    let (received, counts) = if live {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        writeln!(
+            io::stdout().lock(),
+            "Send one DogStatsD datagram to {}",
+            socket.local_addr()?
+        )?;
+        tokio::time::timeout(Duration::from_secs(120), receive_one(&socket, &mut input)).await??
+    } else {
+        let received = FIXTURE_EPOCH + 1;
+        (
+            received,
+            input.observe(
+                Ipv4Addr::LOCALHOST.into(),
+                received,
+                b"requests:3:4|c|#service:api",
+            )?,
+        )
+    };
+    if counts.accepted == 0 {
+        return Err(format!("no counter line accepted: {counts:?}").into());
+    }
+    writeln!(io::stdout().lock(), "Datagram: {counts:?}")?;
+    let epoch = (received - 1) / MINUTE * MINUTE;
+    let cell_end = input.next_cell_end().ok_or("missing counter cell")?;
+    let mut writer = FirstCounter::create(config, incarnation, RAW_CAPACITY, epoch).await?;
+    if live {
+        wait_until(cell_end).await?;
+    }
+    let metrics = input.flush_next(cell_end)?.ok_or("cell was not closed")?;
+    let _ = writer.admit(vec![LocalInput::Metrics(metrics)]).await?;
+    if live {
+        wait_until(epoch + MINUTE).await?;
+    }
     let head = writer
-        .on_wakeup(2 * EPOCH)
+        .on_wakeup(epoch + MINUTE)
         .await?
         .ok_or("minute was not sealed")?;
     let point = head
@@ -75,7 +101,7 @@ async fn seed(config: QuiverConfig, incarnation: u128) -> Result<(), Box<dyn Err
         .ok_or("missing service=api")?;
     writeln!(
         io::stdout().lock(),
-        "commit {}: requests{{service=\"api\"}} = {}",
+        "commit {}: requests{{service=\"api\"}} = {} (epoch_ns={epoch})",
         head.sequence,
         point.value
     )?;
@@ -91,12 +117,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let incarnation = incarnation.parse::<u128>()?;
     let config = QuiverConfig::builder().data_dir(directory).build()?;
     match (mode.as_str(), rest) {
-        ("seed", []) => seed(config, incarnation).await?,
-        ("serve", [route_file]) => {
+        ("seed" | "seed-udp", []) => seed(config, incarnation, mode == "seed-udp").await?,
+        ("serve", [route_file, epoch @ ..]) if epoch.len() <= 1 => {
+            let epoch = epoch
+                .first()
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(FIXTURE_EPOCH);
             let declaration: SnapshotRouteConfig<CounterSourceConfig> =
                 serde_yaml::from_slice(&tokio::fs::read(route_file).await?)?;
             let services = PipelineRuntimeServices::new(Default::default())?;
-            let mut writer = FirstCounter::resume(config, incarnation, RAW_CAPACITY, EPOCH).await?;
+            let mut writer = FirstCounter::resume(config, incarnation, RAW_CAPACITY, epoch).await?;
             let readers = BTreeMap::from([("edge".into(), writer.bind_reader(NonZeroU16::MIN)?)]);
             let route = declaration.bind(services.codecs(), |source| source.resolve(&readers))?;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -119,8 +150,56 @@ async fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use http::{Request, StatusCode};
-    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{metric, number_data_point};
+    use otel_arrow_dfe_pdata::proto::opentelemetry::{
+        common::v1::{AnyValue, KeyValue},
+        metrics::v1::{AggregationTemporality, MetricsData, metric, number_data_point},
+    };
     use prost::Message;
+
+    /// Scenario: A real loopback UDP socket receives an oversized datagram with a valid prefix, then two valid counter lines.
+    /// Guarantees: The first datagram leaves no state; the second supplies one socket receipt time for two accepted lines.
+    #[tokio::test]
+    async fn receives_complete_datagrams() -> Result<(), Box<dyn Error>> {
+        use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{
+            CELL_NS, CounterIngressError, MAX_DATAGRAM_BYTES,
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let sender = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut ingress = CounterIngress::new(Dialect::DogStatsdV11);
+        let mut packet = b"requests:7|c|#service:api\n".to_vec();
+        packet.resize(MAX_DATAGRAM_BYTES + 1, b'x');
+        let addr = socket.local_addr()?;
+        let _ = sender.send_to(&packet, addr).await?;
+        let err = tokio::time::timeout(Duration::from_secs(60), receive_one(&socket, &mut ingress))
+            .await?
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(CounterIngressError::DatagramTooLarge)
+        ));
+        assert!(ingress.next_cell_end().is_none());
+        let _ = sender
+            .send_to(
+                b"requests:3|c|#service:api\nrequests:4|c|#service:api",
+                addr,
+            )
+            .await?;
+        let (received, counts) =
+            tokio::time::timeout(Duration::from_secs(60), receive_one(&socket, &mut ingress))
+                .await??;
+        assert_eq!(
+            counts,
+            LineCounts {
+                accepted: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            ingress.next_cell_end(),
+            Some(received.div_ceil(CELL_NS) * CELL_NS)
+        );
+        Ok(())
+    }
 
     /// Scenario: A fresh edge-count fixture is sealed, closed, and served twice from the example's YAML after recovery.
     /// Guarantees: Both GETs select the named reader and return the same cumulative seven for the original epoch and minute without reseeding.
@@ -131,8 +210,8 @@ mod tests {
         let config = QuiverConfig::builder()
             .data_dir(parent.path().join("edge"))
             .build()?;
-        seed(config.clone(), 42).await?;
-        let mut writer = FirstCounter::resume(config, 42, RAW_CAPACITY, EPOCH).await?;
+        seed(config.clone(), 42, false).await?;
+        let mut writer = FirstCounter::resume(config, 42, RAW_CAPACITY, FIXTURE_EPOCH).await?;
         let declaration: SnapshotRouteConfig<CounterSourceConfig> =
             serde_yaml::from_str(include_str!("counter-route.yaml"))?;
         let services = PipelineRuntimeServices::new(Default::default())?;
@@ -166,7 +245,11 @@ mod tests {
                     point.time_unix_nano,
                     point.value
                 ),
-                (EPOCH, 2 * EPOCH, Some(number_data_point::Value::AsInt(7)))
+                (
+                    FIXTURE_EPOCH,
+                    FIXTURE_EPOCH + MINUTE,
+                    Some(number_data_point::Value::AsInt(7))
+                )
             );
         }
         Ok(())

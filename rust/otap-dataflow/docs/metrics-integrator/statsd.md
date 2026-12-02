@@ -86,6 +86,43 @@ colon; distinctness requires bounded membership and a defined overflow
 outcome, not a point of value `1` for every line. Cover all six wire types
 before claiming DogStatsD v1.1 metrics compatibility.
 
+## Embedded counter ingress
+
+[`CounterIngress`][ingress] implements the nonnegative, unit-`1` counter
+profile. Select `Dialect::Statsd` or `Dialect::DogStatsdV11` for the
+socket. Pass the **complete** datagram, peer IP (without port), and receipt
+time to `observe`. The [one-datagram UDP example][udp-example] does this
+immediately after `recv_from`, with a buffer large enough for a full UDP
+payload. Its `seed` mode uses the same parser with a fixed receipt clock.
+
+Both dialects accept `name:value|c` and an optional `|@rate`. DogStatsD
+also accepts packed values and `|#key:value,...`. Keyed tags must be unique,
+nonempty printable ASCII without whitespace. Tag order does not create
+another series. Counts and rates use fixed-point decimals (up to nine
+fractional digits); **each** weighted increment and the cell total must
+fit exactly in a nonnegative `i64`. An invalid packed tail, duplicate tag,
+or overflow leaves the whole line unapplied. `observe` reports accepted,
+invalid, unsupported and capacity-limited lines separately.
+
+The limits are 8192 bytes and 64 lines per datagram, 1024 bytes per line,
+128 bytes per metric name, eight tags of up to 128 bytes each, and 32
+packed fields including empty fields. A datagram over its byte or line
+limit is rejected as a unit. Up to two nonempty ten-second cells may be
+open, each with at most 1024 sender/metric/tag combinations. At capacity,
+existing combinations can still advance. No sender is merged or evicted.
+
+Use `next_cell_end()` to arm the owner's timer. After processing captured
+receipts through a horizon, call `flush_next(horizon)` until it returns
+`None`. Each call hands off at most one elapsed nonempty cell as native
+Arrow: one resource per peer, a `statsd` scope, and one integer delta Sum
+point per series. The owner must deliver that batch to the downstream
+admission path. A delayed flush preserves interval ends; an arrival behind
+the closed horizon cannot reopen a cell. Continuous engine scheduling and
+additional metric types remain separate steps.
+
+[ingress]: ../../crates/core-nodes/src/receivers/statsd_receiver/mod.rs
+[udp-example]: examples.md#seed-the-same-counter-from-udp
+
 ## Serving the socket
 
 Signal ready only after dialect, mappings, grid binding and limits validate,

@@ -1,6 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+/// Embedded UDP StatsD counter ingestion.
+pub mod statsd_receiver;
+
 /// Topic receiver.
 #[cfg(feature = "topic")]
 pub mod topic_receiver;

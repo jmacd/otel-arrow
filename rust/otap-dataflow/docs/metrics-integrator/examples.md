@@ -53,12 +53,13 @@ is not a requirement for broader OPL, KQL or PromQL support.
 
 ### Serve a sealed fixture by name
 
-The [embedded example][embedded] starts **after ingress**: it supplies the
-aligned native cell that the packed DogStatsD count should produce. It
-exercises the durable counter and a codec-backed protobuf GET using the
-[named reader configuration][route]. It runs on one Tokio thread and uses
-Unix directory locking and fsync. The UDP receiver, text codecs and engine
-node wiring remain F1 work.
+The [embedded example][embedded] parses the literal DogStatsD datagram
+`requests:3:4|c|#service:api` into a native ten-second cell, seals the
+durable counter, and serves a protobuf GET using the [named reader
+configuration][route]. `seed` supplies a fixed receipt time for a repeatable
+fixture; `seed-udp` below uses the socket peer and UTC clock. Both run on
+one Tokio thread with Unix directory locking and fsync. The continuous
+receiver, text codecs and engine node wiring remain F1 work.
 
 From `rust/otap-dataflow` on Linux, choose a **new** state directory under
 an existing parent and a numeric incarnation. Reuse both on every `serve`:
@@ -72,7 +73,7 @@ run_snapshot seed ./edge-fixture 42
 run_snapshot serve ./edge-fixture 42 crates/core-nodes/examples/counter-route.yaml
 ```
 
-`seed` publishes `commit 1: requests{service="api"} = 7` and exits.
+`seed` publishes commit 1 with `requests{service="api"} = 7` and exits.
 `serve` recovers the checkpoint, resolves the YAML name `edge`, then prints
 its loopback address. In a second terminal in the same workspace, substitute
 that address below and decode the response with `protoc`:
@@ -93,6 +94,31 @@ return the same interval and count without re-admission or a new clock cut.
 
 [embedded]: ../../crates/core-nodes/examples/metrics_integrator_snapshot.rs
 [route]: ../../crates/core-nodes/examples/counter-route.yaml
+
+### Seed the same counter from UDP
+
+Use a fresh directory: `run_snapshot seed-udp ./edge-live 43`. It prints an
+ephemeral loopback UDP address and waits up to two minutes for **one**
+DogStatsD datagram. In another terminal, substitute the printed port:
+
+```sh
+python3 -c 'import socket, sys; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"requests:3:4|c|#service:api", ("127.0.0.1", int(sys.argv[1])))' PORT
+```
+
+The example reports line outcomes, admits the native cell at its natural
+end, and publishes at the next UTC minute boundary. The **commit** line
+confirms durable publication and prints `epoch_ns`. Use that value to
+recover the live fixture:
+
+```sh
+run_snapshot serve ./edge-live 43 crates/core-nodes/examples/counter-route.yaml EPOCH_NS
+```
+
+Decode the GET as above: expect `7` from `EPOCH_NS` through
+`EPOCH_NS + 60000000000`. To compare unpacked input, seed another fresh
+directory with `requests:3|c|#service:api\nrequests:4|c|#service:api` as a
+single datagram (a newline between lines). Its count is also `7`; its
+timestamps follow its own receipt.
 
 ## F2: Did retrying a minute count it twice?
 
