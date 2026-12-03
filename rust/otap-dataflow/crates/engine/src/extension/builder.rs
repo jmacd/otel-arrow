@@ -858,6 +858,30 @@ impl ExtensionBundleBuilder {
         }
     }
 
+    /// Host a local service that reads recovered pipeline state. The startup
+    /// callback runs once on the runtime after processor recovery and before
+    /// receivers start. It must do only bounded, nonblocking setup. Failure
+    /// aborts startup; the returned future runs under extension supervision
+    /// until shutdown, when it is dropped (including any in-flight work).
+    pub fn background_after_recovery<F, S>(self, bind: F) -> Result<ExtensionBundle, Error>
+    where
+        F: FnOnce(&crate::runtime_services::PipelineRuntimeServices) -> Result<S, Error> + 'static,
+        S: Future<Output = Result<(), Error>> + 'static,
+    {
+        let name = self.name.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let service = super::bound_service::BoundService::new(rx);
+        let mut bundle = self.background().local(std::rc::Rc::new(service)).build()?;
+        bundle.pipeline_binding = Some(Box::new(move |services| {
+            let run = bind(services)?;
+            tx.send(Box::pin(run))
+                .map_err(|_| Error::ExtensionExitedBeforeShutdown {
+                    extension: name.to_string(),
+                })
+        }));
+        Ok(bundle)
+    }
+
     /// Build the [`ExtensionBundle`].
     ///
     /// At least one variant (local or shared) is statically guaranteed

@@ -112,6 +112,10 @@ Exporters send data out of a pipeline.
 
 ## Feature Aggregates
 
+The `http-pull` feature adds the experimental
+[`extension:http_pull`](src/exporters/http_pull/README.md) to `core-exporters`.
+It exports snapshots over loopback HTTP without an incoming pdata edge.
+
 - `core-nodes`: enables all core receivers, processors, and exporters.
 - `core-receivers`: enables all core receivers.
 - `core-processors`: enables processors with optional dependency subtrees.

@@ -1989,6 +1989,60 @@ fn active_dual_variant_probes_are_independent() {
     }));
 }
 
+/// Scenario: Shutdown arrives either before a recovered service is bound or while its serving future is pending.
+/// Guarantees: No serving work starts during early extension readiness; shutdown joins the extension and drops its owned work in both phases.
+#[tokio::test]
+async fn recovered_service_runs_only_after_binding_and_releases_work_on_stop() {
+    for bind in [false, true] {
+        let (n, u, c) = ext_config("snap");
+        let (started, mut observed) = tokio::sync::oneshot::channel();
+        let (held, mut released) = tokio::sync::oneshot::channel::<()>();
+        let mut bundle = ExtensionWrapper::builder(n, u, &c)
+            .background_after_recovery(move |_| {
+                Ok(async move {
+                    started.send(()).unwrap();
+                    let _hold_until_cancel = held;
+                    std::future::pending().await
+                })
+            })
+            .unwrap();
+        let wrapper = bundle.take_local().unwrap();
+        let ctrl = wrapper.extension_control_sender().unwrap();
+        let run = wrapper.start(test_metrics_reporter());
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(futures::poll!(&mut observed).is_pending());
+        if bind {
+            bundle.pipeline_binding.take().unwrap()(
+                &crate::testing::test_pipeline_runtime_services(),
+            )
+            .unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            observed.try_recv().unwrap();
+        }
+        let deadline = Instant::now();
+        ctrl.send(ExtensionControlMsg::Shutdown {
+            deadline,
+            reason: "stop".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.await.unwrap().deadline(), deadline);
+        if !bind {
+            assert!(matches!(
+                bundle.pipeline_binding.take().unwrap()(
+                    &crate::testing::test_pipeline_runtime_services()
+                ),
+                Err(Error::ExtensionExitedBeforeShutdown { .. })
+            ));
+        }
+        assert_eq!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+}
+
 #[test]
 fn background_without_with_readiness_probe_has_no_probe_or_signaller() {
     let (n, u, c) = ext_config("bg_no_probe_shared");

@@ -2,7 +2,7 @@
 
 [Worklist](../metrics-integrator-worklist.md) | [Reader contract](readers.md)
 
-The proposed endpoint receives a **GET** and exports **pipeline data** in
+The endpoint receives a **GET** and exports **pipeline data** in
 the response. It neither accepts OTLP pushes nor contacts scrape targets.
 [`receiver:prometheus`][scraper] is a client. Keep this listener distinct
 from the [admin endpoint](../admin/README.md), which reports engine telemetry,
@@ -95,11 +95,15 @@ At readiness, `route_config.bind_pipeline(&services)` resolves the name
 and encoders within that generation. All routes to the instance share the
 writer's lease limit. Shutdown withdraws the name; an old route can finish
 sending an already pinned response but cannot acquire another snapshot.
-Bind again on restart. The host owns the listener; the node option only
+Bind again on restart. The [HTTP pull extension][host] does this for the
+configured pipeline: it resolves the reader and opens the listener after
+processor recovery, before receiver startup. On shutdown it closes the
+socket and releases in-flight leases. The writer option by itself only
 makes the read handle available.
 
 [yaml]: ../../crates/core-nodes/examples/counter-route.yaml
 [walkthrough]: examples.md#serve-a-sealed-fixture-by-name
+[host]: ../../crates/core-nodes/src/exporters/http_pull/README.md
 
 ## Loopback listener
 

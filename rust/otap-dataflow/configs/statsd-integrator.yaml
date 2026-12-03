@@ -10,6 +10,22 @@ groups:
   default:
     pipelines:
       main:
+        extensions:
+          snapshot:
+            type: extension:http_pull
+            config:
+              listening_addr: "127.0.0.1:9464"
+              max_connections: 4
+              connection_timeout_ms: 5000
+              route:
+                path: /snapshot/metrics
+                source:
+                  instance: edge
+                  temporality: cumulative
+                max_response_bytes: 4096
+                offers:
+                  - media_type: application/x-protobuf
+                    encoding: otlp-bytes
         nodes:
           counters:
             type: receiver:statsd
@@ -24,6 +40,7 @@ groups:
               epoch_start_unix_nano: ${env:INTEGRATOR_EPOCH_NS}
               raw_capacity_bytes: 268435456
               lateness: 2s
+              max_snapshot_leases: 4
         connections:
           - from: counters
             to: record

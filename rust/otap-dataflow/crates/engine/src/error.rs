@@ -444,6 +444,15 @@ pub enum Error {
         extension: String,
     },
 
+    /// A hosted extension could not bind or operate its service.
+    #[error("Extension `{extension}`: {source}")]
+    ExtensionService {
+        /// Id of the extension in the pipeline.
+        extension: ExtensionId,
+        /// Original service diagnostic.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// An opted-in extension did not signal ready within its configured timeout.
     #[error(
         "Extension `{extension}` ({variant}) did not signal readiness within {timeout:?}; \
@@ -632,6 +641,7 @@ impl Error {
             Error::IoError { .. } => "IoError",
             Error::JoinTaskError { .. } => "JoinTaskError",
             Error::ExtensionExitedBeforeShutdown { .. } => "ExtensionExitedBeforeShutdown",
+            Error::ExtensionService { .. } => "ExtensionService",
             Error::ExtensionReadinessTimeout { .. } => "ExtensionReadinessTimeout",
             Error::ExtensionReadinessSignallerDropped { .. } => {
                 "ExtensionReadinessSignallerDropped"

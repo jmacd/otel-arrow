@@ -299,7 +299,11 @@ pub struct ExtensionBundle {
     local: Option<ExtensionWrapper>,
     /// The shared (Send) extension variant, if any.
     shared: Option<ExtensionWrapper>,
+    pub(crate) pipeline_binding: Option<PipelineBinding>,
 }
+
+pub(crate) type PipelineBinding =
+    Box<dyn FnOnce(&crate::runtime_services::PipelineRuntimeServices) -> Result<(), Error>>;
 
 impl ExtensionWrapper {
     /// Returns the name of this extension.
@@ -689,7 +693,11 @@ impl ExtensionBundle {
         local: Option<ExtensionWrapper>,
         shared: Option<ExtensionWrapper>,
     ) -> Self {
-        ExtensionBundle { local, shared }
+        ExtensionBundle {
+            local,
+            shared,
+            pipeline_binding: None,
+        }
     }
 
     /// Returns a reference to the local extension variant, if any.
@@ -748,6 +756,13 @@ impl ExtensionBundle {
             .or(self.shared.as_ref())
             .map(|w| w.name().to_string())
             .unwrap_or_else(|| "<empty bundle>".to_string());
+        if self.pipeline_binding.is_some() {
+            return Err(crate::capability::registry::Error::InternalError {
+                message: format!(
+                    "background service '{bundle_name}' must not advertise capabilities"
+                ),
+            });
+        }
         if !capabilities.shared.is_empty() && self.shared.is_none() {
             return Err(crate::capability::registry::Error::InternalError {
                 message: format!(

@@ -53,13 +53,13 @@ is not a requirement for broader OPL, KQL or PromQL support.
 ### Run the registered writer
 
 The [terminal pipeline](../../configs/statsd-integrator.yaml) runs the StatsD
-receiver and the durable writer on one Linux core. From `rust/otap-dataflow`,
+receiver, durable writer and HTTP snapshot service on one Linux core. From `rust/otap-dataflow`,
 build the binaries first. Then choose a fresh private instance and compute its
 epoch once, close to the first packet:
 
 ```sh
 cargo build --locked --bin df_engine --no-default-features \
-  --features statsd,metrics-integrator,crypto-ring
+  --features statsd,metrics-integrator,http-pull,crypto-ring
 cargo build --locked -p otel-arrow-dfe-core-nodes --example metrics_integrator_snapshot \
   --no-default-features --features durable-buffer
 snapshot=./target/debug/examples/metrics_integrator_snapshot
@@ -71,22 +71,28 @@ export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 60 * 60000000000 ))
 
 Use the corresponding binary paths if `CARGO_TARGET_DIR` is set. Save the
 epoch with the deployment configuration. Once the pipeline is ready, send
-`requests:3:4|c|#service:api` to `127.0.0.1:8125` over UDP. Wait for
-`processor.metrics_integrator`'s `sealed.unix.nano` to reach the end of the
-packet's minute, then stop the engine. With the writer stopped, inspect the
-original instance:
+the packed datagram once from a second terminal:
+
+```sh
+python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"requests:3:4|c|#service:api", ("127.0.0.1", 8125))'
+```
+
+Wait for `processor.metrics_integrator`'s `sealed.unix.nano` to reach the
+end of the packet's minute. Decode two GETs as shown below, using
+`url=http://127.0.0.1:9464/snapshot/metrics`. After durable admission both
+must show cumulative `requests{service="api"} = 7`. A GET at genesis returns
+`204`. Stop the engine, rerun it with the **original** environment, and read
+the same URL again without resending. The output epoch and count persist;
+an idle seal may have advanced the end timestamp.
+
+For offline inspection only, stop the engine and run:
 
 ```sh
 "$snapshot" serve-instance "$INTEGRATOR_STATE_DIR" 42 edge "$INTEGRATOR_EPOCH_NS" \
   crates/core-nodes/examples/counter-route.yaml
 ```
 
-Decode two GETs against the printed address as below. After a successful
-admission the cumulative `requests` point for `service=api` is `7` on both.
-Stop the inspection tool, then rerun the engine command with the **original**
-environment. Neither restart nor inspection needs a second datagram or a
-new epoch. The inspection tool takes the sole writer lock; serving a route
-alongside the running receiver is a separate step.
+This tool takes the writer lock; stop it before restarting the engine.
 
 ### Serve a sealed fixture by name
 

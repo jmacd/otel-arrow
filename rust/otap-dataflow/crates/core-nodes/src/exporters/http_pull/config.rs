@@ -24,6 +24,22 @@ struct Offer {
 }
 
 impl<Selector> SnapshotRouteConfig<Selector> {
+    /// Validate the literal route without resolving a live reader or codec.
+    #[cfg(feature = "http-pull")]
+    pub(super) fn validate(&self) -> Result<&Selector, SnapshotHttpError> {
+        let _ = super::exact_path(&self.path)?;
+        let _ = super::parse_offers(
+            self.offers.iter().map(|o| (&o.media_type, &o.encoding)),
+            |id| {
+                if id.trim().is_empty() {
+                    return Err(SnapshotHttpError::InvalidRoute("expected an encoding name"));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(&self.source)
+    }
+
     /// Resolve the source exactly once, before listening. The route retains
     /// the resulting read handle, not the resolver or its source catalog.
     pub fn bind<S: SnapshotSource>(

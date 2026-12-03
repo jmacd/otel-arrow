@@ -39,8 +39,8 @@ without opening the store. Setting the limit alone opens no listening socket.
 ## Examples
 
 The [one-core configuration][config] receives packed DogStatsD counters on
-loopback UDP. See the [walkthrough][run] to provision, run, stop and inspect
-a sealed count.
+loopback UDP and serves committed counts at `127.0.0.1:9464/snapshot/metrics`.
+See the [walkthrough][run] to provision, scrape and restart the writer.
 
 ## Telemetry
 

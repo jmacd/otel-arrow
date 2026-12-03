@@ -362,6 +362,7 @@ transform = ["otel-arrow-dfe-core-nodes/transform"]
 
 # Core exporters.
 file = ["otel-arrow-dfe-core-nodes/file"]
+http-pull = ["otel-arrow-dfe-core-nodes/http-pull"]
 parquet = ["otel-arrow-dfe-core-nodes/parquet"]
 
 # Contrib-node feature forwarding. Keep these lists aligned with

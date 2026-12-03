@@ -1218,6 +1218,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             consumed_tracker.consumed_local();
         let consumed_shared: HashSet<otel_arrow_dfe_config::ExtensionId> =
             consumed_tracker.consumed_shared();
+        let mut extension_bindings = Vec::new();
         let extension_wrappers: Vec<(
             extension::ExtensionWrapper,
             otel_arrow_dfe_telemetry::registry::EntityKey,
@@ -1231,6 +1232,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
 
                 // Category 1: Background -- always kept, no warning.
                 if is_background {
+                    extension_bindings.extend(bundle.pipeline_binding.take());
                     if let Some(local) = bundle.take_local() {
                         kept.push((
                             local,
@@ -1326,6 +1328,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             processors,
             exporters,
             extension_wrappers,
+            extension_bindings,
             nodes,
             telemetry_policy,
             runtime_services,

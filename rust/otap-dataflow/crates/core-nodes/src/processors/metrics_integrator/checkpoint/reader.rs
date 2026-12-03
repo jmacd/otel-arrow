@@ -64,6 +64,11 @@ pub struct CounterSourceConfig {
 }
 
 impl CounterSourceConfig {
+    #[cfg(feature = "http-pull")]
+    pub(crate) fn validate_instance(&self) -> Result<(), JournalError> {
+        super::super::journal::check_instance(&self.instance)
+    }
+
     /// Only readers explicitly exported by the pipeline are visible. A live
     /// genesis and a full set of lease slots are both valid at setup.
     pub fn resolve(

@@ -16,6 +16,7 @@
 //! [`local::extension`](crate::local::extension) and
 //! [`shared::extension`](crate::shared::extension).
 
+mod bound_service;
 pub mod builder;
 /// Extension-facing compatibility exports for readiness primitives.
 pub mod readiness {

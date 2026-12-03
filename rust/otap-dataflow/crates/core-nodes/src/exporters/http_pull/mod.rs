@@ -6,11 +6,15 @@
 
 mod accept;
 mod config;
+#[cfg(feature = "http-pull")]
+mod extension;
 mod listener;
 #[cfg(test)]
 mod tests;
 
 pub use config::SnapshotRouteConfig;
+#[cfg(feature = "http-pull")]
+pub use extension::HTTP_PULL_EXTENSION;
 use std::borrow::Borrow;
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -80,10 +84,49 @@ impl SnapshotHttpError {
     }
 }
 
-struct Offer {
+struct Offer<P = EncodingPlan> {
     media: accept::Media<'static>,
     content_type: HeaderValue,
-    plan: EncodingPlan,
+    plan: P,
+}
+
+fn exact_path(path: &str) -> Result<PathAndQuery, SnapshotHttpError> {
+    let target: PathAndQuery = path
+        .parse()
+        .map_err(|_| SnapshotHttpError::InvalidRoute("expected an absolute path"))?;
+    if !path.starts_with('/') || target.path() != path {
+        return Err(SnapshotHttpError::InvalidRoute(
+            "expected an exact path without query or fragment",
+        ));
+    }
+    Ok(target)
+}
+
+fn parse_offers<E, P>(
+    offers: impl ExactSizeIterator<Item = (impl AsRef<str>, E)>,
+    mut plan: impl FnMut(E) -> Result<P, SnapshotHttpError>,
+) -> Result<Vec<Offer<P>>, SnapshotHttpError> {
+    if !(1..=16).contains(&offers.len()) {
+        return Err(SnapshotHttpError::InvalidRoute(
+            "expected 1 to 16 media offers",
+        ));
+    }
+    let mut bound: Vec<Offer<P>> = Vec::with_capacity(offers.len());
+    for (name, encoding) in offers {
+        let name = name.as_ref();
+        let media = accept::offer(name)?;
+        if bound.iter().any(|o| o.media.same_offer(&media)) {
+            return Err(SnapshotHttpError::InvalidRoute("duplicate media offer"));
+        }
+        let content_type = HeaderValue::from_str(name)
+            .map_err(|_| SnapshotHttpError::InvalidRoute("invalid Content-Type"))?;
+        bound.push(Offer {
+            media,
+            content_type,
+            plan: plan(encoding)?,
+        });
+    }
+    Ok(bound)
 }
 
 /// One exact path, source and ordered set of representations. No mutable
@@ -123,40 +166,16 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
         offers: impl ExactSizeIterator<Item = (impl AsRef<str>, impl Borrow<PdataEncoding>)>,
         max_bytes: NonZeroUsize,
     ) -> Result<Self, SnapshotHttpError> {
-        let target: PathAndQuery = path
-            .parse()
-            .map_err(|_| SnapshotHttpError::InvalidRoute("expected an absolute path"))?;
-        if !path.starts_with('/') || target.path() != path {
-            return Err(SnapshotHttpError::InvalidRoute(
-                "expected an exact path without query or fragment",
-            ));
-        }
-        if !(1..=16).contains(&offers.len()) {
-            return Err(SnapshotHttpError::InvalidRoute(
-                "expected 1 to 16 media offers",
-            ));
-        }
+        let target = exact_path(path)?;
         let signal = source.signal();
         let policy = EncodePolicy {
             max_encoded_size: Some(max_bytes),
         };
-        let mut bound: Vec<Offer> = Vec::with_capacity(offers.len());
-        for (name, encoding) in offers {
-            let name = name.as_ref();
-            let media = accept::offer(name)?;
-            if bound.iter().any(|o| o.media.same_offer(&media)) {
-                return Err(SnapshotHttpError::InvalidRoute("duplicate media offer"));
-            }
-            let content_type = HeaderValue::from_str(name)
-                .map_err(|_| SnapshotHttpError::InvalidRoute("invalid Content-Type"))?;
+        let bound = parse_offers(offers, |encoding| {
             let plan = EncodingPlan::resolve(codecs.registry(), encoding.borrow(), policy)?;
             plan.codec().require_encoder(signal)?;
-            bound.push(Offer {
-                media,
-                content_type,
-                plan,
-            });
-        }
+            Ok(plan)
+        })?;
         Ok(Self {
             path: target,
             signal,

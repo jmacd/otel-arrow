@@ -271,6 +271,8 @@ pub struct RuntimePipeline<PData: Debug> {
         otel_arrow_dfe_telemetry::registry::EntityKey,
     )>,
 
+    extension_bindings: Vec<crate::extension::wrapper::PipelineBinding>,
+
     /// A precomputed map of all node IDs to their Node trait objects (? @@@) for efficient access
     /// Indexed by NodeIndex
     nodes: NodeDefs<PData, PipeNode>,
@@ -415,6 +417,7 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
             crate::extension::ExtensionWrapper,
             otel_arrow_dfe_telemetry::registry::EntityKey,
         )>,
+        extension_bindings: Vec<crate::extension::wrapper::PipelineBinding>,
         nodes: NodeDefs<PData, PipeNode>,
         telemetry_policy: TelemetryPolicy,
         runtime_services: PipelineRuntimeServices,
@@ -425,6 +428,7 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
             processors,
             exporters,
             extensions,
+            extension_bindings,
             nodes,
             channel_metrics: Default::default(),
             admission_metrics: Default::default(),
@@ -507,6 +511,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             mut processors,
             exporters,
             extensions,
+            extension_bindings,
             nodes: _nodes,
             channel_metrics,
             admission_metrics,
@@ -640,6 +645,23 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 )
             {
                 extension_lifecycle.initiate_shutdown(Some("processor startup failed"));
+                rt.block_on(local_tasks.run_until(extension_lifecycle.drain_until_deadline()));
+                return Err(error);
+            }
+        }
+
+        // Resolve snapshot sources and open listeners while no receiver can
+        // run. Enter the reactor for socket registration without polling a
+        // partially bound set of services.
+        if !extension_bindings.is_empty() {
+            let result = {
+                let _reactor = rt.enter();
+                extension_bindings
+                    .into_iter()
+                    .try_for_each(|bind| bind(&runtime_services))
+            };
+            if let Err(error) = result {
+                extension_lifecycle.initiate_shutdown(Some("extension pipeline binding failed"));
                 rt.block_on(local_tasks.run_until(extension_lifecycle.drain_until_deadline()));
                 return Err(error);
             }
@@ -1495,13 +1517,35 @@ mod tests {
         validate_config: otel_arrow_dfe_config::validation::no_config,
     }];
 
-    /// Scenario: A receiver feeds a terminal processor whose store recovery fails.
-    /// Guarantees: Illegal outgoing edges fail even before pruning; valid wiring surfaces the recovery error before receiver readiness.
+    static BINDING_FAILURE_EXTENSIONS: &[crate::ExtensionFactory] = &[crate::ExtensionFactory {
+        name: "urn:test:extension:late",
+        description: "fails during post-recovery binding",
+        documentation_url: "",
+        capabilities: None,
+        create: |_, name, user, config| {
+            Ok(
+                crate::extension::ExtensionWrapper::builder(name.clone(), user, config)
+                    .background_after_recovery(move |_| {
+                        Err::<std::future::Pending<Result<(), Error>>, _>(Error::ExtensionService {
+                            extension: name,
+                            source: "missing snapshot reader".into(),
+                        })
+                    })
+                    .unwrap(),
+            )
+        },
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    }];
+
+    /// Scenario: A receiver feeds either a failing terminal processor or an exporter, alongside a background service whose binding fails.
+    /// Guarantees: Illegal terminal edges fail before pruning; runtime errors surface in order: processor recovery, then service binding, both before receiver readiness.
     #[test]
     fn terminal_recovery_precedes_receiver_startup() {
         let group = PipelineGroupId::from("g");
         let id = PipelineId::from("p");
         let yaml = "
+extensions:
+  snapshots: {type: 'urn:test:extension:late'}
 nodes:
   recv: {type: 'urn:test:receiver:startup-failure'}
   sink: {type: 'urn:test:processor:prepare'}
@@ -1512,8 +1556,8 @@ connections:
         let factory = PipelineFactory::new(
             STARTUP_FAILURE_RECEIVER_FACTORIES,
             PREPARING_FACTORIES,
-            &[],
-            &[],
+            PENDING_EXPORTER_FACTORIES,
+            BINDING_FAILURE_EXTENSIONS,
         );
         let telemetry = InternalTelemetrySystem::default();
         let registry = telemetry.registry();
@@ -1543,32 +1587,41 @@ connections:
                 ..
             })
         ));
-        let pipeline = build(yaml)
-            .unwrap()
-            .with_startup_callback(|| panic!("must not report ready"));
-        let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(1);
-        let (completion, completion_rx) = pipeline_completion_msg_channel(1);
-        let (_pressure, pressure_rx) = watch::channel(MemoryPressureChanged::initial());
-        let store = ObservedStateStore::new(&ObservedStateSettings::default(), registry);
-        let result = pipeline.run_forever(
-            DeployedPipelineKey {
-                pipeline_group_id: group,
-                pipeline_id: id,
-                core_id: 0,
-                deployment_generation: 0,
-            },
-            ctx,
-            store.reporter(SendPolicy::default()),
-            telemetry.reporter(),
-            Duration::from_secs(1),
-            pressure_rx,
-            ctrl,
-            ctrl_rx,
-            completion,
-            completion_rx,
-        );
+        let run = |pipeline: RuntimePipeline<()>| {
+            let pipeline = pipeline.with_startup_callback(|| panic!("must not report ready"));
+            let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(1);
+            let (completion, completion_rx) = pipeline_completion_msg_channel(1);
+            let (_pressure, pressure_rx) = watch::channel(MemoryPressureChanged::initial());
+            let store =
+                ObservedStateStore::new(&ObservedStateSettings::default(), registry.clone());
+            pipeline.run_forever(
+                DeployedPipelineKey {
+                    pipeline_group_id: group.clone(),
+                    pipeline_id: id.clone(),
+                    core_id: 0,
+                    deployment_generation: 0,
+                },
+                ctx.clone(),
+                store.reporter(SendPolicy::default()),
+                telemetry.reporter(),
+                Duration::from_secs(1),
+                pressure_rx,
+                ctrl,
+                ctrl_rx,
+                completion,
+                completion_rx,
+            )
+        };
+        let result = run(build(yaml).unwrap());
         assert!(
             matches!(result, Err(Error::ProcessorError { error, source_detail, .. }) if error == "recovery failed" && source_detail == "damaged head")
+        );
+        let result = run(build(
+            &yaml.replace("urn:test:processor:prepare", "urn:test:exporter:pending"),
+        )
+        .unwrap());
+        assert!(
+            matches!(result, Err(Error::ExtensionService { extension, source }) if extension.as_ref() == "snapshots" && source.to_string() == "missing snapshot reader")
         );
     }
 
