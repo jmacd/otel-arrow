@@ -2,7 +2,7 @@
 
 [Worklist](../metrics-integrator-worklist.md) | Work item: D1
 
-`processor:metrics_integrator` is a proposed metrics-only node with one
+`processor:metrics_integrator` is a metrics-only node with one
 evaluator and one ordered writer on a local pipeline core. Input admits
 observations; a timer drives evaluation even with no next packet. Each
 instance owns two stores: `quiver_ingest` (the accepted input log) and
@@ -183,8 +183,15 @@ A confirmed capacity refusal receives a retryable NACK and pauses pdata
 until a cutoff publishes; a failure with uncertain acceptance stops the
 processor without sending an ACK or claiming rejection.
 
-This adapter is for embedding. Factory registration, startup readiness and
-binding the dataflow graph to a snapshot reader remain separate steps.
+The [registered processor][node] uses the same adapter. Its YAML declaration
+names a provisioned instance under `engine.state_dir`. Recovery has a
+configurable timeout and completes before any receiver starts. Static config
+validation checks the declaration and rejects outgoing data edges without
+opening the store. A running writer holds the exclusive lock; stop it before
+starting its replacement. The [example](examples.md#run-the-registered-writer)
+includes an offline read after shutdown.
+
+[node]: ../../crates/core-nodes/src/processors/metrics_integrator/README.md
 
 ## Acceptance
 

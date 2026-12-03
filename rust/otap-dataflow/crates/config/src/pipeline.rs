@@ -731,6 +731,16 @@ impl PipelineConfig {
     /// Removal is iterative. Removing one node can orphan additional nodes, which are removed in
     /// subsequent passes. Connections are pruned as nodes are removed.
     pub fn remove_unconnected_nodes(&mut self) -> Vec<(NodeId, NodeKind)> {
+        self.remove_unconnected_nodes_with_terminals(|_| false)
+    }
+
+    /// Like [`Self::remove_unconnected_nodes`], except a factory-declared
+    /// terminal processor needs only an incoming edge. The predicate receives
+    /// canonical processor URNs, never node names or user-supplied overrides.
+    pub fn remove_unconnected_nodes_with_terminals(
+        &mut self,
+        terminal: impl Fn(&NodeUrn) -> bool,
+    ) -> Vec<(NodeId, NodeKind)> {
         let mut removed = Vec::new();
 
         loop {
@@ -742,7 +752,9 @@ impl PipelineConfig {
                 let has_outgoing = connected.outgoing.contains(node_id);
                 let should_remove = match node_cfg.kind() {
                     NodeKind::Receiver => !has_outgoing,
-                    NodeKind::Processor => !has_incoming || !has_outgoing,
+                    NodeKind::Processor => {
+                        !has_incoming || (!has_outgoing && !terminal(&node_cfg.r#type))
+                    }
                     NodeKind::Exporter => !has_incoming,
                 };
 
@@ -2498,6 +2510,34 @@ sink:
         assert!(config.nodes().contains_key("connected_recv"));
         assert!(config.nodes().contains_key("exporter"));
         assert!(!config.nodes().contains_key("disconnected_recv"));
+    }
+
+    /// Scenario: A receiver feeds a terminal processor and a dead-end transform; another terminal has no input.
+    /// Guarantees: Only the connected terminal and its upstream receiver survive iterative pruning.
+    #[test]
+    fn terminal_processor_requires_only_an_input() {
+        let mut config = super::PipelineConfig::from_yaml(
+            "g".into(),
+            "p".into(),
+            "
+nodes:
+  recv: {type: 'receiver:source'}
+  unused: {type: 'receiver:source'}
+  sink: {type: 'processor:sink'}
+  orphan: {type: 'processor:sink'}
+  transform: {type: 'processor:transform'}
+connections:
+  - {from: recv, to: sink}
+  - {from: unused, to: transform}
+",
+        )
+        .unwrap();
+        let removed = config.remove_unconnected_nodes_with_terminals(|urn| {
+            urn.as_str() == "urn:otel:processor:sink"
+        });
+        assert_eq!(removed.len(), 3);
+        assert!(config.nodes().contains_key("recv"));
+        assert!(config.nodes().contains_key("sink"));
     }
 
     #[test]

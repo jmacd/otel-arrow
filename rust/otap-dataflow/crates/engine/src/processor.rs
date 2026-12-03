@@ -491,10 +491,42 @@ impl<PData> ProcessorWrapper<PData> {
         }
     }
 
+    pub(crate) fn startup(&mut self) -> Option<impl Future<Output = Result<(), Error>> + '_> {
+        let Self::Local {
+            processor, node_id, ..
+        } = self
+        else {
+            return None;
+        };
+        let init = processor.startup()?;
+        Some(async move {
+            tokio::time::timeout(init.timeout, init.work)
+                .await
+                .map_err(|_| Error::ProcessorError {
+                    processor: node_id.clone(),
+                    kind: ProcessorErrorKind::Configuration,
+                    error: format!("processor startup timed out after {:?}", init.timeout),
+                    source_detail: String::new(),
+                })?
+        })
+    }
+
     /// Prepare the processor runtime components without starting the processing loop.
     /// This allows external control over the message processing loop while preserving the
     /// pipeline-owned runtime-service lifecycle.
     pub async fn prepare_runtime(
+        mut self,
+        metrics_reporter: MetricsReporter,
+        node_interests: Interests,
+        runtime_services: PipelineRuntimeServices,
+    ) -> Result<ProcessorWrapperRuntime<PData>, Error> {
+        if let Some(startup) = self.startup() {
+            startup.await?;
+        }
+        self.into_runtime(metrics_reporter, node_interests, runtime_services)
+    }
+
+    fn into_runtime(
         self,
         metrics_reporter: MetricsReporter,
         node_interests: Interests,
@@ -623,9 +655,10 @@ impl<PData> ProcessorWrapper<PData> {
     where
         PData: ReceivedAtNode + FlowMetricHook,
     {
-        let runtime = self
-            .prepare_runtime(metrics_reporter.clone(), node_interests, runtime_services)
-            .await?;
+        // run_forever has completed every processor's startup barrier before
+        // spawning any data-path task. Do not initialize a writer twice.
+        let runtime =
+            self.into_runtime(metrics_reporter.clone(), node_interests, runtime_services)?;
 
         let mut processing_error: Option<Error> = None;
         let run = async {

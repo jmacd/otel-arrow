@@ -18,8 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CUTOFF: WakeupSlot = WakeupSlot(0);
 
-struct CounterProcessor<C> {
-    counter: FirstCounter,
+pub(super) const REQUIREMENTS: ProcessorRuntimeRequirements = ProcessorRuntimeRequirements {
+    local_wakeups: Some(LocalWakeupRequirements::new(1).with_initial_slot(CUTOFF)),
+    ..ProcessorRuntimeRequirements::none()
+};
+
+pub(super) struct CounterProcessor<C> {
+    pub(super) counter: FirstCounter,
     clock: C,
     lag_ns: u64,
     revision: Option<WakeupRevision>,
@@ -38,11 +43,11 @@ impl FirstCounter {
     }
 }
 
-pub(super) fn with_clock(
+pub(super) fn with_clock<C: Fn() -> SystemTime>(
     counter: FirstCounter,
     lateness: Duration,
-    clock: impl Fn() -> SystemTime,
-) -> Result<impl Processor<OtapPdata>, JournalError> {
+    clock: C,
+) -> Result<CounterProcessor<C>, JournalError> {
     Ok(CounterProcessor {
         counter,
         clock,
@@ -164,10 +169,7 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
 #[async_trait(?Send)]
 impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
     fn runtime_requirements(&self) -> ProcessorRuntimeRequirements {
-        ProcessorRuntimeRequirements {
-            local_wakeups: Some(LocalWakeupRequirements::new(1).with_initial_slot(CUTOFF)),
-            ..ProcessorRuntimeRequirements::none()
-        }
+        REQUIREMENTS
     }
 
     fn accept_pdata(&self) -> bool {

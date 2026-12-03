@@ -64,9 +64,24 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Fallible, pipeline-local work that must finish before any receiver starts.
+/// The timeout covers the whole future, not individual recovery operations.
+pub struct ProcessorStartup<'a> {
+    /// Maximum time the pipeline waits for this processor.
+    pub timeout: Duration,
+    /// One-time initialization. Cancellation must leave durable state recoverable.
+    pub work: futures::future::LocalBoxFuture<'a, Result<(), Error>>,
+}
+
 /// A trait for processors in the pipeline (!Send definition).
 #[async_trait(?Send)]
 pub trait Processor<PData> {
+    /// Opt into the startup barrier. Existing processors need no extra turn,
+    /// wakeup or allocation. Startup cannot depend on incoming pipeline data.
+    fn startup(&mut self) -> Option<ProcessorStartup<'_>> {
+        None
+    }
+
     /// Processes a message and optionally produces effects, such as generating new pdata messages.
     ///
     /// This method is called by the pipeline engine for each message that arrives at the processor.

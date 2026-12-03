@@ -863,10 +863,17 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         );
         let _enter = span.enter();
 
+        // Check declared outputs before pruning can erase an illegal connection.
+        self.validate_connection_wiring_contracts(&config)?;
+
         // Remove unconnected nodes before building the pipeline.
         // Nodes that have no incoming or outgoing connections are filtered out
         // with a warning instead of causing a startup failure.
-        let unconnected = config.remove_unconnected_nodes();
+        let unconnected = config.remove_unconnected_nodes_with_terminals(|urn| {
+            self.get_processor_factory_map()
+                .get(urn.as_str())
+                .is_some_and(|factory| factory.wiring_contract.is_terminal())
+        });
         for (node_id, node_kind) in &unconnected {
             let kind: Cow<'static, str> = (*node_kind).into();
             otel_info!(
@@ -894,8 +901,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         if config.nodes().is_empty() {
             return Err(Error::EmptyPipeline);
         }
-
-        self.validate_connection_wiring_contracts(&config)?;
 
         let basic_runtime_metrics_enabled = telemetry_policy.runtime_metrics >= MetricLevel::Basic;
 
@@ -1351,56 +1356,11 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         Ok(pipeline)
     }
 
-    fn validate_connection_wiring_contracts(&self, config: &PipelineConfig) -> Result<(), Error> {
-        let mut contracts_by_node: HashMap<NodeName, wiring_contract::WiringContract> =
-            HashMap::new();
-
-        for (node_name, node_config) in config.node_iter() {
-            let contract = match node_config.kind() {
-                otel_arrow_dfe_config::node::NodeKind::Receiver => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Receiver,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_receiver_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownReceiver {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-                otel_arrow_dfe_config::node::NodeKind::Processor => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Processor,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_processor_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownProcessor {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-                otel_arrow_dfe_config::node::NodeKind::Exporter => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Exporter,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_exporter_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownExporter {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-            };
-
-            _ = contracts_by_node.insert(node_name.as_ref().to_string().into(), contract);
-        }
-
+    /// Check linked factories' output contracts without constructing a node.
+    pub fn validate_connection_wiring_contracts(
+        &self,
+        config: &PipelineConfig,
+    ) -> Result<(), Error> {
         let mut destinations_by_source_output: HashMap<(NodeName, PortName), HashSet<NodeName>> =
             HashMap::new();
         for connection in config.connection_iter() {
@@ -1426,9 +1386,26 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         }
 
         for ((source, output), destination_set) in destinations_by_source_output {
-            let Some(contract) = contracts_by_node.get(&source) else {
+            let Some(node) = config.nodes().get(source.as_ref()) else {
                 return Err(Error::UnknownNode { node: source });
             };
+            // Factory availability is checked separately for nodes that participate.
+            let urn = node.r#type.as_str();
+            let contract = match node.kind() {
+                otel_arrow_dfe_config::node::NodeKind::Receiver => self
+                    .get_receiver_factory_map()
+                    .get(urn)
+                    .map(|f| f.wiring_contract),
+                otel_arrow_dfe_config::node::NodeKind::Processor => self
+                    .get_processor_factory_map()
+                    .get(urn)
+                    .map(|f| f.wiring_contract),
+                otel_arrow_dfe_config::node::NodeKind::Exporter => self
+                    .get_exporter_factory_map()
+                    .get(urn)
+                    .map(|f| f.wiring_contract),
+            };
+            let Some(contract) = contract else { continue };
             let mut destinations: Vec<NodeName> = destination_set.into_iter().collect();
             destinations.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
             contract.validate_output_destinations(&source, &output, &destinations)?;

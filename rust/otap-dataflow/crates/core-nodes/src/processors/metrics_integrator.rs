@@ -7,6 +7,10 @@
 
 mod checkpoint;
 mod counter_pane;
+#[cfg(feature = "metrics-integrator")]
+mod factory;
+#[cfg(feature = "metrics-integrator")]
+pub use factory::{METRICS_INTEGRATOR_FACTORY, METRICS_INTEGRATOR_URN};
 mod journal;
 mod processor;
 pub use checkpoint::{

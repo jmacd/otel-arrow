@@ -231,6 +231,15 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:processor:metrics_integrator",
+    "category": "Processor",
+    "description": "Records fixed minute counters in private engine state",
+    "attributes": {
+      "feature_flag": "metrics-integrator",
+      "filesystem_access": "READ_WRITE"
+    }
+  },
+  {
     "id": "urn:otel:processor:partition",
     "category": "Processor",
     "description": null,

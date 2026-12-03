@@ -1,0 +1,59 @@
+# Metrics integrator processor
+
+## Metadata
+
+- Type: `processor:metrics_integrator` (`urn:otel:processor:metrics_integrator`)
+- Feature gate: `metrics-integrator`
+- Stability: Experimental
+
+## Overview
+
+On one Linux pipeline core, this terminal processor accepts ten-second
+`requests` counter cells from `receiver:statsd` and seals UTC minutes by
+`service`. An input ACK confirms durable admission. Publication is separate:
+the local timer seals a minute even after the last packet. Connect the
+receiver to the processor and leave the processor without outgoing edges.
+
+## Configuration
+
+| Field | Requirement |
+| --- | --- |
+| `instance` | Stable name: 1-64 ASCII letters, digits, hyphens or underscores. |
+| `incarnation` | Quoted decimal unsigned 128-bit writer incarnation. |
+| `epoch_start_unix_nano` | Positive UTC minute boundary used when provisioning the instance. |
+| `raw_capacity_bytes` | Finite raw-store budget large enough for the WAL and segments; the example uses 256 MiB. |
+| `lateness` | Duration after each minute boundary before the writer may seal it. |
+| `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
+
+Set `engine.state_dir` to a trusted absolute directory. Provision the named
+instance once and use the same root, name, incarnation and epoch on restart.
+Recovery completes before receivers start. Missing or incompatible state
+and an existing writer lock fail startup. Stop the old pipeline before
+starting its replacement.
+
+## Examples
+
+The [one-core configuration][config] receives packed DogStatsD counters on
+loopback UDP. See the [walkthrough][run] to provision, run, stop and inspect
+a sealed count.
+
+## Telemetry
+
+`processor.metrics_integrator` reports `published.sequence` and
+`sealed.unix.nano` for the latest confirmed commit. Both are zero at genesis.
+
+## Limits
+
+The fixed rule selects monotonic integer delta `requests` sums with unit `1`
+from the `statsd` scope. It retains two sealed minutes for read-only access;
+cumulative values retain the original epoch. Raw-store pressure pauses
+intake while reserved cutoffs can still advance. UDP itself provides no
+delivery guarantee.
+
+## Related Docs
+
+- [Admission, recovery and sealing](../../../../../docs/metrics-integrator/runtime.md)
+- [Snapshot reader semantics](../../../../../docs/metrics-integrator/readers.md)
+
+[config]: ../../../../../configs/statsd-integrator.yaml
+[run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

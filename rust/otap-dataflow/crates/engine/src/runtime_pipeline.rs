@@ -497,7 +497,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         let RuntimePipeline {
             config: pipeline_config,
             receivers,
-            processors,
+            mut processors,
             exporters,
             extensions,
             nodes: _nodes,
@@ -616,6 +616,27 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             &pipeline_context,
             &pipeline_connections,
         )?;
+
+        // No receiver can bind or signal ready until every opted-in processor
+        // has recovered. Run the bounded initializers concurrently on this
+        // core; ordinary pipelines skip the barrier entirely.
+        {
+            use futures::TryStreamExt;
+            let mut starts = processors
+                .iter_mut()
+                .filter_map(ProcessorWrapper::startup)
+                .peekable();
+            if starts.peek().is_some()
+                && let Err(error) = rt.block_on(
+                    local_tasks
+                        .run_until(starts.collect::<FuturesUnordered<_>>().try_collect::<()>()),
+                )
+            {
+                extension_lifecycle.initiate_shutdown(Some("processor startup failed"));
+                rt.block_on(local_tasks.run_until(extension_lifecycle.drain_until_deadline()));
+                return Err(error);
+            }
+        }
 
         // Spawn node tasks and register their control senders, scoping telemetry where available.
         for exporter in exporters {
@@ -1412,6 +1433,155 @@ mod tests {
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: otel_arrow_dfe_config::validation::no_config,
     }];
+
+    struct PreparingProcessor {
+        node: NodeId,
+        stall: bool,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl crate::local::processor::Processor<()> for PreparingProcessor {
+        fn startup(&mut self) -> Option<crate::local::processor::ProcessorStartup<'_>> {
+            Some(crate::local::processor::ProcessorStartup {
+                timeout: Duration::from_secs(30),
+                work: Box::pin(async {
+                    if self.stall {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(Error::ProcessorError {
+                        processor: self.node.clone(),
+                        kind: crate::error::ProcessorErrorKind::Configuration,
+                        error: "recovery failed".into(),
+                        source_detail: "damaged head".into(),
+                    })
+                }),
+            })
+        }
+
+        async fn process(
+            &mut self,
+            _: crate::message::Message<()>,
+            _: &mut crate::local::processor::EffectHandler<()>,
+        ) -> Result<(), Error> {
+            panic!("failed processor must not start")
+        }
+    }
+
+    static PREPARING_FACTORIES: &[crate::ProcessorFactory<()>] = &[crate::ProcessorFactory {
+        name: "urn:test:processor:prepare",
+        create: |_, node, user, runtime, _| {
+            Ok(ProcessorWrapper::local(
+                PreparingProcessor {
+                    node: node.clone(),
+                    stall: false,
+                },
+                node,
+                user,
+                runtime,
+            ))
+        },
+        context_declarations: None,
+        wiring_contract: WiringContract::TERMINAL,
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    }];
+
+    /// Scenario: A receiver feeds a terminal processor whose store recovery fails.
+    /// Guarantees: Illegal outgoing edges fail even before pruning; valid wiring surfaces the recovery error before receiver readiness.
+    #[test]
+    fn terminal_recovery_precedes_receiver_startup() {
+        let group = PipelineGroupId::from("g");
+        let id = PipelineId::from("p");
+        let yaml = "
+nodes:
+  recv: {type: 'urn:test:receiver:startup-failure'}
+  sink: {type: 'urn:test:processor:prepare'}
+  unused: {type: 'urn:test:processor:ordinary'}
+connections:
+  - {from: recv, to: sink}
+";
+        let factory = PipelineFactory::new(
+            STARTUP_FAILURE_RECEIVER_FACTORIES,
+            PREPARING_FACTORIES,
+            &[],
+            &[],
+        );
+        let telemetry = InternalTelemetrySystem::default();
+        let registry = telemetry.registry();
+        let ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+            group.clone(),
+            id.clone(),
+            0,
+            1,
+            0,
+        );
+        let build = |text: &str| {
+            factory.build(
+                ctx.clone(),
+                PipelineConfig::from_yaml(group.clone(), id.clone(), text).unwrap(),
+                ChannelCapacityPolicy::default(),
+                TelemetryPolicy::default(),
+                Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            build(&format!("{yaml}  - {{from: sink, to: unused}}\n")),
+            Err(Error::InvalidNodeWiring {
+                max_destinations: 0,
+                ..
+            })
+        ));
+        let pipeline = build(yaml)
+            .unwrap()
+            .with_startup_callback(|| panic!("must not report ready"));
+        let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(1);
+        let (completion, completion_rx) = pipeline_completion_msg_channel(1);
+        let (_pressure, pressure_rx) = watch::channel(MemoryPressureChanged::initial());
+        let store = ObservedStateStore::new(&ObservedStateSettings::default(), registry);
+        let result = pipeline.run_forever(
+            DeployedPipelineKey {
+                pipeline_group_id: group,
+                pipeline_id: id,
+                core_id: 0,
+                deployment_generation: 0,
+            },
+            ctx,
+            store.reporter(SendPolicy::default()),
+            telemetry.reporter(),
+            Duration::from_secs(1),
+            pressure_rx,
+            ctrl,
+            ctrl_rx,
+            completion,
+            completion_rx,
+        );
+        assert!(
+            matches!(result, Err(Error::ProcessorError { error, source_detail, .. }) if error == "recovery failed" && source_detail == "damaged head")
+        );
+    }
+
+    /// Scenario: An opted-in local processor never completes recovery.
+    /// Guarantees: The wrapper returns a node-specific timeout at the configured virtual deadline.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_processor_startup_times_out() {
+        let node = crate::testing::test_node("stalled");
+        let mut wrapper = ProcessorWrapper::local(
+            PreparingProcessor {
+                node: node.clone(),
+                stall: true,
+            },
+            node.clone(),
+            Arc::new(NodeUserConfig::new_processor_config("stalled")),
+            &crate::config::ProcessorConfig::new("stalled"),
+        );
+        let start = tokio::time::Instant::now();
+        assert!(
+            matches!(wrapper.startup().unwrap().await, Err(Error::ProcessorError { processor, error, .. }) if processor.name == node.name && error.contains("timed out"))
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
 
     /// Scenario: completion duration, item counts, and size are enabled without message interests.
     /// Guarantees: optional node measurements register independently without input/output message sets.

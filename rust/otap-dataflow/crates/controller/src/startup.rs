@@ -110,7 +110,8 @@ pub fn apply_cli_overrides(
 /// [`validate_engine_components`] when validating a complete engine config.
 ///
 /// **Scope:** This is *static* validation only -- it checks that config values
-/// can be deserialized into the expected types.  It does **not** detect runtime
+/// can be deserialized into the expected types and that declared connections
+/// respect the linked factories' output contracts. It does **not** detect runtime
 /// issues such as port conflicts, unreachable endpoints, or missing files.
 pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
     pipeline_group_id: &PipelineGroupId,
@@ -168,6 +169,8 @@ pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
             }
         }
     }
+
+    factory.validate_connection_wiring_contracts(pipeline_cfg)?;
 
     // Mirror the per-node validation pass for extensions. Extensions are no
     // longer `NodeKind::Extension` (they live in `pipeline_cfg.extensions`,

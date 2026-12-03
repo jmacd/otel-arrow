@@ -24,6 +24,20 @@ pub(super) enum JournalLocation<'a> {
     Instance(&'a StateDirectory, &'a str),
 }
 
+pub(super) fn check_instance(instance: &str) -> Result<(), JournalError> {
+    if instance.is_empty()
+        || instance.len() > 64
+        || !instance
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(JournalError::Invalid(
+            "expected a 1-64 byte ASCII instance ID (letters, digits, hyphens or underscores)",
+        ));
+    }
+    Ok(())
+}
+
 async fn storage(
     location: JournalLocation<'_>,
     raw_capacity: u64,
@@ -33,16 +47,7 @@ async fn storage(
     let (config, owner, root) = match location {
         JournalLocation::Standalone(config) => (config, OWNER, None),
         JournalLocation::Instance(root, instance) => {
-            if instance.is_empty()
-                || instance.len() > 64
-                || !instance
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
-                return Err(JournalError::Invalid(
-                    "expected a 1-64 byte ASCII instance ID (letters, digits, hyphens or underscores)",
-                ));
-            }
+            check_instance(instance)?;
             (QuiverConfig::default(), instance, Some(root))
         }
     };

@@ -9,12 +9,14 @@ use otel_arrow_dfe_core_nodes::processors::metrics_integrator::{
 };
 use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{CounterIngress, Dialect, LineCounts};
 use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
+use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_quiver::QuiverConfig;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -22,7 +24,7 @@ const MINUTE: u64 = 60_000_000_000;
 const FIXTURE_EPOCH: u64 = MINUTE;
 const RAW_CAPACITY: u64 = 256 << 20;
 const TIMEOUT_MS: NonZeroU32 = NonZeroU32::new(5000).expect("positive example timeout");
-const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]";
+const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS] | provision STATE_ROOT INCARNATION INSTANCE EPOCH_NS | serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml";
 
 fn utc_now() -> Result<u64, Box<dyn Error>> {
     Ok(SystemTime::now()
@@ -115,33 +117,66 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     };
     let incarnation = incarnation.parse::<u128>()?;
-    let config = QuiverConfig::builder().data_dir(directory).build()?;
     match (mode.as_str(), rest) {
-        ("seed" | "seed-udp", []) => seed(config, incarnation, mode == "seed-udp").await?,
+        ("seed" | "seed-udp", []) => {
+            seed(
+                QuiverConfig::builder().data_dir(directory).build()?,
+                incarnation,
+                mode == "seed-udp",
+            )
+            .await?
+        }
         ("serve", [route_file, epoch @ ..]) if epoch.len() <= 1 => {
             let epoch = epoch
                 .first()
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(FIXTURE_EPOCH);
-            let declaration: SnapshotRouteConfig<CounterSourceConfig> =
-                serde_yaml::from_slice(&tokio::fs::read(route_file).await?)?;
-            let services = PipelineRuntimeServices::new(Default::default())?;
-            let mut writer = FirstCounter::resume(config, incarnation, RAW_CAPACITY, epoch).await?;
-            let readers = BTreeMap::from([("edge".into(), writer.bind_reader(NonZeroU16::MIN)?)]);
-            let route = declaration.bind(services.codecs(), |source| source.resolve(&readers))?;
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let config = QuiverConfig::builder().data_dir(directory).build()?;
+            let writer = FirstCounter::resume(config, incarnation, RAW_CAPACITY, epoch).await?;
+            serve(writer, "edge", route_file).await?;
+        }
+        ("provision", [instance, epoch]) => {
+            let root = StateDirectory::provision(Path::new(directory))?;
+            let _writer =
+                FirstCounter::create_in(&root, instance, incarnation, RAW_CAPACITY, epoch.parse()?)
+                    .await?;
             writeln!(
                 io::stdout().lock(),
-                "Serving the configured route on http://{}",
-                listener.local_addr()?
+                "Provisioned {instance} at genesis (epoch_ns={epoch})"
             )?;
-            tokio::select! {
-                result = route.serve_loopback(listener, NonZeroU16::MIN, TIMEOUT_MS) => result?,
-                result = tokio::signal::ctrl_c() => result?,
-            }
+        }
+        ("serve-instance", [instance, epoch, route_file]) => {
+            let root = StateDirectory::provision(Path::new(directory))?;
+            let writer =
+                FirstCounter::resume_in(&root, instance, incarnation, RAW_CAPACITY, epoch.parse()?)
+                    .await?;
+            serve(writer, instance, route_file).await?;
         }
         _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+async fn serve(
+    mut writer: FirstCounter,
+    instance: &str,
+    route_file: &str,
+) -> Result<(), Box<dyn Error>> {
+    let declaration: SnapshotRouteConfig<CounterSourceConfig> =
+        serde_yaml::from_slice(&tokio::fs::read(route_file).await?)?;
+    let services = PipelineRuntimeServices::new(Default::default())?;
+    let readers = BTreeMap::from([(instance.into(), writer.bind_reader(NonZeroU16::MIN)?)]);
+    let route = declaration.bind(services.codecs(), |source| source.resolve(&readers))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    writeln!(
+        io::stdout().lock(),
+        "Serving the configured route on http://{}",
+        listener.local_addr()?
+    )?;
+    tokio::select! {
+        result = route.serve_loopback(listener, NonZeroU16::MIN, TIMEOUT_MS) => result?,
+        result = tokio::signal::ctrl_c() => result?,
     }
     Ok(())
 }

@@ -25,6 +25,16 @@ pub struct WiringContract {
 }
 
 impl WiringContract {
+    /// Consumes input without emitting pdata. For a processor this also
+    /// declares that an incoming edge alone makes it a connected graph sink.
+    pub const TERMINAL: Self = Self::at_most_per_output(0);
+
+    /// Whether this contract forbids all outgoing pdata connections.
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self.output_fanout, OutputFanoutRule::AtMostPerOutput(0))
+    }
+
     /// Unrestricted wiring contract (no per-output destination limit).
     pub const UNRESTRICTED: Self = Self {
         output_fanout: OutputFanoutRule::Unrestricted,

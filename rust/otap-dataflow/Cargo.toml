@@ -356,6 +356,7 @@ syslog-cef = ["otel-arrow-dfe-core-nodes/syslog-cef"]
 
 # Core processors.
 durable-buffer = ["otel-arrow-dfe-core-nodes/durable-buffer"]
+metrics-integrator = ["otel-arrow-dfe-core-nodes/metrics-integrator"]
 partition = ["otel-arrow-dfe-core-nodes/partition"]
 transform = ["otel-arrow-dfe-core-nodes/transform"]
 

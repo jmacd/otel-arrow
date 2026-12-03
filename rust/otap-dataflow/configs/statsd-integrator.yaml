@@ -1,0 +1,29 @@
+version: otel_dataflow/v1
+engine:
+  state_dir: "${env:INTEGRATOR_STATE_DIR}"
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          counters:
+            type: receiver:statsd
+            config:
+              listening_addr: "127.0.0.1:8125"
+              dialect: dogstatsd-v1.1
+          record:
+            type: processor:metrics_integrator
+            config:
+              instance: edge
+              incarnation: "42"
+              epoch_start_unix_nano: ${env:INTEGRATOR_EPOCH_NS}
+              raw_capacity_bytes: 268435456
+              lateness: 2s
+        connections:
+          - from: counters
+            to: record

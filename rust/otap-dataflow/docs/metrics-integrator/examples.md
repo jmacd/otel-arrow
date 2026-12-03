@@ -3,9 +3,8 @@
 [Worklist](../metrics-integrator-worklist.md) | [Fixtures](fixtures.md) |
 [Operations](operations.md)
 
-These are delivery criteria for two runnable examples, not configuration that
-works in today's engine. Ship a one-core configuration per instance, a fixture
-driver, decoded expected output and restart instructions. Use the Linux
+These are delivery criteria for two examples. The F1 walkthroughs below cover
+the registered writer and the embedded protobuf reader. Use the Linux
 [state directory](../state-directory.md) with stable writer identities and
 isolated namespaces; use separate loopback ports for UDP, HTTP, OTAP and admin.
 
@@ -51,6 +50,44 @@ Select `requests` from `sums` and `aggregate every 1m` by the point's
 and seal. Require the same output series, value and restart behavior; this
 is not a requirement for broader OPL, KQL or PromQL support.
 
+### Run the registered writer
+
+The [terminal pipeline](../../configs/statsd-integrator.yaml) runs the StatsD
+receiver and the durable writer on one Linux core. From `rust/otap-dataflow`,
+build the binaries first. Then choose a fresh private instance and compute its
+epoch once, close to the first packet:
+
+```sh
+cargo build --locked --bin df_engine --no-default-features \
+  --features statsd,metrics-integrator,crypto-ring
+cargo build --locked -p otel-arrow-dfe-core-nodes --example metrics_integrator_snapshot \
+  --no-default-features --features durable-buffer
+snapshot=./target/debug/examples/metrics_integrator_snapshot
+export INTEGRATOR_STATE_DIR="$HOME/edge-counter-state"
+export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 60 * 60000000000 ))
+"$snapshot" provision "$INTEGRATOR_STATE_DIR" 42 edge "$INTEGRATOR_EPOCH_NS"
+./target/debug/df_engine --config configs/statsd-integrator.yaml
+```
+
+Use the corresponding binary paths if `CARGO_TARGET_DIR` is set. Save the
+epoch with the deployment configuration. Once the pipeline is ready, send
+`requests:3:4|c|#service:api` to `127.0.0.1:8125` over UDP. Wait for
+`processor.metrics_integrator`'s `sealed.unix.nano` to reach the end of the
+packet's minute, then stop the engine. With the writer stopped, inspect the
+original instance:
+
+```sh
+"$snapshot" serve-instance "$INTEGRATOR_STATE_DIR" 42 edge "$INTEGRATOR_EPOCH_NS" \
+  crates/core-nodes/examples/counter-route.yaml
+```
+
+Decode two GETs against the printed address as below. After a successful
+admission the cumulative `requests` point for `service=api` is `7` on both.
+Stop the inspection tool, then rerun the engine command with the **original**
+environment. Neither restart nor inspection needs a second datagram or a
+new epoch. The inspection tool takes the sole writer lock; serving a route
+alongside the running receiver is a separate step.
+
 ### Serve a sealed fixture by name
 
 The [embedded example][embedded] parses the literal DogStatsD datagram
@@ -60,8 +97,8 @@ configuration][route]. `seed` supplies a fixed receipt time for a repeatable
 fixture; `seed-udp` below uses the socket peer and UTC clock. Both run on
 one Tokio thread with Unix directory locking and fsync. For continuous
 ingress, the [StatsD console pipeline](../../configs/statsd-console.yaml)
-runs the registered receiver. The durable integrator is still embedded;
-its engine node and text codecs remain F1 work.
+runs the registered receiver without a store. The registered writer above
+uses the same fixed rule; the text codecs remain F1 work.
 
 From `rust/otap-dataflow` on Linux, choose a **new** state directory under
 an existing parent and a numeric incarnation. Reuse both on every `serve`:
