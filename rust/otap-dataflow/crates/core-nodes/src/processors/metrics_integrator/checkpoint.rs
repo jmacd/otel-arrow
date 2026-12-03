@@ -695,6 +695,13 @@ impl FirstCounter {
         self.journal.admit(inputs).await
     }
 
+    pub(super) fn validate_metrics(
+        &self,
+        metrics: &otel_arrow_dfe_pdata::otap::Metrics,
+    ) -> Result<(), JournalError> {
+        super::counter_pane::validate_input(metrics, self.epoch)
+    }
+
     fn check_ready(&self) -> Result<(), JournalError> {
         let _ = self.checkpoint()?;
         if matches!(self.phase, Phase::Reconciling) {

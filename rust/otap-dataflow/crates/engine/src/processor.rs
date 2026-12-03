@@ -15,7 +15,7 @@ use crate::completion_emission_metrics::CompletionEmissionMetricsHandle;
 use crate::config::ProcessorConfig;
 use crate::context::PipelineContext;
 use crate::control::{
-    Controllable, NodeControlMsg, PipelineCompletionMsgSender, RuntimeCtrlMsgSender,
+    Controllable, NodeControlMsg, PipelineCompletionMsgSender, RuntimeCtrlMsgSender, WakeupSlot,
 };
 use crate::effect_handler::SourceTagging;
 use crate::entity_context::NodeTelemetryGuard;
@@ -134,13 +134,27 @@ pub trait FlowMetricHook: Sized {
 pub struct LocalWakeupRequirements {
     /// Maximum number of concurrently live wakeup slots.
     pub live_slots: usize,
+    /// Optional slot initially due at runtime preparation, even with no input.
+    /// Uses one of `live_slots` and follows ordinary inbox fairness and shutdown.
+    pub initial_slot: Option<WakeupSlot>,
 }
 
 impl LocalWakeupRequirements {
     /// Create local wakeup requirements for a processor.
     #[must_use]
     pub const fn new(live_slots: usize) -> Self {
-        Self { live_slots }
+        Self {
+            live_slots,
+            initial_slot: None,
+        }
+    }
+
+    /// Request one initial turn in the given slot; the processor re-arms it
+    /// itself if further wakeups are needed. This is not a readiness signal.
+    #[must_use]
+    pub const fn with_initial_slot(mut self, slot: WakeupSlot) -> Self {
+        self.initial_slot = Some(slot);
+        self
     }
 }
 
@@ -505,14 +519,11 @@ impl<PData> ProcessorWrapper<PData> {
                     error: "The pdata receiver must be defined at this stage".to_owned(),
                     source_detail: String::new(),
                 })?;
-                validate_local_wakeup_requirements(&node_id, runtime_requirements)?;
-                let local_scheduler = NodeLocalSchedulerHandle::new(
+                let local_scheduler = prepare_scheduler(
+                    &node_id,
+                    runtime_requirements,
                     runtime_config.input_pdata_channel.capacity,
-                    runtime_requirements
-                        .local_wakeups
-                        .map(|requirements| requirements.live_slots)
-                        .unwrap_or(0),
-                );
+                )?;
                 let inbox = ProcessorInbox::new_with_local_scheduler(
                     Receiver::Local(control_receiver),
                     pdata_receiver,
@@ -555,14 +566,11 @@ impl<PData> ProcessorWrapper<PData> {
                         error: "The pdata receiver must be defined at this stage".to_owned(),
                         source_detail: String::new(),
                     })?);
-                validate_local_wakeup_requirements(&node_id, runtime_requirements)?;
-                let local_scheduler = NodeLocalSchedulerHandle::new(
+                let local_scheduler = prepare_scheduler(
+                    &node_id,
+                    runtime_requirements,
                     runtime_config.input_pdata_channel.capacity,
-                    runtime_requirements
-                        .local_wakeups
-                        .map(|requirements| requirements.live_slots)
-                        .unwrap_or(0),
-                );
+                )?;
                 let inbox = ProcessorInbox::new_with_local_scheduler(
                     Receiver::Shared(control_receiver),
                     pdata_receiver,
@@ -871,6 +879,29 @@ impl<PData> Node<PData> for ProcessorWrapper<PData> {
     }
 }
 
+fn prepare_scheduler<PData>(
+    node_id: &NodeId,
+    requirements: ProcessorRuntimeRequirements,
+    resume_capacity: usize,
+) -> Result<NodeLocalSchedulerHandle<PData>, Error> {
+    validate_local_wakeup_requirements(node_id, requirements)?;
+    let scheduler = NodeLocalSchedulerHandle::new(
+        resume_capacity,
+        requirements.local_wakeups.map_or(0, |w| w.live_slots),
+    );
+    if let Some(slot) = requirements.local_wakeups.and_then(|w| w.initial_slot) {
+        let _ = scheduler
+            .set_wakeup(slot, std::time::Instant::now())
+            .map_err(|e| Error::ProcessorError {
+                processor: node_id.clone(),
+                kind: ProcessorErrorKind::Configuration,
+                error: format!("cannot arm initial processor wakeup: {e:?}"),
+                source_detail: String::new(),
+            })?;
+    }
+    Ok(scheduler)
+}
+
 pub(crate) fn validate_local_wakeup_requirements(
     node_id: &NodeId,
     requirements: ProcessorRuntimeRequirements,
@@ -1156,6 +1187,28 @@ mod tests {
             .set_processor(processor)
             .run_test(scenario())
             .validate(validation_procedure());
+    }
+
+    /// Scenario: A processor opts into an initial wakeup, while another requests the same capacity without an initial slot.
+    /// Guarantees: Only the opted-in scheduler has a due control turn without input; consuming it leaves the slot free for the processor to arm again.
+    #[test]
+    fn initial_slot_is_due_once_without_input() {
+        let node = test_node("idle");
+        let slot = crate::control::WakeupSlot(8);
+        let mut req = ProcessorRuntimeRequirements::with_local_wakeups(1);
+        assert!(
+            super::prepare_scheduler::<TestMsg>(&node, req, 1)
+                .unwrap()
+                .next_expiry()
+                .is_none()
+        );
+        req.local_wakeups = Some(super::LocalWakeupRequirements::new(1).with_initial_slot(slot));
+        let scheduler = super::prepare_scheduler::<TestMsg>(&node, req, 1).unwrap();
+        assert!(
+            matches!(scheduler.pop_due(Instant::now()), Some(NodeControlMsg::Wakeup { slot: got, .. }) if got == slot)
+        );
+        assert!(scheduler.next_expiry().is_none());
+        assert!(scheduler.set_wakeup(slot, Instant::now()).is_ok());
     }
 
     /// Scenario: a processor does not request any processor-local wakeup

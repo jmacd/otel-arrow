@@ -12,6 +12,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+mod processor;
+
 const DIRECTORY: &str = "metrics_checkpoints";
 const HEAD: &str = "head.qseg";
 const STAGING: &str = "head.tmp";

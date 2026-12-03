@@ -85,118 +85,174 @@ impl CounterPane {
         newly_admitted: bool,
     ) -> Result<bool, JournalError> {
         let mut future = false;
-        let rows = Metrics::allowed_payload_types()
-            .iter()
-            .filter_map(|&p| metrics.get(p))
-            .fold(0usize, |n, b| n.saturating_add(b.num_rows()));
-        if rows > MAX_BATCH_ROWS {
+        let mut late = 0u64;
+        visit_cells(
+            metrics,
+            epoch,
+            |start| {
+                if start >= pane_start + MINUTE {
+                    future = true;
+                    false
+                } else if start < pane_start {
+                    late += u64::from(newly_admitted);
+                    false
+                } else {
+                    true
+                }
+            },
+            |writer, service, start, value| self.add(writer, service, start, value),
+        )?;
+        self.late_points = self
+            .late_points
+            .checked_add(late)
+            .ok_or(JournalError::Invalid("late point count overflow"))?;
+        Ok(future)
+    }
+
+    fn add(
+        &mut self,
+        writer: &str,
+        service: String,
+        start: u64,
+        value: i64,
+    ) -> Result<(), JournalError> {
+        if self.seen.len() == MAX_SOURCE_CELLS
+            || self.totals.len() == MAX_SERVICES && !self.totals.contains_key(&service)
+        {
             return Err(JournalError::Invalid(
-                "counter bundle exceeds view index limit",
+                "fixed counter pane capacity exceeded",
             ));
         }
-        if metrics.get(ArrowPayloadType::MultivariateMetrics).is_some() {
-            return Err(JournalError::Invalid(
-                "fixed counter requires univariate metrics",
-            ));
+        if !self
+            .seen
+            .insert((writer.to_owned(), service.clone(), start))
+        {
+            return Err(JournalError::Invalid("duplicate sender/service cell"));
         }
-        let mut records: OtapArrowRecords = metrics.into();
-        records.decode_transport_optimized_ids()?;
-        let view = OtapMetricsView::try_from(&records)?;
-        for resource in view.resources() {
-            let mut writer = None;
-            for scope in resource.scopes() {
-                let Some(instrumentation) = scope.scope() else {
-                    continue;
-                };
-                if instrumentation.name() != Some(b"statsd".as_slice()) {
+        let total = self.totals.entry(service).or_default();
+        *total = total
+            .checked_add(value)
+            .ok_or(JournalError::Invalid("requests sum overflow"))?;
+        Ok(())
+    }
+}
+
+/// Check per-batch invariants, including future cells. The shallow copy
+/// allows decoding transport IDs without changing the tables admitted to WAL.
+pub(super) fn validate_input(metrics: &Metrics, epoch: u64) -> Result<(), JournalError> {
+    super::require_metric_table(metrics)?;
+    let mut panes = BTreeMap::<u64, CounterPane>::new();
+    let mut remaining = MAX_SOURCE_CELLS;
+    visit_cells(
+        metrics.clone(),
+        epoch,
+        |_| true,
+        |writer, service, start, value| {
+            remaining = remaining.checked_sub(1).ok_or(JournalError::Invalid(
+                "too many selected counter cells in one input batch",
+            ))?;
+            panes
+                .entry(start / MINUTE)
+                .or_default()
+                .add(writer, service, start, value)
+        },
+    )
+}
+
+fn visit_cells(
+    metrics: Metrics,
+    epoch: u64,
+    mut include: impl FnMut(u64) -> bool,
+    mut visit: impl FnMut(&str, String, u64, i64) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
+    let rows = Metrics::allowed_payload_types()
+        .iter()
+        .filter_map(|&p| metrics.get(p))
+        .fold(0usize, |n, b| n.saturating_add(b.num_rows()));
+    if rows > MAX_BATCH_ROWS {
+        return Err(JournalError::Invalid(
+            "counter bundle exceeds view index limit",
+        ));
+    }
+    if metrics.get(ArrowPayloadType::MultivariateMetrics).is_some() {
+        return Err(JournalError::Invalid(
+            "fixed counter requires univariate metrics",
+        ));
+    }
+    let mut records: OtapArrowRecords = metrics.into();
+    records.decode_transport_optimized_ids()?;
+    let view = OtapMetricsView::try_from(&records)?;
+    for resource in view.resources() {
+        let mut writer = None;
+        for scope in resource.scopes() {
+            let Some(instrumentation) = scope.scope() else {
+                continue;
+            };
+            if instrumentation.name() != Some(b"statsd".as_slice()) {
+                continue;
+            }
+            for metric in scope.metrics() {
+                if metric.name() != b"requests" {
                     continue;
                 }
-                for metric in scope.metrics() {
-                    if metric.name() != b"requests" {
-                        continue;
-                    }
-                    if metric.unit() != b"1"
-                        || instrumentation.version().is_some_and(|s| !s.is_empty())
-                        || instrumentation.attributes().next().is_some()
-                        || !scope.schema_url().is_empty()
+                if metric.unit() != b"1"
+                    || instrumentation.version().is_some_and(|s| !s.is_empty())
+                    || instrumentation.attributes().next().is_some()
+                    || !scope.schema_url().is_empty()
+                {
+                    return Err(JournalError::Invalid(
+                        "unsupported fixed counter descriptor or scope",
+                    ));
+                }
+                let data = metric
+                    .data()
+                    .ok_or(JournalError::Invalid("missing requests data"))?;
+                let sum = data
+                    .as_sum()
+                    .filter(|s| {
+                        s.is_monotonic()
+                            && s.aggregation_temporality() == AggregationTemporality::Delta
+                    })
+                    .ok_or(JournalError::Invalid(
+                        "expected monotonic delta requests sum",
+                    ))?;
+                for point in sum.data_points() {
+                    let start = point.start_time_unix_nano();
+                    let end = point.time_unix_nano();
+                    if !start.is_multiple_of(CELL)
+                        || end.checked_sub(start) != Some(CELL)
+                        || end > i64::MAX as u64
+                        || start < epoch
                     {
                         return Err(JournalError::Invalid(
-                            "unsupported fixed counter descriptor or scope",
+                            "expected a ten-second UTC cell at or after the epoch",
                         ));
                     }
-                    let data = metric
-                        .data()
-                        .ok_or(JournalError::Invalid("missing requests data"))?;
-                    let sum = data
-                        .as_sum()
-                        .filter(|s| {
-                            s.is_monotonic()
-                                && s.aggregation_temporality() == AggregationTemporality::Delta
-                        })
-                        .ok_or(JournalError::Invalid(
-                            "expected monotonic delta requests sum",
-                        ))?;
-                    for point in sum.data_points() {
-                        let start = point.start_time_unix_nano();
-                        let end = point.time_unix_nano();
-                        if !start.is_multiple_of(CELL)
-                            || end.checked_sub(start) != Some(CELL)
-                            || end > i64::MAX as u64
-                            || start < epoch
-                        {
-                            return Err(JournalError::Invalid(
-                                "expected a ten-second UTC cell at or after the epoch",
-                            ));
-                        }
-                        if start >= pane_start + MINUTE {
-                            future = true;
-                            continue;
-                        }
-                        if start < pane_start {
-                            if newly_admitted {
-                                self.late_points = self
-                                    .late_points
-                                    .checked_add(1)
-                                    .ok_or(JournalError::Invalid("late point count overflow"))?;
-                            }
-                            continue;
-                        }
-                        let Some(Value::Integer(value)) = point.value() else {
-                            return Err(JournalError::Invalid("expected integer count"));
-                        };
-                        if value < 0 || point.flags().into_inner() != 0 {
-                            return Err(JournalError::Invalid("negative or flagged count"));
-                        }
-                        if writer.is_none() {
-                            let r = resource
-                                .resource()
-                                .ok_or(JournalError::Invalid("missing counter resource"))?;
-                            writer = Some(label(r.attributes(), b"network.peer.address", true)?);
-                        }
-                        let service = label(point.attributes(), b"service", false)?;
-                        if self.seen.len() == MAX_SOURCE_CELLS
-                            || self.totals.len() == MAX_SERVICES
-                                && !self.totals.contains_key(&service)
-                        {
-                            return Err(JournalError::Invalid(
-                                "fixed counter pane capacity exceeded",
-                            ));
-                        }
-                        if !self.seen.insert((
-                            writer.as_ref().expect("writer resolved").clone(),
-                            service.clone(),
-                            start,
-                        )) {
-                            return Err(JournalError::Invalid("duplicate sender/service cell"));
-                        }
-                        let total = self.totals.entry(service).or_default();
-                        *total = total
-                            .checked_add(value)
-                            .ok_or(JournalError::Invalid("requests sum overflow"))?;
+                    if !include(start) {
+                        continue;
                     }
+                    let Some(Value::Integer(value)) = point.value() else {
+                        return Err(JournalError::Invalid("expected integer count"));
+                    };
+                    if value < 0 || point.flags().into_inner() != 0 {
+                        return Err(JournalError::Invalid("negative or flagged count"));
+                    }
+                    if writer.is_none() {
+                        let r = resource
+                            .resource()
+                            .ok_or(JournalError::Invalid("missing counter resource"))?;
+                        writer = Some(label(r.attributes(), b"network.peer.address", true)?);
+                    }
+                    let service = label(point.attributes(), b"service", false)?;
+                    visit(
+                        writer.as_deref().expect("writer resolved"),
+                        service,
+                        start,
+                        value,
+                    )?;
                 }
             }
         }
-        Ok(future)
     }
+    Ok(())
 }

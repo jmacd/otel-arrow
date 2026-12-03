@@ -8,6 +8,7 @@
 mod checkpoint;
 mod counter_pane;
 mod journal;
+mod processor;
 pub use checkpoint::{
     CounterCheckpoint, CounterCommit, CounterPoint, CounterReadLease, CounterReader,
     CounterSnapshot, CounterSourceConfig, CounterTemporality, FirstCounter,

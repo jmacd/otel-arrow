@@ -166,6 +166,26 @@ processes at most one minute per successful call. Re-arm for another turn
 if more work is due, and handle backpressure or recovery errors before
 retrying. Snapshot reads perform none of this work.
 
+## Local processor adapter
+
+An embedder can open the counter, bind read handles, then call
+`counter.into_processor(lateness)` to transfer the writer to a local engine
+processor. Its one scheduler slot is initially due without pdata, then
+re-arms after each turn using a fresh UTC horizon. It publishes at most one
+minute per turn and ignores stale revisions.
+
+The adapter consumes metrics and sends no downstream pdata. It uses the
+pipeline codec for encoded input and validates up to 4096 selected counter
+cells per batch, including future cells, before admission. Rules spanning
+multiple batches are still checked at evaluation. Malformed batches receive
+a permanent NACK. A successful ACK confirms durable raw admission only.
+A confirmed capacity refusal receives a retryable NACK and pauses pdata
+until a cutoff publishes; a failure with uncertain acceptance stops the
+processor without sending an ACK or claiming rejection.
+
+This adapter is for embedding. Factory registration, startup readiness and
+binding the dataflow graph to a snapshot reader remain separate steps.
+
 ## Acceptance
 
 ACK the delta of 7 in the [edge-count fixture](fixtures.md#edge-count),
