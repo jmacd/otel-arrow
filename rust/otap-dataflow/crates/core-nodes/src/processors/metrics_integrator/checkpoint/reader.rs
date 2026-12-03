@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::exporters::http_pull::{SnapshotHttpError, SnapshotSource};
+use crate::exporters::http_pull::{
+    SnapshotHttpError, SnapshotRoute, SnapshotRouteConfig, SnapshotSource,
+};
 use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_engine::runtime_services::{PipelineRuntimeServices, snapshot::SnapshotReader};
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use serde::Deserialize;
 
@@ -33,6 +36,8 @@ struct ReadState {
     view: View,
     in_use: u16,
 }
+
+impl SnapshotReader for CounterReader {}
 
 enum View {
     Published(History),
@@ -65,11 +70,17 @@ impl CounterSourceConfig {
         self,
         readers: &BTreeMap<String, CounterReader>,
     ) -> Result<impl SnapshotSource<Lease = CounterReadLease> + use<>, SnapshotHttpError> {
+        self.resolve_with(|name| Ok(readers.get(name).cloned()))
+    }
+
+    fn resolve_with(
+        self,
+        lookup: impl FnOnce(&str) -> Result<Option<CounterReader>, SnapshotHttpError>,
+    ) -> Result<CounterSource, SnapshotHttpError> {
         if self.instance.trim().is_empty() {
             return Err(SnapshotHttpError::InvalidRoute("expected an instance name"));
         }
-        let reader = readers
-            .get(&self.instance)
+        let reader = lookup(&self.instance)?
             .ok_or_else(|| SnapshotHttpError::UnknownSource(self.instance))?;
         let _ = reader
             .state
@@ -77,7 +88,32 @@ impl CounterSourceConfig {
             .view
             .history()
             .map_err(|e| SnapshotHttpError::Unavailable(Box::new(e)))?;
-        Ok(reader.clone().http_source(self.temporality))
+        Ok(CounterSource {
+            reader,
+            temporality: self.temporality,
+        })
+    }
+}
+
+impl SnapshotRouteConfig<CounterSourceConfig> {
+    /// Bind one live route at pipeline readiness. Both the reader name and
+    /// the encoder are resolved from this particular runtime generation.
+    pub fn bind_pipeline(
+        self,
+        services: &PipelineRuntimeServices,
+    ) -> Result<
+        SnapshotRoute<impl SnapshotSource<Lease = CounterReadLease> + use<>>,
+        SnapshotHttpError,
+    > {
+        self.bind(services.codecs(), |source| {
+            source.resolve_with(|name| {
+                Ok(services
+                    .snapshot_readers()
+                    .resolve::<CounterReader>(name)?
+                    .as_deref()
+                    .cloned())
+            })
+        })
     }
 }
 

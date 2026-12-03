@@ -491,14 +491,17 @@ impl<PData> ProcessorWrapper<PData> {
         }
     }
 
-    pub(crate) fn startup(&mut self) -> Option<impl Future<Output = Result<(), Error>> + '_> {
+    pub(crate) fn startup<'a>(
+        &'a mut self,
+        services: &'a PipelineRuntimeServices,
+    ) -> Option<impl Future<Output = Result<(), Error>> + 'a> {
         let Self::Local {
             processor, node_id, ..
         } = self
         else {
             return None;
         };
-        let init = processor.startup()?;
+        let init = processor.startup(services)?;
         Some(async move {
             tokio::time::timeout(init.timeout, init.work)
                 .await
@@ -520,7 +523,7 @@ impl<PData> ProcessorWrapper<PData> {
         node_interests: Interests,
         runtime_services: PipelineRuntimeServices,
     ) -> Result<ProcessorWrapperRuntime<PData>, Error> {
-        if let Some(startup) = self.startup() {
+        if let Some(startup) = self.startup(&runtime_services) {
             startup.await?;
         }
         self.into_runtime(metrics_reporter, node_interests, runtime_services)

@@ -78,7 +78,10 @@ pub struct ProcessorStartup<'a> {
 pub trait Processor<PData> {
     /// Opt into the startup barrier. Existing processors need no extra turn,
     /// wakeup or allocation. Startup cannot depend on incoming pipeline data.
-    fn startup(&mut self) -> Option<ProcessorStartup<'_>> {
+    fn startup<'a>(
+        &'a mut self,
+        _services: &'a PipelineRuntimeServices,
+    ) -> Option<ProcessorStartup<'a>> {
         None
     }
 

@@ -18,4 +18,4 @@ issues: [2412]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Provision a named instance beneath engine.state_dir before the first start. Reuse its identity and epoch on restart. The receiver starts only after recovery succeeds."
+subtext: "Provision a named instance beneath engine.state_dir and reuse its identity and epoch on restart. Receivers start after recovery. Set max_snapshot_leases to expose a read-only handle to snapshot routes in the same pipeline runtime."

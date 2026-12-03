@@ -48,6 +48,9 @@ pub enum SnapshotHttpError {
     /// The named instance did not export a reader to this pipeline.
     #[error("no snapshot reader named {0:?} in this pipeline")]
     UnknownSource(String),
+    /// A named reader could not be bound to this source selector.
+    #[error(transparent)]
+    ReaderBinding(#[from] otel_arrow_dfe_engine::runtime_services::snapshot::SnapshotBindingError),
     /// Source is busy, closed or awaiting recovery.
     #[error("snapshot unavailable: {0}")]
     Unavailable(#[source] Box<dyn Error + Send + Sync>),

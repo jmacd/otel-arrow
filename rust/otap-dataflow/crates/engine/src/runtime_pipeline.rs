@@ -472,6 +472,13 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
     pub const fn config(&self) -> &PipelineConfig {
         &self.config
     }
+
+    /// Services for this deployment only. Hosts can clone this handle before
+    /// starting the pipeline and resolve its exported readers at readiness.
+    #[must_use]
+    pub const fn runtime_services(&self) -> &PipelineRuntimeServices {
+        &self.runtime_services
+    }
 }
 
 impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHook>
@@ -624,7 +631,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             use futures::TryStreamExt;
             let mut starts = processors
                 .iter_mut()
-                .filter_map(ProcessorWrapper::startup)
+                .filter_map(|processor| processor.startup(&runtime_services))
                 .peekable();
             if starts.peek().is_some()
                 && let Err(error) = rt.block_on(
@@ -1441,7 +1448,10 @@ mod tests {
 
     #[async_trait::async_trait(?Send)]
     impl crate::local::processor::Processor<()> for PreparingProcessor {
-        fn startup(&mut self) -> Option<crate::local::processor::ProcessorStartup<'_>> {
+        fn startup<'a>(
+            &'a mut self,
+            _: &'a PipelineRuntimeServices,
+        ) -> Option<crate::local::processor::ProcessorStartup<'a>> {
             Some(crate::local::processor::ProcessorStartup {
                 timeout: Duration::from_secs(30),
                 work: Box::pin(async {
@@ -1578,7 +1588,7 @@ connections:
         );
         let start = tokio::time::Instant::now();
         assert!(
-            matches!(wrapper.startup().unwrap().await, Err(Error::ProcessorError { processor, error, .. }) if processor.name == node.name && error.contains("timed out"))
+            matches!(wrapper.startup(&crate::testing::test_pipeline_runtime_services()).unwrap().await, Err(Error::ProcessorError { processor, error, .. }) if processor.name == node.name && error.contains("timed out"))
         );
         assert_eq!(start.elapsed(), Duration::from_secs(30));
     }

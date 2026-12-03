@@ -24,12 +24,17 @@ receiver to the processor and leave the processor without outgoing edges.
 | `raw_capacity_bytes` | Finite raw-store budget large enough for the WAL and segments; the example uses 256 MiB. |
 | `lateness` | Duration after each minute boundary before the writer may seal it. |
 | `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
+| `max_snapshot_leases` | Optional limit from 1 to 65535 on concurrently pinned snapshots across all live routes. Omit to keep the reader private. |
 
 Set `engine.state_dir` to a trusted absolute directory. Provision the named
 instance once and use the same root, name, incarnation and epoch on restart.
 Recovery completes before receivers start. Missing or incompatible state
 and an existing writer lock fail startup. Stop the old pipeline before
 starting its replacement.
+
+With `max_snapshot_leases` set, recovery exports a read-only handle named
+`instance` to this pipeline runtime. A host can [bind a snapshot route][pull]
+without opening the store. Setting the limit alone opens no listening socket.
 
 ## Examples
 
@@ -56,4 +61,5 @@ delivery guarantee.
 - [Snapshot reader semantics](../../../../../docs/metrics-integrator/readers.md)
 
 [config]: ../../../../../configs/statsd-integrator.yaml
+[pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

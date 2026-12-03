@@ -13,6 +13,9 @@ use otel_arrow_dfe_engine::local::processor::{EffectHandler, Processor, Processo
 use otel_arrow_dfe_engine::message::Message;
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::processor::{ProcessorRuntimeRequirements, ProcessorWrapper};
+use otel_arrow_dfe_engine::runtime_services::{
+    PipelineRuntimeServices, snapshot::SnapshotRegistration,
+};
 use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_engine::wiring_contract::WiringContract;
 use otel_arrow_dfe_otap::{OTAP_PROCESSOR_FACTORIES, pdata::OtapPdata};
@@ -20,7 +23,7 @@ use otel_arrow_dfe_quiver::{DiskBudget, QuiverConfig, RetentionPolicy};
 use otel_arrow_dfe_telemetry::{instrument::Gauge, metrics::MetricSet};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use serde::{Deserialize, Deserializer, de::Error as _};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, SystemTime};
 
 /// Durable, fixed-rule, terminal metrics integrator.
@@ -42,6 +45,7 @@ struct Config {
     lateness: Duration,
     #[serde(default = "default_timeout")]
     startup_timeout_ms: NonZeroU32,
+    max_snapshot_leases: Option<NonZeroU16>,
 }
 
 fn incarnation<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
@@ -103,6 +107,7 @@ struct Registered {
     node: NodeId,
     state: State,
     metrics: MetricSet<PublicationMetrics>,
+    reader_registration: Option<SnapshotRegistration>,
 }
 
 enum State {
@@ -134,6 +139,7 @@ pub static METRICS_INTEGRATOR_FACTORY: ProcessorFactory<OtapPdata> =
                 node: node.clone(),
                 state: State::Pending(root, Box::new(config)),
                 metrics: PublicationMetrics::register(&pipeline),
+                reader_registration: None,
             };
             Ok(ProcessorWrapper::local(processor, node, user, runtime))
         },
@@ -144,7 +150,10 @@ pub static METRICS_INTEGRATOR_FACTORY: ProcessorFactory<OtapPdata> =
 
 #[async_trait(?Send)]
 impl Processor<OtapPdata> for Registered {
-    fn startup(&mut self) -> Option<ProcessorStartup<'_>> {
+    fn startup<'a>(
+        &'a mut self,
+        services: &'a PipelineRuntimeServices,
+    ) -> Option<ProcessorStartup<'a>> {
         let State::Pending(_, config) = &self.state else {
             return None;
         };
@@ -173,12 +182,26 @@ impl Processor<OtapPdata> for Registered {
                 )
                 .await
                 .map_err(failed)?;
-                let processor = with_clock(
+                let mut processor = with_clock(
                     counter,
                     config.lateness,
                     SystemTime::now as fn() -> SystemTime,
                 )
                 .map_err(failed)?;
+                if let Some(limit) = config.max_snapshot_leases {
+                    let reader = processor.counter.bind_reader(limit).map_err(failed)?;
+                    self.reader_registration = Some(
+                        services
+                            .snapshot_readers()
+                            .register(config.instance.clone(), reader)
+                            .map_err(|e| Error::ProcessorError {
+                                processor: self.node.clone(),
+                                kind: ProcessorErrorKind::Configuration,
+                                error: e.to_string(),
+                                source_detail: format_error_sources(&e),
+                            })?,
+                    );
+                }
                 self.state = State::Running(Box::new(processor));
                 Ok(())
             }),
@@ -254,6 +277,7 @@ mod tests {
             ("raw_capacity_bytes", json!(4096)),
             ("raw_capacity_bytes", json!(u64::MAX)),
             ("startup_timeout_ms", json!(0)),
+            ("max_snapshot_leases", json!(0)),
             ("lateness", json!("60000000000s")),
         ] {
             let mut config = declaration();
@@ -262,12 +286,15 @@ mod tests {
         }
     }
 
-    /// Scenario: The factory starts with missing, locked, recoverable, then damaged private state.
-    /// Guarantees: Only explicit provisioning enables startup; the first idle turn publishes the recorded cutoff, and failed recovery preserves the instance diagnostic.
+    /// Scenario: The factory recovers a packed counter and pending cutoff; a route reads alongside the writer and rebinds after restart.
+    /// Guarantees: Missing, locked or damaged state exports no reader. Successful recovery exposes the same sealed seven without opening a second writer or retargeting the old route.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn resumes_only_provisioned_state_and_publishes_idle_cutoff() {
         use super::super::LocalInput;
+        use crate::exporters::http_pull::{SnapshotHttpError, SnapshotRouteConfig};
+        use crate::processors::metrics_integrator::CounterSourceConfig;
+        use crate::receivers::statsd_receiver::{CounterIngress, Dialect};
         use otel_arrow_dfe_channel::mpsc::Channel;
         use otel_arrow_dfe_config::node::{NodeKind, NodeUserConfig};
         use otel_arrow_dfe_engine::{
@@ -280,9 +307,13 @@ mod tests {
             node::NodeWithPDataReceiver,
             testing::{processor::TestContext, test_node, test_pipeline_runtime_services},
         };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            MetricsData, metric, number_data_point,
+        };
         use otel_arrow_dfe_telemetry::{
             registry::TelemetryRegistryHandle, reporter::MetricsReporter,
         };
+        use prost::Message as _;
         use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
         let parent = tempfile::tempdir_in(
@@ -302,57 +333,137 @@ mod tests {
                 NodeKind::Processor,
                 Default::default(),
             );
-        let prepare = || async {
-            let node = test_node("record");
-            let mut wrapper = (METRICS_INTEGRATOR_FACTORY.create)(
-                pipeline.clone(),
-                node.clone(),
-                Arc::new(NodeUserConfig::with_user_config(
-                    METRICS_INTEGRATOR_URN.into(),
-                    declaration(),
-                )),
-                &ProcessorConfig::new("record"),
-                &Capabilities::empty(),
-            )
-            .unwrap();
-            let (_tx, rx) = Channel::new(1);
-            wrapper
-                .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpsc(rx)))
-                .unwrap();
-            let (_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
-            wrapper
-                .prepare_runtime(
-                    reporter,
-                    Interests::empty(),
-                    test_pipeline_runtime_services(),
+        let services = test_pipeline_runtime_services();
+        let bind = |services: &PipelineRuntimeServices| {
+            serde_yaml::from_str::<SnapshotRouteConfig<CounterSourceConfig>>(include_str!(
+                "../../../examples/counter-route.yaml"
+            ))
+            .unwrap()
+            .bind_pipeline(services)
+        };
+        let prepare = |export: bool| {
+            let services = services.clone();
+            let pipeline = pipeline.clone();
+            async move {
+                let node = test_node("record");
+                let mut config = declaration();
+                if export {
+                    config["max_snapshot_leases"] = json!(1);
+                }
+                let mut wrapper = (METRICS_INTEGRATOR_FACTORY.create)(
+                    pipeline.clone(),
+                    node.clone(),
+                    Arc::new(NodeUserConfig::with_user_config(
+                        METRICS_INTEGRATOR_URN.into(),
+                        config,
+                    )),
+                    &ProcessorConfig::new("record"),
+                    &Capabilities::empty(),
                 )
-                .await
-                .map(TestContext::new)
+                .unwrap();
+                let (_tx, rx) = Channel::new(1);
+                wrapper
+                    .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpsc(rx)))
+                    .unwrap();
+                let (_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
+                wrapper
+                    .prepare_runtime(reporter, Interests::empty(), services)
+                    .await
+                    .map(TestContext::new)
+            }
         };
         let failed = |e| {
             assert!(
                 matches!(e, Error::ProcessorError { error, .. } if error.contains("cannot resume integrator instance \"edge\""))
             )
         };
-        failed(prepare().await.err().expect("missing state"));
+        failed(prepare(true).await.err().expect("missing state"));
+        assert!(matches!(
+            bind(&services),
+            Err(SnapshotHttpError::UnknownSource(_))
+        ));
         let mut writer = FirstCounter::create_in(&root, "edge", u128::MAX, 256 << 20, MINUTE)
             .await
             .unwrap();
-        failed(prepare().await.err().expect("writer lock held"));
+        failed(prepare(true).await.err().expect("writer lock held"));
+        let mut ingress = CounterIngress::new(Dialect::DogStatsdV11);
+        let _ = ingress
+            .observe(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                MINUTE + 1,
+                b"requests:3:4|c|#service:api",
+            )
+            .unwrap();
+        let metrics = ingress.flush_next(2 * MINUTE).unwrap().unwrap();
         let _ = writer
-            .admit(vec![LocalInput::Cutoff {
-                boundary_unix_nano: 2 * MINUTE,
-            }])
+            .admit(vec![
+                LocalInput::Metrics(metrics),
+                LocalInput::Cutoff {
+                    boundary_unix_nano: 2 * MINUTE,
+                },
+            ])
             .await
             .unwrap();
         drop(writer);
-        let mut ctx = prepare().await.unwrap();
+        let private = prepare(false).await.unwrap();
+        assert!(matches!(
+            bind(&services),
+            Err(SnapshotHttpError::UnknownSource(_))
+        ));
+        drop(private);
+        let mut ctx = prepare(true).await.unwrap();
+        let route = bind(&services).unwrap();
+        assert!(matches!(
+            bind(&test_pipeline_runtime_services()),
+            Err(SnapshotHttpError::UnknownSource(_))
+        ));
+        let get = http::Request::get("/snapshot/metrics").body(()).unwrap();
+        assert_eq!(
+            route.respond(&get).unwrap().status(),
+            http::StatusCode::NO_CONTENT
+        );
         let due = ctx
             .next_local_control_deadline()
             .expect("initial idle wakeup");
         let wake = ctx.take_due_local_control(due).unwrap();
         ctx.process(Message::Control(wake)).await.unwrap();
+        let bytes = route.respond(&get).unwrap().into_body();
+        assert_eq!(
+            route.respond(&get).unwrap_err().response().status(),
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let saved = bytes.to_vec();
+        let decoded = MetricsData::decode(bytes).unwrap();
+        let Some(metric::Data::Sum(sum)) =
+            &decoded.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected counter sum")
+        };
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(7))
+        );
+        assert_eq!(route.respond(&get).unwrap().body().as_ref(), saved);
         drop(ctx);
+        assert!(matches!(
+            bind(&services),
+            Err(SnapshotHttpError::UnknownSource(_))
+        ));
+        let resumed = prepare(true).await.unwrap();
+        assert!(matches!(
+            route.respond(&get),
+            Err(SnapshotHttpError::Unavailable(_))
+        ));
+        assert_eq!(
+            bind(&services)
+                .unwrap()
+                .respond(&get)
+                .unwrap()
+                .body()
+                .as_ref(),
+            saved
+        );
+        drop(resumed);
         let writer = FirstCounter::resume_in(&root, "edge", u128::MAX, 256 << 20, MINUTE)
             .await
             .unwrap();
@@ -367,6 +478,10 @@ mod tests {
             b"broken",
         )
         .unwrap();
-        failed(prepare().await.err().expect("damaged head"));
+        failed(prepare(true).await.err().expect("damaged head"));
+        assert!(matches!(
+            bind(&services),
+            Err(SnapshotHttpError::UnknownSource(_))
+        ));
     }
 }

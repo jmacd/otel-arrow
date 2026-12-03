@@ -86,7 +86,17 @@ reader at genesis is valid. Binding neither reads a snapshot nor takes a
 lease; the GET does that later. A route keeps the selected handle even if
 the table is dropped. After a writer restart, bind the route again to its
 new reader. See the [seed and restart walkthrough][walkthrough] for a
-runnable embedding; engine node registration is a separate step.
+runnable standalone example.
+
+For a **running registered processor**, configure `max_snapshot_leases`
+on the writer to export its instance name after recovery. The host can
+clone `RuntimePipeline::runtime_services()` before starting the pipeline.
+At readiness, `route_config.bind_pipeline(&services)` resolves the name
+and encoders within that generation. All routes to the instance share the
+writer's lease limit. Shutdown withdraws the name; an old route can finish
+sending an already pinned response but cannot acquire another snapshot.
+Bind again on restart. The host owns the listener; the node option only
+makes the read handle available.
 
 [yaml]: ../../crates/core-nodes/examples/counter-route.yaml
 [walkthrough]: examples.md#serve-a-sealed-fixture-by-name

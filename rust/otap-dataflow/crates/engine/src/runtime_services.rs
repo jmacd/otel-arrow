@@ -16,6 +16,8 @@
 use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_pdata_codec::{CodecError, CodecService, CodecServiceBuilder};
 
+pub mod snapshot;
+
 /// Runtime-owned services shared by every effect handler in one pipeline.
 ///
 /// Adding a service here should satisfy the module-level ownership criteria and
@@ -23,6 +25,7 @@ use otel_arrow_dfe_pdata_codec::{CodecError, CodecService, CodecServiceBuilder};
 #[derive(Clone)]
 pub struct PipelineRuntimeServices {
     codecs: CodecService,
+    readers: snapshot::SnapshotReaders,
 }
 
 impl PipelineRuntimeServices {
@@ -32,6 +35,7 @@ impl PipelineRuntimeServices {
             codecs: CodecServiceBuilder::from_global_registry()?
                 .with_configuration(configuration)
                 .build()?,
+            readers: Default::default(),
         })
     }
 
@@ -39,6 +43,12 @@ impl PipelineRuntimeServices {
     #[must_use]
     pub const fn codecs(&self) -> &CodecService {
         &self.codecs
+    }
+
+    /// Read handles exported by this runtime's live nodes.
+    #[must_use]
+    pub const fn snapshot_readers(&self) -> &snapshot::SnapshotReaders {
+        &self.readers
     }
 
     /// Returns whether two handles address the same pipeline-owned services.
