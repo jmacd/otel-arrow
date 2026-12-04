@@ -109,7 +109,7 @@ Each output configuration includes:
   - Mutation
   - Aggregation
   - Cardinality
-- Decrees: 
+- Decrees:
   - Is this reader definitely a single-writer?
 
 This configuration resembles the OTel Metrics SDK configuration
@@ -124,6 +124,27 @@ Nodes with final aggregation responsibility and push-based outputs
 will delay data until the close of the acceptance window, since they
 cannot produce temporal slices.
 
+### Reader contracts
+
+A reader can request a point-in-time value or an incremental update since
+a cursor. For a sum, each `__temporal` revision represents the total since
+the start of the series epoch. A delta reader gets `new_value - old_value`,
+the same calculation a Metrics SDK uses to convert cumulative observations
+of an asynchronous counter to delta. Here the reader supplies the
+previous revision.
+
+Suppose a counter opens a minute at `100`, reaches `107` at revision `r1`,
+and closes at `109` at `r2`. A cumulative read at `r2` returns `109`. A
+delta from the minute opening returns `9`; a delta from `r1` returns `2`.
+If both revisions describe that same minute, `2` corrects that minute.
+Reading the same pair of revisions again gives the same answer.
+
+Return the ending cursor with the result. A per-series cursor identifies a
+revision of that series; a cursor for a whole reader identifies one
+consistent snapshot, including series that appeared or ended. If the
+previous revision has expired or belongs to a different epoch, report the
+gap or reset rather than subtracting from zero.
+
 ### Durability
 
 The default mode uses two Quiver instances. For the input, an ordinary
@@ -132,14 +153,10 @@ persistent storage to ensure reliable delivery. Without a persistent
 queue, the integrator determines that an earlier copy of itself could
 have been running up until the moment it started; in this case all
 output points falling into the acceptance window at start will have
-the `UNCERTAIN` bit set. With persistent storage, all output points
-falling into acceptance window the start of the persistent storage
-unit.
-
-Integrator will use a feature from Quiver, one not yet implemented,
-allowing it to persistently pin a reference to an ingestion point at a
-specific time. Ingestion will be pinned at a point matching its most
-recent metric state snapshot.
+the `UNCERTAIN` bit set. With persistent storage, the integrator resumes
+from its published snapshot and accepted input. Quiver's replay bookmark
+pins the oldest input segment still needed, including any early input for
+a later window. It advances only after the new snapshot is durable.
 
 The metric state snapshot is the full representation of the
 integrator's metric data set, at a specific time, in a the form of OTAP
@@ -149,25 +166,27 @@ accepting new points.
 
 ### Temporal alignment
 
-The integrator computes aggeregates using event timestamps over the
+The integrator computes aggregates using event timestamps over the
 input data according to the OpenTelemetry metrics data model.
 
-The integrator runs with a global interval. Time is aligned case it is
-aligned with 00:00:00 of every day. The alignment of the global
-interval is presumed to be a global constant, it is carried in request
-metadata (e.g., `__interval=10s`).
+The global interval aligns to midnight UTC. Request metadata carries the
+interval (e.g., `__interval=10s`).
 
 - If >= 1 second, must divide 60s without remainder: 1, 2, 3, 4, 5, 6,
   10, 12, 15, 20, 30s are valid
 - If >= 1 minute, must divide 60m without remainder: 1, 2, ... 30m are
   valid
-- If >= 1 hour, must divide 24h without remainder: 1, 2, 3, 4, 6, 8, 12m are valid
+- If >= 1 hour, must divide 24h without remainder: 1, 2, 3, 4, 6, 8,
+  12h are valid
 - If >= 1 day, ... (follow the SQL standard)
 - If less than 1s, must be an exact binary fraction of 1: 1/2s, 1/4s, ...,
 
-These rules are have a perfect subsetting property allowing metrics
-aggregated over short intervals to be losslessly aggregated into metrics
-aggregated over longer intervals.
+Configured rollups require **perfect subsetting**: grids share a UTC
+origin and every parent window consists of whole child windows. For
+fixed periods, the parent period must be an integer multiple of the
+child period. Accept `10s -> 1m -> 5m`; reject `10s -> 15s` even though
+both divide a minute. Interpolation is for unaligned raw input, not for
+combining configured stages.
 
 When data arrives (by push) with `__temporal` set, integrator tracks
 its signal-writer identity to ensure inputs are not counted
@@ -178,20 +197,13 @@ Integrator deduplicates the input using point identity (with or
 without `__temporal`) according to its identifying metric, scope, and
 resource attributes, data point kind, metric named, metric attributes,
 start and end timestamps. If a point arrives with identical values,
-integrator will not apply any change. Input `__temporal` attributes 
+integrator will not apply any change. Input `__temporal` attributes
 are removed after aggregation into the snapshot.
 
-Periodically during the acceptance window, a push-based integrator
-reader sees aggregate point values. It uses `__temporal=<sequence>` to
-annotate the sequence of observations that it writes. Consumers are
-expected to aggregate multiple appearances of identical series,
-recognizing late-arriving data in the pipeline.
-
-The integrator writes cumulative or delta point values with successive
-values of `__temporal` distinguishing successive points to push-based
-readers. Consumers should apply successive deltas and replace
-successive cumulative using sequence numbers; not doing so, they will
-observe "multiple-temporal" series.
+During the acceptance window, late input can produce a new revision of
+the same point. A push reader can deliver successive differences (`7`,
+then `2`); it must not deliver the revised minute total `9` as a second
+increment. A retry reuses the same revisions.
 
 ### Single-writer property
 
@@ -208,7 +220,7 @@ instance name. The spatial attribute setting should be unique within
 its output domain, among the set of inputs seen by downstream
 consumers. If the user does not define this property (and unless
 integrator is declared final), the `__spatial` attribute will be set
-to a random string.
+to a random string retained across restarts of the same writer.
 
 The `__temporal` attribute is used by integrator to indicate
 successive aggregates for a data point to allow late-arriving
@@ -216,17 +228,18 @@ information. Integrator readers observe successive metric data points
 with identical timestamps `start_time_unix_nano`, `time_unix_nano` and
 ascending `__temporal` attribute as follows:
 
-- The read Unix timestamp in millisecond precision: `T`
+- The publication time assigned to the revision, in Unix milliseconds: `T`
 - The point sequence number in the range `[0,1e6)`: `S`
 - The `__temporal` value is `T*1e6+S`.
 
-Temporal values are strongly ordered; the final observation in a
-sequence will include the TERMINAL data point flag. For gauge
-observations, the largest value of `__temporal` should be taken as the
-last measured value. For delta-temporality counters, successive
-`__temporal` values should be aggregated with earlier datapoint
-aggregate values. For cumulative-temporality counters, successive
-`__temporal` values replace earlier datapoint aggregate values.
+Revisions must remain ordered across restarts and clock changes. A read
+or retry reuses the published `__temporal`; it does not mint a revision.
+`TERMINAL` closes the sequence identified by the point. For example:
+
+- `requests{__spatial="A", __temporal=r2}` with `TERMINAL` on a minute's
+  final revision closes that minute. Writer A can report the next minute.
+- A stale-series marker for `requests{__spatial="A"}` with
+  `NO_RECORDED_VALUE|TERMINAL` closes A's series epoch, not B's.
 
 ### Entities
 
@@ -247,9 +260,8 @@ When stored in a metric snapshot, the complete identity for data
 points is defined by point resource and/or point scope attribute
 values, as described in a [pending pull
 request](https://github.com/open-telemetry/opentelemetry-specification/pull/5361),
-combined with the metric name, the timestamps, including
-`__spatial`. The metric snapshot's handling of temporal state is an
-implementation detail, as these values can be 
+combined with the metric name, retained point attributes, timestamps and
+`__spatial`. How the snapshot stores revisions is an implementation detail.
 
 [ENTITIES]: https://opentelemetry.io/docs/specs/otel/entities/data-model/
 
@@ -263,6 +275,15 @@ The integrator maintains full output cardinality. The integrator is
 required to support more than 2^16 points per metric type per
 snapshot. The integrator is required to store full output cardinality
 in metric snapshots.
+
+A monotonic counter keeps every accepted contribution in its output
+total for the life of the output epoch. If A contributed `100` and B
+contributed `20`, retiring A leaves `120`. If A instead resets to a known
+zero and contributes `3`, the total becomes `123`. Keep or recover the
+per-writer predecessor needed to distinguish a reset from an increment.
+An UpDownCounter can contribute a measured negative change; disappearance
+alone is not a decrement. A gauge reports a level or absence, not the
+difference from the reader's previous level.
 
 ### Arrow IPC snapshot representation
 
@@ -286,16 +307,16 @@ per spatial series, depending on reader requirements.
 ### Gaps and start time
 
 The metrics data model and its supplemental guidelines explain how to
-recognize timeseries gaps, in particular the MISSING_DATA data point
-flag. The integrator establishes an output timeseries and uses its
-series start time as the output series `start_time_unix_nano`. As
+recognize timeseries gaps, in particular the `NO_RECORDED_VALUE` data point
+flag. Cumulative sums use the output epoch start as `start_time_unix_nano`;
+delta sums use the start of the interval they describe. As
 permitted by the OpenTelemetry data model, the integrator sets
 `start_time_unix_nano` even for gauge timeseries to signify an
 unbroken sequence of measurements; this enables overlap detection,
 too.
 
 When a series becomes stale, according to a configured threshold, the
-integrator will report a `MISSING_DATA|TERMINAL` data point posted to
+integrator will report a `NO_RECORDED_VALUE|TERMINAL` data point posted to
 readers. After the terminal report, the series may be removed from the
 snapshot and forgotten.
 
@@ -328,7 +349,7 @@ The integrator determines the output schema for each metric from the
 input timeseries. The default behavior is to emit full cardinality;
 when it detects multiple schemas in use, they register as independent
 writers. When the integrator detects multiple schemas in use, it warns
-the user. 
+the user.
 
 The user can configure the expected dimensions for metric names using
 a schema registry, allowing configure output dimensions correctly at
@@ -345,3 +366,6 @@ The integrator will log and metric about problematic metric input data:
 - Etc.
 
 ### Open questions
+
+When a final reader omits both writer attributes, how does it distinguish
+a final window revision from the end of the series if both carry a value?
