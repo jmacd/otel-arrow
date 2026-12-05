@@ -49,7 +49,7 @@ Read across to get one writer's minute, or down to get both writers'
 contributions to the same 10 seconds. Either path to the bottom-right cell
 accounts for the same nine requests.
 
-![Request deltas by writer and event-time window][slices]
+![Summing by writer or by time gives nine requests for the same minute][slices]
 
 [slices]: images/metrics-integrator-slices.svg
 
@@ -142,7 +142,7 @@ Nodes with final aggregation responsibility and push-based outputs
 will delay data until the close of the acceptance window, since they
 cannot produce temporal slices.
 
-![Two edge writers feed a gateway with push and pull readers][readers]
+![One snapshot yields a service delta of 9 and route totals of 26 and 13][readers]
 
 [readers]: images/metrics-integrator-readers.svg
 
@@ -184,7 +184,7 @@ integrator. Each point's `__spatial` key identifies its cluster writer.
 For the same writer, service, and minute, `__temporal` orders revisions of
 that point. The point's event timestamps place it in the 5-minute fleet window.
 
-![Cluster-local reads and a partial global window during a WAN outage][wan]
+![Backfilling B raises the fleet count from 7 to 9; a retry leaves it at 9][wan]
 
 [wan]: images/metrics-integrator-clusters.svg
 
@@ -220,15 +220,15 @@ metric data memory-mapped from Quiver. This state covers closed
 windows from before its acceptance window and open windows still
 accepting new points.
 
-![Ingest queue, snapshot publication, and replay bookmark][checkpoint]
+![The two snapshots advance the replay bookmark from 40 to 41 to 44][checkpoint]
 
 [checkpoint]: images/metrics-integrator-checkpoint.svg
 
-The cutoff and the bookmark answer different questions. The cutoff in
-segment `42` marks the end of the input for this evaluation. The new snapshot
-contains the 12:00 minute's seven requests, but still needs segment `41` for the
-three requests that arrived early for 12:01. Publishing the snapshot lets
-the queue release `40` while preserving `41` and everything after it.
+The cutoff says how far to read; the bookmark says what to keep. Once the
+12:00 snapshot is durable, the scan has reached `42`, but the bookmark moves
+only to `41`: its `+3` belongs to 12:01. The next snapshot combines that `+3`
+with `+1` from `43`. Once those four requests are durable in the snapshot,
+the queue can release segments `41` through `43`.
 
 On restart, the published head determines which work remains.
 If the old head survives, the queue still holds the input to
@@ -408,7 +408,7 @@ in proportion to the time spent on each side. For cumulative input, use the
 reading at the boundary if present; otherwise, interpolate between the
 immediately preceding and following observations in the same series epoch.
 
-![Counter readings and their cumulative and delta outputs][interpolation]
+![A baseline of 900 yields window deltas of 4, 6, and 8][interpolation]
 
 [interpolation]: images/metrics-integrator-counter-interpolation.svg
 

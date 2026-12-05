@@ -18,14 +18,14 @@
     </marker>
   </defs>
   <rect width="840" height="420" rx="12" fill="#fff"/>
-  <text x="24" y="35" font-size="24" font-weight="bold">One minute of requests</text>
-  <text x="816" y="33" class="label" text-anchor="end">12:00 to 12:01 UTC</text>
+  <text x="24" y="35" font-size="24" font-weight="bold">Sum across writers or across time</text>
+  <text x="816" y="33" class="label" text-anchor="end">12:00 to 12:01 UTC at revision r2</text>
   <path d="M24 50H816" stroke="#cfdae0"/>
 
   <text x="24" y="84" class="code">__spatial</text>
   <g text-anchor="middle" class="label">
-    <text x="395" y="79">10-second windows, labeled by end time</text>
-    <text x="745" y="79" font-weight="bold">Whole minute</text>
+    <text x="395" y="79">Event time: 10-second windows ending at</text>
+    <text x="745" y="79" font-weight="bold">Minute delta</text>
     <g fill="#476475">
       <text x="195" y="107">+10 s</text><text x="275" y="107">+20 s</text>
       <text x="355" y="107">+30 s</text><text x="435" y="107">+40 s</text>
@@ -36,6 +36,7 @@
   <rect x="155" y="118" width="480" height="90" rx="6" fill="#e8f1fa"/>
   <path d="M235 118V208M315 118V208M395 118V208M475 118V208M555 118V208M155 163H635"
         fill="none" stroke="#fff" stroke-width="2"/>
+  <rect x="557" y="165" width="76" height="41" rx="5" fill="#fcf1e5" stroke="#a4632b"/>
   <rect x="678" y="118" width="134" height="90" rx="6" fill="#dbefe9"/>
   <path d="M678 163H812" stroke="#fff" stroke-width="2"/>
   <rect x="155" y="238" width="480" height="45" rx="6" fill="#dbefe9"/>
@@ -52,7 +53,8 @@
     <text x="435" y="149">1</text><text x="515" y="149">0</text><text x="595" y="149">1</text>
     <text x="745" y="149">4</text>
     <text x="195" y="194">0</text><text x="275" y="194">1</text><text x="355" y="194">1</text>
-    <text x="435" y="194">0</text><text x="515" y="194">1</text><text x="595" y="194">2</text>
+    <text x="435" y="194">0</text><text x="515" y="194">1</text><text x="579" y="194">2</text>
+    <text x="609" y="193" font-size="14">late</text>
     <text x="745" y="194">5</text>
     <text x="195" y="269">1</text><text x="275" y="269">1</text><text x="355" y="269">2</text>
     <text x="435" y="269">1</text><text x="515" y="269">1</text><text x="595" y="269">3</text>
@@ -66,9 +68,9 @@
   </g>
 
   <path d="M24 304H816" stroke="#cfdae0"/>
-  <text x="24" y="335" font-size="18" font-weight="bold">Epoch total</text>
-  <text x="24" y="360" class="label">Same minute,</text>
-  <text x="24" y="381" class="label">later publication</text>
+  <text x="24" y="335" font-size="18" font-weight="bold">Same minute</text>
+  <text x="24" y="360" class="label">Cumulative count,</text>
+  <text x="24" y="381" class="label">in publication order</text>
   <g text-anchor="middle">
     <text x="263" y="335" class="label">Minute opens</text>
     <text x="476" y="335" class="code">__temporal=r1</text>
@@ -77,6 +79,7 @@
       <text x="263" y="376">100</text><text x="476" y="376">107</text><text x="745" y="376">109</text>
     </g>
     <text x="370" y="399" class="label">+7 requests</text>
+    <rect x="539" y="379" width="142" height="27" rx="5" fill="#fcf1e5" stroke="#a4632b"/>
     <text x="610" y="399" class="label">+2 late from B</text>
   </g>
   <path d="M299 368H439" class="arrow"/><path d="M512 368H709" class="arrow"/>

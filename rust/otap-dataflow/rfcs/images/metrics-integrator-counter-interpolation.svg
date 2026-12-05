@@ -43,7 +43,7 @@
   </g>
 
   <path d="M20 253H820" stroke="#cfdae0"/>
-  <text x="20" y="285" class="heading">Output: requests since the first observation</text>
+  <text x="20" y="285" class="heading">Output: count only the increase above 900</text>
   <path d="M160 303V394M368 303V394M576 303V394M784 303V394" class="grid"/>
   <text x="20" y="388" class="label">Cumulative</text>
   <path d="M160 394H784" stroke="#718997"/>
@@ -54,14 +54,17 @@
   <g class="value" text-anchor="middle">
     <text x="368" y="366">4</text><text x="576" y="342">10</text><text x="784" y="310">18</text>
   </g>
-  <text x="170" y="385" class="label">0 counted at start</text>
+  <path d="M160 394h20l8-10" fill="none" stroke="#718997"/>
+  <text x="193" y="385" class="label">0 at start</text>
   <text x="20" y="428" class="label">Window delta</text>
   <g fill="#dbefe9">
     <rect x="160" y="404" width="207" height="35" rx="5"/>
     <rect x="369" y="404" width="206" height="35" rx="5"/>
     <rect x="577" y="404" width="207" height="35" rx="5"/>
   </g>
-  <g class="value" text-anchor="middle">
-    <text x="264" y="428">+4</text><text x="472" y="428">+6</text><text x="680" y="428">+8</text>
+  <g class="label" text-anchor="middle">
+    <text x="264" y="428">904 - 900 = 4</text>
+    <text x="472" y="428">910 - 904 = 6</text>
+    <text x="680" y="428">918 - 910 = 8</text>
   </g>
 </svg>
