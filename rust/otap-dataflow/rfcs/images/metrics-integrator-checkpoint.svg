@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="452" viewBox="0 0 860 452"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Synchronizing the ingest queue and the published metric snapshot</title>
+  <desc id="desc">The queue accepts segments in arrival order. Segments 40 and 42
+    contain five and two requests for the 12:00 minute. Segment 41 contains three
+    requests for the next minute. The cutoff in segment 42 fixes the input for
+    this checkpoint. Readers see the previous snapshot until its replacement is
+    durable. Only then can the queue move its bookmark from 40 to 41, retaining
+    the early point and the rest of the suffix.</desc>
+  <style>
+    text { font-family: sans-serif; fill: #152e40; }
+    .step { font-size: 21px; font-weight: bold; }
+    .heading { font-size: 18px; font-weight: bold; }
+    .label { font-size: 16px; }
+    .flow { fill: none; stroke: #21665e; stroke-width: 2.4; marker-end: url(#tip); }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#21665e"/>
+    </marker>
+  </defs>
+  <rect width="860" height="452" rx="12" fill="#fff"/>
+
+  <text x="20" y="34" class="step">1. Admit input to the queue</text>
+  <text x="840" y="32" text-anchor="end" class="label">ACK after durable admission</text>
+  <g text-anchor="middle">
+    <g fill="#e8f1fa" stroke="#9ab4c8">
+      <rect x="20" y="52" width="190" height="80" rx="8"/>
+      <rect x="440" y="52" width="190" height="80" rx="8"/>
+      <rect x="650" y="52" width="190" height="80" rx="8"/>
+    </g>
+    <rect x="230" y="52" width="190" height="80" rx="8" fill="#fcf1e5" stroke="#cda677"/>
+    <g class="heading">
+      <text x="115" y="78">Segment 40</text><text x="325" y="78">Segment 41</text>
+      <text x="535" y="78">Segment 42</text><text x="745" y="78">Segment 43</text>
+    </g>
+    <g class="label">
+      <text x="115" y="104">12:00 minute: +5</text><text x="115" y="124">Bookmark starts here</text>
+      <text x="325" y="104">12:01 minute: +3</text><text x="325" y="124">Early for next minute</text>
+      <text x="535" y="104">12:00 minute: +2</text><text x="535" y="124">Then cutoff at 12:01</text>
+      <text x="745" y="104">Input accepted</text><text x="745" y="124">after the cutoff</text>
+    </g>
+    <path d="M22 139v7h606v-7" fill="none" stroke="#476475" stroke-width="1.5"/>
+    <text x="325" y="168" class="label">Queue records examined for this checkpoint</text>
+    <path d="M540 146v41H402v28" class="flow"/>
+  </g>
+
+  <text x="20" y="205" class="step">2. Publish the snapshot</text>
+  <g text-anchor="middle">
+    <rect x="20" y="219" width="190" height="83" rx="8" fill="#f3f5f7" stroke="#b3c2ca"/>
+    <text x="115" y="250" class="heading">Old head: P</text>
+    <text x="115" y="277" class="label">Visible to readers</text>
+    <path d="M215 260h39" class="flow"/>
+    <rect x="260" y="219" width="285" height="83" rx="8" fill="#f1f8f6" stroke="#83afa6"/>
+    <text x="402" y="244" class="heading">Stage and sync P+1</text>
+    <text x="402" y="269" class="label">12:00 delta: 5 + 2 = 7</text>
+    <text x="402" y="291" class="label">Keep reference to 41 for 12:01</text>
+    <path d="M550 260h39" class="flow"/>
+    <rect x="595" y="219" width="245" height="83" rx="8" fill="#dbefe9" stroke="#83afa6"/>
+    <text x="718" y="244" class="heading">Publish head P+1</text>
+    <text x="718" y="269" class="label">Replace head; sync directory</text>
+    <text x="718" y="291" class="label">Readers can now see 7</text>
+  </g>
+
+  <text x="20" y="344" class="step">3. Advance the queue bookmark</text>
+  <path d="M718 303v50H330v9" class="flow"/>
+  <text x="705" y="340" text-anchor="end" class="label">only after publication</text>
+  <g text-anchor="middle">
+    <rect x="20" y="364" width="190" height="70" rx="8" fill="#f3f5f7" stroke="#b3c2ca"/>
+    <text x="115" y="392" class="heading">Segment 40</text>
+    <text x="115" y="416" class="label">Eligible for cleanup</text>
+    <rect x="230" y="364" width="610" height="70" rx="8" fill="#e8f1fa" stroke="#9ab4c8"/>
+    <path d="M430 364v70M640 364v70" stroke="#fff" stroke-width="2"/>
+    <text x="330" y="392" class="heading">Bookmark: 41</text>
+    <text x="330" y="416" class="label">First segment needed</text>
+    <text x="535" y="392" class="heading">Segment 42</text>
+    <text x="535" y="416" class="label">Also retained</text>
+    <text x="740" y="392" class="heading">Segments 43+</text>
+    <text x="740" y="416" class="label">Tail retained</text>
+  </g>
+</svg>

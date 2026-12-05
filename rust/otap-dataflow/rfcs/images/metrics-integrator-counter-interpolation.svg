@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="452" viewBox="0 0 840 452"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Interpolating a cumulative request counter onto a 10-second grid</title>
+  <desc id="desc">The first observation has equal start and end times and reads 900.
+    Observations at 15 and 30 seconds read 906 and 918. Linear interpolation gives
+    boundary readings of 904 at 10 seconds and 910 at 20 seconds. Relative to the
+    baseline of 900, the cumulative outputs are 4, 10 and 18; the three window
+    deltas are 4, 6 and 8.</desc>
+  <style>
+    text { font-family: sans-serif; fill: #152e40; }
+    .heading { font-size: 21px; font-weight: bold; }
+    .label { font-size: 16px; }
+    .value { font-size: 18px; font-weight: bold; }
+    .grid { fill: none; stroke: #b6c7d0; stroke-dasharray: 4 4; }
+    .observed { fill: #285d88; }
+    .estimate { fill: #fff; stroke: #285d88; stroke-width: 2.5; }
+  </style>
+  <rect width="840" height="452" rx="12" fill="#fff"/>
+  <text x="20" y="35" class="heading">Input: cumulative requests</text>
+  <circle cx="518" cy="29" r="5" class="observed"/>
+  <text x="531" y="35" class="label">Observed</text>
+  <path d="M651 23l6 6-6 6-6-6Z" class="estimate"/>
+  <text x="664" y="35" class="label">Interpolated</text>
+
+  <path d="M160 65V208M368 65V208M576 65V208M784 65V208" class="grid"/>
+  <path d="M160 208H784" stroke="#718997"/>
+  <path d="M160 208L472 172L784 100" fill="none" stroke="#285d88" stroke-width="2.5"/>
+  <g class="observed">
+    <circle cx="160" cy="208" r="6"/><circle cx="472" cy="172" r="6"/><circle cx="784" cy="100" r="6"/>
+  </g>
+  <g class="estimate">
+    <path d="M368 177l7 7-7 7-7-7Z"/><path d="M576 141l7 7-7 7-7-7Z"/>
+  </g>
+  <text x="160" y="168" text-anchor="middle" class="label">start time = point time</text>
+  <g class="value" text-anchor="middle">
+    <text x="160" y="191">900 (baseline)</text><text x="368" y="169">904</text>
+    <text x="472" y="157">906</text><text x="576" y="133">910</text><text x="784" y="84">918</text>
+  </g>
+  <path d="M160 209v6M368 209v6M472 209v6M576 209v6M784 209v6" stroke="#718997"/>
+  <g class="label" text-anchor="middle">
+    <text x="160" y="236">0 s</text><text x="368" y="236">10 s</text>
+    <text x="472" y="236">15 s</text><text x="576" y="236">20 s</text><text x="784" y="236">30 s</text>
+  </g>
+
+  <path d="M20 253H820" stroke="#cfdae0"/>
+  <text x="20" y="285" class="heading">Output: requests since the first observation</text>
+  <path d="M160 303V394M368 303V394M576 303V394M784 303V394" class="grid"/>
+  <text x="20" y="388" class="label">Cumulative</text>
+  <path d="M160 394H784" stroke="#718997"/>
+  <path d="M368 394v-16M576 394v-40M784 394v-72" fill="none" stroke="#71a89d" stroke-width="2.5"/>
+  <g fill="#136b62">
+    <circle cx="368" cy="378" r="5"/><circle cx="576" cy="354" r="5"/><circle cx="784" cy="322" r="5"/>
+  </g>
+  <g class="value" text-anchor="middle">
+    <text x="368" y="366">4</text><text x="576" y="342">10</text><text x="784" y="310">18</text>
+  </g>
+  <text x="170" y="385" class="label">0 counted at start</text>
+  <text x="20" y="428" class="label">Window delta</text>
+  <g fill="#dbefe9">
+    <rect x="160" y="404" width="207" height="35" rx="5"/>
+    <rect x="369" y="404" width="206" height="35" rx="5"/>
+    <rect x="577" y="404" width="207" height="35" rx="5"/>
+  </g>
+  <g class="value" text-anchor="middle">
+    <text x="264" y="428">+4</text><text x="472" y="428">+6</text><text x="680" y="428">+8</text>
+  </g>
+</svg>
