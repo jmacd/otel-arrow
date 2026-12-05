@@ -1,7 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Result, store::Cut};
+use super::{
+    Result,
+    store::{Cut, Reads},
+};
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::Int64Type;
 use bytes::Bytes;
@@ -10,6 +13,7 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::{body::Frame, service::service_fn};
 use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::io;
 use std::sync::{
@@ -26,7 +30,8 @@ pub(super) const HEADER: &str = "# TYPE requests_total counter\n";
 pub(super) struct Usage {
     live: AtomicUsize,
     pub(super) peak_text: AtomicUsize,
-    pub(super) peak_segment: AtomicUsize,
+    // Hyper can poll on worker threads; this lock covers only measurement, never I/O.
+    pub(super) reads: Mutex<Reads>,
 }
 
 // Bytes can outlive a body poll. Account the backing allocation and return its
@@ -94,8 +99,8 @@ fn frames(cut: Cut, usage: Arc<Usage>) -> impl Stream<Item = Result<Frame<Bytes>
         let permits = permits.clone();
         let usage = usage.clone();
         async move {
-            let (batch, bytes) = loaded?;
-            let _ = usage.peak_segment.fetch_max(bytes, Ordering::Relaxed);
+            let (batch, cost) = loaded?;
+            *usage.reads.lock() += cost;
             let permit = permits.acquire_owned().await?;
             let text = tokio::task::spawn_blocking(move || {
                 render(batch, i == 0, boundary_ms, usage, permit)

@@ -1,7 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{schema, store::Cut};
+use super::{
+    schema,
+    store::{Cut, Reads},
+};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider, streaming::StreamingTable};
@@ -12,16 +15,14 @@ use datafusion::physical_plan::{
     ExecutionPlan, stream::RecordBatchStreamAdapter, streaming::PartitionStream,
 };
 use futures::StreamExt;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(super) struct Table {
     cut: Cut,
-    // DataFusion may poll streams on worker threads. Count actual reads, not planned ranges.
-    reads: Arc<AtomicUsize>,
+    // DataFusion can poll on worker threads. Only update the fixture counters under the lock.
+    reads: Arc<Mutex<Reads>>,
 }
 
 impl Table {
@@ -31,8 +32,8 @@ impl Table {
             reads: Arc::default(),
         }
     }
-    pub(super) fn reads(&self) -> usize {
-        self.reads.load(Ordering::Relaxed)
+    pub(super) fn reads(&self) -> Reads {
+        *self.reads.lock()
     }
 }
 
@@ -95,7 +96,7 @@ impl TableProvider for Table {
             schema: schema(),
         };
         let table = StreamingTable::try_new(schema(), vec![Arc::new(part)])?;
-        // The range test only prunes segments; DataFusion applies the row predicate.
+        // Conservatively leave the final row predicate in the DataFusion plan.
         table
             .scan(
                 state,
@@ -111,7 +112,7 @@ impl TableProvider for Table {
 struct Selected {
     cut: Cut,
     key: Option<String>,
-    reads: Arc<AtomicUsize>,
+    reads: Arc<Mutex<Reads>>,
     schema: SchemaRef,
 }
 
@@ -123,8 +124,8 @@ impl PartitionStream for Selected {
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let reads = self.reads.clone();
         let batches = self.cut.scan(self.key.as_deref()).map(move |loaded| {
-            let (batch, _) = loaded.map_err(DataFusionError::External)?;
-            let _ = reads.fetch_add(1, Ordering::Relaxed);
+            let (batch, cost) = loaded.map_err(DataFusionError::External)?;
+            *reads.lock() += cost;
             Ok(batch)
         });
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))

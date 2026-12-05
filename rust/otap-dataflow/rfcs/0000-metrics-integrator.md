@@ -293,9 +293,11 @@ uses global window alignment; readers are expressed as queries. The
 datapoint attributes.
 
 A snapshot can span many record batches. In the [layout experiment][layout],
-one manifest names immutable IPC segments by series key range. Updating one
-series replaces one segment and the manifest. Arrow and DataFusion readers
-can keep reading the old cut while a Prometheus scrape reads the new one.
+one manifest names immutable IPC segments by series key range. A writer
+can replace a whole range or publish only its changed rows. With a limit
+of `D` overlays, a point lookup consults at most `D + 1` segments; the
+writer compacts on the next update to a range at its limit. Readers can keep
+reading the old cut while a Prometheus scrape reads the new one.
 
 [layout]: ../docs/metrics-integrator/fixtures.md#large-snapshot-layout-experiment
 

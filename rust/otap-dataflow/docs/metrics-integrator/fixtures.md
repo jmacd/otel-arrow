@@ -38,19 +38,21 @@ cargo run --locked -p otel-arrow-dfe-core-nodes --no-default-features \
   --features durable-buffer --example metrics_snapshot_layout
 ```
 
-The example publishes the same 100,000 cumulative series three times, each
-in a fresh temporary directory. Only the maximum rows per immutable Quiver
-IPC segment changes: 1,024, 4,096, or 16,384. Each row contains
+Each run starts with the same 100,000 cumulative series in a fresh
+temporary directory. The experiment varies the maximum rows per immutable
+Quiver IPC segment (1,024, 4,096, or 16,384) and the update pattern
+(single, clustered, or dispersed). Each row contains
 `service: Utf8` and `cumulative_requests: Int64`. The JSON head records the
 common epoch and sealed boundary and names one segment per sorted key range.
-Pin that head, add seven to `svc-065536`, replace only its segment, and
-atomically replace the head.
+Pin the head, add seven to each selected series, stage one replacement
+per touched segment, then publish one new head. The single-key case
+selects `svc-065536`.
 The same service has value `65537` in the old cut and `65544` in the new
 one. Neither a batch row number nor a dictionary index is a series ID.
 
 Direct Arrow scans and DataFusion scans check every service and value at
-both cuts. An equality lookup prunes by the manifest's key ranges before
-mapping a segment; DataFusion still filters rows within the range. A
+both cuts. An equality lookup selects its range from the manifest, then
+binary-searches the sorted service column for the requested row. A
 fixture-only HTTP/1 `GET /metrics` streams the latest cut through an 8 KiB
 in-process transport. The client checks the complete text against an
 independently generated digest without collecting the response.
@@ -76,9 +78,79 @@ Both publication columns below include all new segment bytes plus the head.
 Relative to 4,096 rows, 1,024 rows cut the bytes written for a single
 update by 65% but increased initial snapshot size by 15%. Peak text
 capacity depends on when HTTP releases frames; it is an observation, not
-a threshold for CI. This establishes that the segmented IPC layout works
-above 65,536 series. Choosing a production segment size also requires
-measuring updates spread across many ranges, not just one changed row.
+a threshold for CI.
+
+**Update locality.** Both batches change 64 distinct series by `+7` in
+one commit (`+448` total). The clustered keys start at `svc-065536` and
+fit in one range at each tested size. The dispersed keys are evenly
+spaced from `svc-000000` to `svc-099999`, including both ends. The table
+counts changed manifest ranges and bytes written, including the head.
+
+| Rows/segment | Clustered ranges | Clustered bytes | Dispersed ranges | Dispersed bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 of 98 | 34,083 | 64 of 98 | 1,748,003 |
+| 4,096 | 1 of 25 | 96,703 | 25 of 25 | 2,321,791 |
+| 16,384 | 1 of 7 | 365,818 | 7 of 7 | 2,234,170 |
+
+Coalescing 64 adjacent changes cost the same as changing one row in that
+range. Spread across the key space, changing just 0.064% of the series
+rewrote the entire snapshot at the two larger sizes. Smaller ranges
+reduced sparse-update bytes but produced more files and a larger head.
+These byte counts do not measure write latency.
+
+### Sparse overlays: what should be configurable?
+
+Run the same example with `-- --overlays` to compare a **maximum overlay
+depth per range** of 0, 1, 3, or 7. Zero replaces the range on each write.
+With a positive limit, a touched range gets an immutable Quiver segment
+containing only its changed keys and their **new cumulative values**. If
+another append would exceed the limit, that commit writes a new base for
+the range instead. One head publishes all replacements and overlays.
+
+This study fixes the base at 4,096 rows per segment (25 ranges). Each
+policy sees eight successive 64-key updates, including the compactions.
+One key is updated every time; most others alternate with neighbors in
+the same ranges. After each commit, DataFusion looks up the hot key and
+an untouched key in its range, and HTTP scrapes all 100,000 series. The
+scrape is compared with independently accumulated totals and the expected
+seal timestamp. Both Arrow and DataFusion reread the first update's pinned
+cut after final compaction.
+
+**Dispersed workload, measured on Linux (WSL2, debug build).** Averages
+per commit or read, including the full compaction cycle. Writes include
+the new head. Read KiB count the lengths of Quiver files actually mapped
+and verified, excluding the head, not physical storage traffic.
+
+| Max overlays | Written B/commit | Writer read KiB | Full scrape KiB | Files/full scrape | Files/hot lookup | Files/untouched lookup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2,321,791 | 2,265.6 | 2,265.6 | 25 | 1 | 1 |
+| 1 | 1,223,579 | 2,325.8 | 2,325.8 | 37.5 | 1 | 1.5 |
+| 3 | 674,510 | 1,879.7 | 2,446.1 | 62.5 | 1 | 2.5 |
+| 7 | 400,050 | 1,120.3 | 2,686.7 | 112.5 | 1 | 4.5 |
+
+Depth 7 cut average write bytes by 83% relative to depth 0, but did not
+reduce the largest commit: all 25 ranges compacted together and wrote
+2,321,791 bytes. A hot lookup can be cheaper *with* overlays: it stopped
+at the newest value and mapped 15.8 KiB on average, versus 92.7 KiB at
+depth 0. The untouched key had to reach the base and averaged 109.5 KiB.
+For clustered changes only one range accrued overlays: depth 7 reduced
+average writes from 96,703 to 19,105 bytes, and average files per full
+scrape rose only from 25 to 28.5.
+
+**Interpretation.** If the only reads are full scrapes and we give one
+byte written the same weight as one byte mapped, compare
+`write bytes + writer read bytes + scrapes per commit * full scrape bytes`.
+For the dispersed stream, depth 7 wins over depth 3 below about 4.3 full
+scrapes per commit; depth 3 wins over 1 below 8.2, and depth 1 over 0
+below 16.8. These are byte-model crossovers, not latency thresholds.
+File opens, the page cache, CPU merging rows, fsyncs, retained disk space
+and the mix of hot and untouched lookups can change the choice.
+
+The candidate knob is a **ceiling**, not a target depth or a production
+default. At depth `D`, a lookup in a range needs at most `D + 1` segment
+opens; a writer could compact earlier for dense changes. The example
+uses one file per overlay per touched range and retains historical files
+until exit. It does not expose a production setting.
 
 [layout]: ../../crates/core-nodes/examples/metrics_snapshot_layout/main.rs
 
