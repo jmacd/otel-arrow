@@ -155,8 +155,9 @@ cumulative totals that keep the route dimension.
 
 ### Reader contracts
 
-A reader can request a point-in-time value or an incremental update since
-a cursor. For a sum, each `__temporal` revision represents the total since
+A **cursor** records how far a reader has read. A reader can request a
+point-in-time value or an incremental update since its saved cursor.
+For a sum, each `__temporal` revision represents the total since
 the start of the series epoch. A delta reader gets `new_value - old_value`,
 the same calculation a Metrics SDK uses to convert cumulative observations
 of an asynchronous counter to delta. Here the reader supplies the
@@ -178,9 +179,10 @@ gap or reset rather than subtracting from zero.
 
 Each cluster aggregates its workloads once and serves two readers. The local
 dashboard reads 10-second counts by service and route over the cluster
-network. A collector at the global site pulls 1-minute deltas by service,
-keeping a separate cursor for each cluster. The global integrator combines
-those deltas into 5-minute windows for the fleet dashboard.
+network. The other reader pushes 1-minute deltas by service to the global
+integrator. Each point's `__spatial` key identifies its cluster writer.
+For the same writer, service, and minute, `__temporal` orders revisions of
+that point. The point's event timestamps place it in the 5-minute fleet window.
 
 ![Cluster-local reads and a partial global window during a WAN outage][wan]
 
@@ -188,15 +190,16 @@ those deltas into 5-minute windows for the fleet dashboard.
 
 The arrows show metric data. While B is disconnected, both local dashboards
 keep reading their own snapshots and A continues to reach the global site.
-For the window shown, B counts five requests locally. The global stage has
-received four from A and only three from B: seven is a partial count.
+For the checkout minute ending at 12:02, the global stage has accepted four
+requests from A and three from B. B now counts five locally, but its revised
+point has yet to reach the global stage.
 
-When the link returns, the collector resumes from B's last accepted cursor.
-If B still retains the revisions and the global acceptance window is open,
-the two missing requests bring the **original window** to nine. Retrying
-the same revisions leaves it at nine. If the history has expired or the
-window has closed, the fleet view has a gap for B's missing contribution;
-it does not belong in the reconnect window.
+When exports resume, B sends the retained correction of `+2` with
+`__spatial="B"`, `__temporal=r2`, and the original minute's timestamps. If
+the fleet window still accepts updates, B's contribution rises from three
+to five; A's stays at four. A retry of B's `r2` leaves the total at nine.
+If B's history expires or the window closes before backfill, the fleet view
+retains a gap for that minute.
 
 ### Durability
 
