@@ -163,6 +163,7 @@ bench = []
 dev-tools = []
 
 [dev-dependencies]
+datafusion.workspace = true
 otel-arrow-dfe-filelog-checkpoint = { workspace = true, features = ["test-utils"] }
 libtest-mimic.workspace = true
 serde_yaml.workspace = true
@@ -195,6 +196,11 @@ weaver_semconv.workspace = true
 
 [[example]]
 name = "metrics_integrator_snapshot"
+required-features = ["durable-buffer"]
+test = true
+
+[[example]]
+name = "metrics_snapshot_layout"
 required-features = ["durable-buffer"]
 test = true
 

@@ -7767,6 +7767,7 @@ dependencies = [
  "chrono",
  "criterion",
  "csv-core",
+ "datafusion",
  "dhat",
  "flate2",
  "fluke-hpack",

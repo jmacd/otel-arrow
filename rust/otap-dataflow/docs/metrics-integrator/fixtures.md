@@ -27,6 +27,61 @@ splitting, durability and transport are later fixtures.
 
 [counter-oracle]: ../../crates/core-nodes/tests/metrics_integrator_reference.rs
 
+## Large snapshot layout experiment
+
+The [layout example][layout] exercises the public side of one fixed rule,
+`requests` by `service`, independently of the input journal. From the Rust
+workspace, run:
+
+```sh
+cargo run --locked -p otel-arrow-dfe-core-nodes --no-default-features \
+  --features durable-buffer --example metrics_snapshot_layout
+```
+
+The example publishes the same 100,000 cumulative series three times, each
+in a fresh temporary directory. Only the maximum rows per immutable Quiver
+IPC segment changes: 1,024, 4,096, or 16,384. Each row contains
+`service: Utf8` and `cumulative_requests: Int64`. The JSON head records the
+common epoch and sealed boundary and names one segment per sorted key range.
+Pin that head, add seven to `svc-065536`, replace only its segment, and
+atomically replace the head.
+The same service has value `65537` in the old cut and `65544` in the new
+one. Neither a batch row number nor a dictionary index is a series ID.
+
+Direct Arrow scans and DataFusion scans check every service and value at
+both cuts. An equality lookup prunes by the manifest's key ranges before
+mapping a segment; DataFusion still filters rows within the range. A
+fixture-only HTTP/1 `GET /metrics` streams the latest cut through an 8 KiB
+in-process transport. The client checks the complete text against an
+independently generated digest without collecting the response.
+
+The report separates segment and head bytes written for each publication.
+For the scrape it reports body bytes, largest source file mapped at once,
+and peak simultaneously live text-buffer capacity, including frames still
+held by HTTP. These are operation-scoped sizes, not process RSS or a measure
+of filesystem write traffic. This experiment retains both cuts until exit;
+it does not replace the live processor's checkpoint, retention policy, or
+HTTP codec.
+
+**Measured on Linux (WSL2, debug build).** In all three layouts, the point
+lookup opened one range and the complete HTTP body was 4,988,925 bytes.
+Both publication columns below include all new segment bytes plus the head.
+
+| Rows/segment | Segments | Initial bytes | One update (bytes) | Peak live text capacity (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 98 | 2,677,155 | 34,083 | 81,950 |
+| 4,096 | 25 | 2,321,791 | 96,703 | 655,420 |
+| 16,384 | 7 | 2,234,170 | 365,818 | 1,446,460 |
+
+Relative to 4,096 rows, 1,024 rows cut the bytes written for a single
+update by 65% but increased initial snapshot size by 15%. Peak text
+capacity depends on when HTTP releases frames; it is an observation, not
+a threshold for CI. This establishes that the segmented IPC layout works
+above 65,536 series. Choosing a production segment size also requires
+measuring updates spread across many ranges, not just one changed row.
+
+[layout]: ../../crates/core-nodes/examples/metrics_snapshot_layout/main.rs
+
 ## Edge count
 
 On a DogStatsD v1.1 UDP listener send `requests:3:4|c|#service:api` inside

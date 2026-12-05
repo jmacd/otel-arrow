@@ -292,6 +292,13 @@ uses global window alignment; readers are expressed as queries. The
 `__spatial` and `__temporal` attributes are expressed as OTAP metric
 datapoint attributes.
 
+A snapshot can span many record batches. In the [layout experiment][layout],
+one manifest names immutable IPC segments by series key range. Updating one
+series replaces one segment and the manifest. Arrow and DataFusion readers
+can keep reading the old cut while a Prometheus scrape reads the new one.
+
+[layout]: ../docs/metrics-integrator/fixtures.md#large-snapshot-layout-experiment
+
 An additional implementation-defined attribute value `__integrator`
 stores internal state used to avoid deduplication of the inputs that
 map to each output aggregate.
