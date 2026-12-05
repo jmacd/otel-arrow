@@ -41,6 +41,24 @@ metrics data model. We expect:
 - Attention to gaps, overlaps, and missing data in timeseries
 - Maintenance of single-writer rule, start-time semantics.
 
+## Spatial and temporal slices
+
+In rows A and B, each cell counts one writer's requests during a 10-second
+event-time window. The row label (`__spatial`) distinguishes the writers.
+Read across to get one writer's minute, or down to get both writers'
+contributions to the same 10 seconds. Either path to the bottom-right cell
+accounts for the same nine requests.
+
+![Request deltas by writer and event-time window][slices]
+
+[slices]: images/metrics-integrator-slices.svg
+
+Moving right in the grid changes the event-time window. A new `__temporal`
+revision changes what we know about the **same** window. Here the counter
+opens at `100`. When B's last two requests arrive late, the minute's published
+epoch total goes from `107` to `109`. A reader that already saw `107` needs
+only the correction of `2`.
+
 ## Extending OpenTelemetry Metrics data model
 
 These qualities are not achievable without minor extensions to
@@ -124,6 +142,17 @@ Nodes with final aggregation responsibility and push-based outputs
 will delay data until the close of the acceptance window, since they
 cannot produce temporal slices.
 
+![Two edge writers feed a gateway with push and pull readers][readers]
+
+[readers]: images/metrics-integrator-readers.svg
+
+In this example, each edge pushes 10-second points with its own `__spatial`
+identity and a `__temporal` revision for each point. Both edges retain
+service and route. The gateway combines their contributions in one snapshot.
+Its final push reader sums across routes and sends a delta for each minute
+after the acceptance window closes. A scraper can independently request
+cumulative totals that keep the route dimension.
+
 ### Reader contracts
 
 A reader can request a point-in-time value or an incremental update since
@@ -145,9 +174,33 @@ consistent snapshot, including series that appeared or ended. If the
 previous revision has expired or belongs to a different epoch, report the
 gap or reset rather than subtracting from zero.
 
+### Cluster and global aggregation during a WAN outage
+
+Each cluster aggregates its workloads once and serves two readers. The local
+dashboard reads 10-second counts by service and route over the cluster
+network. A collector at the global site pulls 1-minute deltas by service,
+keeping a separate cursor for each cluster. The global integrator combines
+those deltas into 5-minute windows for the fleet dashboard.
+
+![Cluster-local reads and a partial global window during a WAN outage][wan]
+
+[wan]: images/metrics-integrator-clusters.svg
+
+The arrows show metric data. While B is disconnected, both local dashboards
+keep reading their own snapshots and A continues to reach the global site.
+For the window shown, B counts five requests locally. The global stage has
+received four from A and only three from B: seven is a partial count.
+
+When the link returns, the collector resumes from B's last accepted cursor.
+If B still retains the revisions and the global acceptance window is open,
+the two missing requests bring the **original window** to nine. Retrying
+the same revisions leaves it at nine. If the history has expired or the
+window has closed, the fleet view has a gap for B's missing contribution;
+it does not belong in the reconnect window.
+
 ### Durability
 
-The default mode uses two Quiver instances. For the input, an ordinary
+The default mode uses two Quiver-backed stores. For the input, an ordinary
 ingest queue similar to the durable buffer processor writes data to
 persistent storage to ensure reliable delivery. Without a persistent
 queue, the integrator determines that an earlier copy of itself could
@@ -163,6 +216,23 @@ integrator's metric data set, at a specific time, in a the form of OTAP
 metric data memory-mapped from Quiver. This state covers closed
 windows from before its acceptance window and open windows still
 accepting new points.
+
+![Ingest queue, snapshot publication, and replay bookmark][checkpoint]
+
+[checkpoint]: images/metrics-integrator-checkpoint.svg
+
+The cutoff and the bookmark answer different questions. The cutoff in
+segment `42` marks the end of the input for this evaluation. The new snapshot
+contains the 12:00 minute's seven requests, but still needs segment `41` for the
+three requests that arrived early for 12:01. Publishing the snapshot lets
+the queue release `40` while preserving `41` and everything after it.
+
+On restart, the [published head][publication-order] determines which work
+remains. If the old head survives, the queue still holds the input to
+rebuild the minute. If the new head survives with the old bookmark, recovery
+can advance the bookmark without counting the seven requests again.
+
+[publication-order]: ../docs/metrics-integrator/commits.md#publication-order
 
 ### Temporal alignment
 
@@ -330,18 +400,28 @@ finding a terminal point.
 
 ### Counter interpolation
 
-OpenTelemetry Counter and UpDownCoutner instruments register as
-monotonic and non-monotonic sum values. With temporality considered,
-they may appear in both cumulative and delta forms. Counter data point
-values are interpolated when they are received and do not align with
-their configured global window alignment. When an OpenTelemetry metric
-datapoint overlaps with more than one temporal slice of the output
-metric space, the following is performed:
+OpenTelemetry Counters and UpDownCounters produce monotonic and non-monotonic
+sums, respectively, in either cumulative or delta form. When an input interval
+crosses an output window boundary, linear interpolation allocates its change
+in proportion to the time spent on each side. For cumulative input, use the
+reading at the boundary if present; otherwise, interpolate between the
+immediately preceding and following observations in the same series epoch.
 
-- Find the nearest point of the same series defined before the end of
-  a temporal slice. Find the youngest point defined on or after the
-  boundary value in question.
-- Use linear interpolation between the two adjacent points.
+![Counter readings and their cumulative and delta outputs][interpolation]
+
+[interpolation]: images/metrics-integrator-counter-interpolation.svg
+
+The first `requests` point reads `900` with
+`start_time_unix_nano == time_unix_nano`. This marks an unknown start: `900`
+establishes the baseline and contributes **zero requests**. The next readings
+in the same epoch are `906` at 15 seconds and `918` at 30 seconds.
+
+The 10-second boundary is two-thirds of the way from `900` to `906`, so its
+estimated reading is `904`. At 20 seconds the estimate is `910`, one-third
+of the way from `906` to `918`. Subtracting the baseline gives cumulative
+outputs of `4`, `10`, and `18`. The window deltas (`4`, `6`, and `8`) sum
+to the observed increase: `918 - 900 = 18`. Only its allocation across
+windows is estimated.
 
 ### Schema enforcement
 
