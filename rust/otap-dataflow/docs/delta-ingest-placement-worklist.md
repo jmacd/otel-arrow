@@ -24,6 +24,7 @@ peer reports  -> embedded Assigner -> versioned map -> both routers
 | D1-D2 | One-hop routing and peer-operated Assigner | A destinations; C receipts |
 | E1-E2 | Window-aligned moves, failover and restart | C and D |
 | F1-F2 | Operator inspection and adoption criteria | Measurements from B-E |
+| G1-G2 | Runnable multi-core ingest example, reused across peers | Integrator output, C receipts, D routing and [RFC 0006] topic transfer/dispatch |
 
 ### A. Specify the metric and its destination
 
@@ -123,6 +124,75 @@ peer reports  -> embedded Assigner -> versioned map -> both routers
   minimum file size, maximum wait, move hysteresis and report intervals from
   these results; keep local publishing when forwarding has no benefit.
 
+### G. Ship a runnable multi-core pipeline
+
+- [ ] **G1. Run one pod on two cores.** Deliver an engine config alongside
+  the [topic examples], a fixed input, a `df_engine --config` invocation and
+  a query with expected results. Start with a local Delta store. Use a real
+  integrator per core, one pod-wide Assigner and routing workers on both
+  cores. The Assigner consumes load reports from both cores and publishes one
+  versioned map; routers read that map without sending pdata through the
+  Assigner. Core slots are local destinations, not Kubernetes pods in Dicer.
+
+  ```text
+  core 0: source A -> integrator A -> partition by metric name -+
+  core 1: source B -> integrator B -> partition by metric name -+
+                                                               v
+                       aligned topic, one balanced group of routers
+                               router 0       router 1
+                                   \           /
+                          consult the same assignment
+                                      |
+                          publish topic, dispatch by slot
+                         /                              \
+              port write-0, core 0             port write-1, core 1
+                 Parquet publisher                Parquet publisher
+                         \                              /
+                               Delta manifest
+  ```
+
+  Keep each input contributor on its integrator for the run, with distinct
+  persistent writer identities and Quiver paths. Load balancing is safe
+  between **stateless routers** after evaluation. It does not choose which
+  integrator owns a cumulative baseline or which publisher gets a shard.
+  Partition aligned output by `name` with `processor:partition`; resolve
+  `(verified tenant, metric name, output window)` before choosing a slot.
+  Give each write port exactly one receiver pinned to its intended core.
+
+  Use the standard [RFC 0006] topic `context.transfer` contract, proposed in
+  upstream PR #4421, rather than an application envelope. In the example:
+
+  | Field | Producer and use across the topic |
+  | --- | --- |
+  | `tenant` | Use single-tenant integrator output in the fixture. Export the verified `authorized_identity` entry and restore it in that domain. A client header cannot supply this identity. |
+  | `part.metric_name` | The partition processor produces this `transport_header` entry. The router consumes it; timestamps, `__spatial` and `__temporal` remain on the OTAP points. |
+  | `write_slot` | The router stamps this internal entry after lookup. Topic dispatch matches it to `write-0` or `write-1`; subscribers use `subscription.port`. |
+
+  Let declared consumers drive transfer where possible. Set `required: true`
+  for tenant and metric key in the aligned topic exporter's `context.export`.
+  Omit the tenant in one fixture: it must get a permanent NACK, not reach
+  either writer. Dispatch before a merge can discard the keys; omit a
+  catch-all write port. On replay derive the route again from the retained
+  tenant, metric and window rather than treating an old slot as authority.
+  Topic transfer is local; configure outbound OTAP header propagation and
+  peer authentication separately. Use bounded queues with `on_full: block`,
+  request downstream outcomes, and enable topic `ack_propagation.mode: auto`
+  on both hops. Only the publisher's confirmed commit completes the output;
+  neither enqueue nor context transfer is a receipt.
+
+- [ ] **G2. Demonstrate scaling and peer handoff.** Send `requests` from both
+  integrators to `write-0` and a second metric to `write-1`. Inspect the two
+  publishers to show the assignments, then read the Delta result: the A1
+  minute goes from 7 to 9 and stays 9 on retry. Withhold the commit and
+  observe an outstanding output at its originating integrator; reject a
+  publication before commit and observe a NACK across both hops. Run the same
+  input with one and two routing workers: the resolved metric values match.
+  Repeat with two peers, using the same local pipelines and the D1 OTAP hop
+  for a remote destination. Move `requests` after 12:05 and replay its late
+  correction. It must still be readable in the original window without
+  moving an integrator's state. The deliverable is the runnable recipe and
+  these observations once the proposed components land.
+
 ## Scope decisions
 
 Pass through distinct metric descriptors by default. If operators opt into
@@ -135,3 +205,5 @@ empty ones) are different contracts. None is needed for the A1 fixture.
 [placement RFC]: ../rfcs/0000-delta-ingest-placement.md
 [Parquet publication plan]: delta-ingest-placement/parquet-publication.md
 [metrics integrators]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
+[RFC 0006]: https://github.com/open-telemetry/otel-arrow/pull/4421
+[topic examples]: ../configs/engine-conf/topic_multitenant_isolation.yaml
