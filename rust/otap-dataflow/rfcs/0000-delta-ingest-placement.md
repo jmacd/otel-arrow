@@ -17,6 +17,12 @@ storage for independent readers. Operators deploy neither an external Assigner
 nor a broker. The [implementation worklist] and [Parquet publication plan]
 describe proposed work, not shipped capabilities.
 
+First deliver a single publisher with an optional Delta committer. Then
+integrate Dicer at the **output** of the metrics integrator. The input to
+placement is aligned temporal OTAP data; how the integrator schedules or
+exposes that output belongs to the integrator RFC. Choosing how to embed
+the Scala assignment algorithm is a separate research decision.
+
 ## Motivation
 
 The [durable buffer] already uses [Quiver] to absorb bursts, replay a local
@@ -39,13 +45,15 @@ A **Parquet publisher** can store that output on its behalf. Sending the
 point to another pod preserves its resource, scope, descriptor, retained
 attributes, start/end timestamps, writer, revision, value and flags.
 
-1. A's integrator produces a minute for shard 17. Its router (Dicer's Clerk)
-   looks up the preferred publisher for that shard and output window. A uses
-   the local path if selected, or sends the OTAP batch one hop to B.
-2. B's shard receiver (Slicelet role) accepts the batch for publication. Only
-   a confirmed Delta publication returns a remote receipt to A. This is the
-   integrator's **output** path: its original input may already have been
-   acknowledged at its own durable Quiver admission boundary.
+1. A's integrator produces a minute for shard 17. The router resolves the
+   logical destination for that window and uses Dicer's Rust [Clerk API]
+   (`get_stub_for_key`) to select a publisher. A can write locally or send
+   the OTAP batch one hop to B.
+2. B's shard receiver uses the [Slicelet API] to observe assigned slices
+   and report work through a per-key handle. It publishes to the resolved
+   destination. Only a confirmed Delta publication returns a receipt to A.
+   The integrator may already have acknowledged its original input at its
+   own durable Quiver admission boundary.
 3. Peers agree to move publication from B to A after 12:05 on the minute
    grid. The window `(12:04, 12:05]` uses the old period's destination;
    `(12:05, 12:06]` uses the new one. A correction arriving at 12:08 for the
@@ -89,6 +97,11 @@ than arrival time, wall-clock time at the publisher, the cumulative epoch
 start, or `__temporal`, to select the period. Keep the logical destination
 derivable for the full late-revision and retry horizon.
 
+The Clerk looks up a key in its current assignment; it is not a historical
+window catalog. The peer integration must serve committed assignments through
+the watches the clients expect and collect Slicelet load reports. A changed
+peer preference never changes the logical shard of a retried point.
+
 ### Routing and publication
 
 The router computes the logical destination from the authenticated tenant,
@@ -99,11 +112,26 @@ resolved destination or return a retryable refusal; it never re-forwards.
 An absent or stale peer preference permits an authorized local write to that
 same destination. An unknown destination is a reason to retain and retry.
 
-The proposed [Delta Kernel Rust] integration is an opt-in publication mode of
-`exporter:parquet`. Keep plain file export as the default. Reuse the OTAP
-Parquet layout and stage immutable files; a transaction writer publishes their
-metadata and returns a receipt. It accepts a logical destination and needs no
-knowledge of membership, placement policy or integrator internals.
+### Optional Parquet committer
+
+The sole opt-in is an [extension capability] binding on `exporter:parquet`.
+Omit `parquet_committer` for today's plain Parquet behavior; bind it to a
+[Delta Kernel Rust] provider for transactional publication. No `none` provider
+or second mode switch is needed. A configured but unavailable provider fails
+at startup; a failed commit never silently becomes a plain file export.
+
+The proposed engine-defined capability has two operations:
+
+- `prepare(destination, schema)` returns a validated write plan, including
+  table schema and partition values, **before** the exporter opens files.
+- `publish(publication_id, closed_files)` publishes the complete OTAP group
+  described by its file metadata and returns a durable receipt. A retry of
+  the same publication returns its original receipt; different contents
+  under the same ID are an error.
+
+The exporter retains its per-core Arrow batches, buffering and Parquet writer.
+Only the Delta provider needs the Kernel dependency. Neither operation selects
+a peer, and the committer can ship independently of Dicer.
 [RFC 0009] describes hosting a service across one node's per-core instances
 and explicitly considers an exporter transaction writer. That is a useful
 local boundary; cross-agent placement comes from shared storage, rather than
@@ -169,10 +197,38 @@ Advisory routing also allows short periods of fragmented writes during a move.
 ## Prior art
 
 [Dicer] separates the placement algorithm from the libraries that route and
-serve requests. This proposal borrows those roles, not its wire protocol or
-its load-balancing algorithm. The [Delta transaction protocol] supplies the
-other half: writers prepare immutable files, then atomically publish a table
-version. Quiver supplies local replay while publication is pending.
+serve requests. We propose using its Rust client APIs and evaluating reuse of
+its Scala placement policy. The [Delta transaction protocol] supplies the
+visibility boundary; Quiver supplies local replay while publication is pending.
+
+## Research: hosting the Scala Assigner policy
+
+Start with Dicer's [assignment algorithm], not its entire JVM service. Given
+the previous map, healthy resources, load, configuration and time, it proposes
+the next map. The DFE peers retain responsibility for validating and
+conditionally publishing that proposal and distributing the winning revision.
+Compare two ways of running the same upstream policy off the telemetry path:
+
+- **Scala to WasmGC.** Try the [Scala.js bare Wasm backend] without a
+  JavaScript host. The DFE's [experimental Wasm host] already embeds
+  Wasmtime, but it loads processor components whose interface operates on
+  pdata. The [workspace manifest] disables Wasmtime defaults and does not
+  request `gc` or a collector. Estimate three pieces separately: linking
+  the policy's dependencies (including `java.time.Instant`, logging and
+  Dicer configuration types), enabling the required Wasm features and
+  limiting the GC heap as well as linear memory, and adapting the bare module
+  to a placement interface (or adding a dedicated core-module host).
+- **Scala Native with a C ABI.** Compile the same policy into a native
+  library and call a small [C-compatible interface] from Rust. This route
+  requires a native artifact per supported target, rather than generated
+  portable C source. Assess the linkable dependencies, runtime/GC
+  initialization, buffer ownership and failure handling at that boundary.
+
+Use one recorded move of a hot slice as the comparison: feed the same map,
+clock and load into the JVM reference and both candidates. Record assignment
+behavior, source changes, host changes, artifact size, peak memory and time
+per decision. These results should determine the effort and backend choice;
+neither backend is a prerequisite for the Parquet committer.
 
 ## Unresolved questions
 
@@ -203,4 +259,12 @@ local data would each add a different correctness contract.
 [Delta Kernel Rust]: https://github.com/delta-io/delta-kernel-rs
 [RFC 0009]: ./0009-work-coordinator.md
 [Dicer]: https://github.com/databricks/dicer
+[Clerk API]: https://github.com/databricks/dicer/blob/5cb85c92745111d7355f39d5fc2f0e3ee3b3fe2f/dicer/rust/external/clerk/src/clerk.rs
+[Slicelet API]: https://github.com/databricks/dicer/blob/5cb85c92745111d7355f39d5fc2f0e3ee3b3fe2f/dicer/rust/external/slicelet/src/slicelet.rs
+[assignment algorithm]: https://github.com/databricks/dicer/blob/5cb85c92745111d7355f39d5fc2f0e3ee3b3fe2f/dicer/assigner/algorithm/src/Algorithm.scala
+[extension capability]: ../docs/extension-requirements.md#capability-binding
+[experimental Wasm host]: ../crates/wasm-host/README.md
+[workspace manifest]: ../Cargo.toml
+[Scala.js bare Wasm backend]: https://www.scala-js.org/doc/project/webassembly.html
+[C-compatible interface]: https://scala-native.org/en/stable/user/interop.html
 [Delta transaction protocol]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md
