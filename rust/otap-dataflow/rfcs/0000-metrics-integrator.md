@@ -1,5 +1,9 @@
 # Metrics integrator
 
+This RFC defines the metric and reader semantics. The [implementation
+worklist](../docs/metrics-integrator-worklist.md) tracks delivery and links
+to the storage design, experiments and reference fixtures.
+
 ## Design objective
 
 The integrator is a metrics processor node for OTel-Arrow DFE that
@@ -58,6 +62,15 @@ revision changes what we know about the **same** window. Here the counter
 opens at `100`. When B's last two requests arrive late, the minute's published
 epoch total goes from `107` to `109`. A reader that already saw `107` needs
 only the correction of `2`.
+
+The test for a staged aggregation is whether it gives the same answer as
+aggregating the same observations directly. For a mean, the edge must retain
+both the sum and the population at the evaluation boundary. If west observes
+`2, 4, 6` and east observes `12`, each edge has a sum of `12`, but their
+populations are `3` and `1`. The regional mean is `24/4 = 6`; averaging the
+two edge means gives `8`. See the [merge table] for other metric kinds.
+
+[merge table]: ../docs/metrics-integrator/accumulators.md#the-merge-table
 
 ## Extending OpenTelemetry Metrics data model
 
@@ -179,6 +192,12 @@ consistent snapshot, including series that appeared or ended. If the
 previous revision has expired or belongs to a different epoch, report the
 gap or reset rather than subtracting from zero.
 
+In durable mode, acknowledging input means it can be recovered. Its effect
+becomes visible when the integrator publishes the corresponding result.
+A scrape reads one published snapshot from start to finish, even if a
+newer one appears mid-response. Scraping neither closes a window nor
+advances another reader's cursor.
+
 ### Cluster and global aggregation during a WAN outage
 
 Each cluster aggregates its workloads once and serves two readers. The local
@@ -258,6 +277,9 @@ interval (e.g., `__interval=10s`).
 - If >= 1 day, ... (follow the SQL standard)
 - If less than 1s, must be an exact binary fraction of 1: 1/2s, 1/4s, ...,
 
+The minute ending at 12:01 covers `(12:00,12:01]`: a measurement at
+exactly 12:01 belongs to that minute.
+
 Configured rollups require **perfect subsetting**: grids share a UTC
 origin and every parent window consists of whole child windows. For
 fixed periods, the parent period must be an integer multiple of the
@@ -270,12 +292,14 @@ its signal-writer identity to ensure inputs are not counted
 twice. When data arrives from SDKs sending directly, single-writer is
 presumed.
 
-Integrator deduplicates the input using point identity (with or
-without `__temporal`) according to its identifying metric, scope, and
-resource attributes, data point kind, metric named, metric attributes,
-start and end timestamps. If a point arrives with identical values,
-integrator will not apply any change. Input `__temporal` attributes
-are removed after aggregation into the snapshot.
+Resolve each writer's contributions **before** dropping its identity. A
+delta sum supplies the change for its interval; a cumulative sum is
+differenced against that writer's own baseline. Two writers can each
+contribute `7`. A retry of one writer's point, with the same series,
+start and end timestamps, revision (if present), value and flags, adds
+nothing. A newer revision can leave the value unchanged but end the series.
+An integrator that publishes revisions assigns its own `__temporal` to
+the grouped output.
 
 During the acceptance window, late input can produce a new revision of
 the same point. A push reader can deliver successive differences (`7`,
@@ -382,10 +406,9 @@ The integrator avoids maintaining full input cardinality. The output
 `__spatial` is implicit, as it belongs to this instance.  The
 `__temporal` attribute is materialized in the snapshot.
 
-The integrator maintains full output cardinality. The integrator is
-required to support more than 2^16 points per metric type per
-snapshot. The integrator is required to store full output cardinality
-in metric snapshots.
+A snapshot retains the full output cardinality, including more than
+2^16 points of one metric type. OTAP's 16-bit metric IDs join metrics
+to points within a batch; they do not number series across the snapshot.
 
 A monotonic counter keeps every accepted contribution in its output
 total for the life of the output epoch. If A contributed `100` and B
@@ -499,6 +522,14 @@ of the way from `906` to `918`. Subtracting the baseline gives cumulative
 outputs of `4`, `10`, and `18`. The window deltas (`4`, `6`, and `8`) sum
 to the observed increase: `918 - 900 = 18`. Only its allocation across
 windows is estimated.
+
+For an integer increase of `5` spanning two equal panes, independent
+rounding could yield `2 + 2` or `3 + 3`. Instead, round the cumulative
+share at the shared boundary once and take differences: the panes receive
+`2 + 3` or `3 + 2`. The [allocation rule] reproduces the same split on
+replay. A coarser stage adds those whole panes without rounding again.
+
+[allocation rule]: ../docs/metrics-integrator/windows.md#what-goes-into-a-pane
 
 ### Schema enforcement
 
