@@ -213,14 +213,17 @@ its level is not halved.
 
 ## Region retry
 
-Disconnect west; its one-minute commits still contain `service=api, +7`.
-East contributes +5 to the same aligned five-minute window. Drop west's ACK
-after the region has durably accepted its commit; restart the region or the
-sender and resend. With contiguous progress from both writers (including
-empty minutes), the regional result is **12**. A duplicate cannot make it
-19. Before all required positions arrive, a cutoff may produce only an
-explicitly incomplete result. A conflicting retry within retained evidence
-is a protocol error. An expired reader position is a gap, not a resnapshot.
+West contributes `service=api, +7`; east contributes `+5` to the same
+five-minute window. Deliver east first, then west within the acceptance
+window. Expect **5, then 12**. Lose west's ACK after durable admission and
+resend its identical OTAP point after restart: expect **12**, not 19.
+
+Vary west's last report while east keeps reporting. With `END_OF_REVISIONS`
+only, a later missed reporting interval is `UNCERTAIN | NO_RECORDED_VALUE`
+for west. With `END_OF_SERIES`, later silence is expected; retain west's
+earlier `7` in either case. Deliver a late point into the gap while the
+window is open: it replaces the gap marker. An actual zero is a valued
+observation, distinct from both silence and an end marker without a value.
 
 ## Refinement
 

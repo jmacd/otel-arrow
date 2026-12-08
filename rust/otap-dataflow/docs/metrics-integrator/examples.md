@@ -181,43 +181,26 @@ timestamps follow its own receipt.
 ```text
 each edge: receiver:statsd -> processor:metrics_integrator -> cumulative pull
                                       |
-                                  delta follow
+                                OTAP point export
                                       v
 west exporter:otap --+-> receiver:otap -> regional integrator -> cumulative pull
 east exporter:otap --+
 ```
 
-Give each edge and the region its own raw store, checkpoint store, writer
-and incarnation. One instance has one head `P`, one keep-from bookmark `K`
-and an independent cursor per follower; `P` is not comparable across edges.
-Read locally and forward from the **same edge commits**. Use
-[`exporter:otap`][otap] on a negotiated [capable link](publication.md);
-the region must durably accept the commit before the edge advances that
-follower. Do not substitute an ordinary exporter's pipeline ACK.
+Each edge reads its committed snapshot and sends metric points through
+[`exporter:otap`][otap]. The region has its own Quiver journal and runs the
+same integrator on a five-minute grid. It reconciles points by writer and
+revision before grouping by `service`. This topology is a delivery target.
 
-Use [region-retry](fixtures.md#region-retry). Project away `host` at the
-edges; retain the designated edge writer for reconciliation, not as a final
-service label. Combine sealed one-minute child deltas into a five-minute
-parent on the shared origin. Fix the required child writers and generations
-for this cut. Calculate the direct reference from the accepted edge inputs;
-sending duplicate UDP to another process would change receipt times and loss.
+Use [region-retry](fixtures.md#region-retry) over `(300s,600s]`. East's
+`5` arrives first. West's `7` for minute one arrives late but within the
+acceptance window: the result revises from `5` to `12`. Lose the ACK and
+resend west's identical point after restart: the result stays `12`.
 
-1. Disconnect west before forwarding its minute. Its local pull still sees
-   `7`; its delta follower remains behind. Let east publish independently.
-   A numeric result from east does not prove west's minutes were empty.
-2. Reconnect within retention. Drop the ACK **after** regional durable
-   acceptance of west's commit. Restart the region before a retry; separately
-   restart the edge before its cursor update is durable. A retry in a new
-   gRPC stream has the original writer, incarnation and `P`, not an identity
-   derived from the transport batch ID. It has no second numeric effect.
-3. Wait for the contiguous input positions of both writers through their
-   seals, including seal-only commits for empty minutes. Compare at the same
-   boundary and cut with aligned output epoch starts: the regional cumulative
-   result is `12` for `service=api`, equal to the direct result. Additional
-   GETs or retries do not change it.
-4. Separately let the configured cutoff pass with west missing, or request
-   history after explicit retirement and expiry. Expect recorded incomplete
-   coverage or a reader gap, respectively. Neither is evidence of equality;
-   the [runbook](operations.md) distinguishes them from recoverable lag.
+If west then misses minute five, its previously active series has a gap;
+the region keeps the `7` already observed. The total `12` may be uncertain,
+but it has a value. If west instead marked its last measurement
+`END_OF_SERIES`, no later interval is expected in that epoch. If it marked
+only `END_OF_REVISIONS`, west closed that point, not the series.
 
 [otap]: ../../crates/core-nodes/src/exporters/otap_exporter/README.md

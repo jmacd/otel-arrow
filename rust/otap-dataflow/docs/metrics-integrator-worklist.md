@@ -44,10 +44,9 @@ metric set: `processor.metrics_integrator`.
 5. **Commit scope:** one sequence per instance incarnation survives rule
    edits. Each changed rule group publishes its own generation and seal
    under that head; one bookmark protects the oldest required input.
-6. **Peers without the commit protocol:** deliver sealed points at least
-   once, advancing on the exporter ACK. Recommend cumulative output; count
-   possible duplicate delta deliveries. Withhold and count post-seal
-   corrections on that path.
+6. **Regional input:** use ordinary OTAP points. Reconcile writer identity
+   and point revisions before aggregation. Gaps concern observed series;
+   whole-publication delivery is a separate, optional contract.
 7. **Component name:** use **metrics integrator** for the operator and its
    documentation. The architecture below describes the proposed component.
 
@@ -70,7 +69,7 @@ the same deliverables; a chapter may cover several related items.
 | D4 | [Readers](metrics-integrator/readers.md) | As-of snapshots, history, durable follow cursors and temporality. |
 | E1 | [StatsD ingress and egress](metrics-integrator/statsd.md) | UDP ingestion into aligned Arrow metrics; paired exporter after F1. |
 | E2 | [HTTP pull](metrics-integrator/http-pull.md) | Read-only codec-aware serving, including Prometheus and OpenMetrics. |
-| E4-E5 | [Commit-stream publication](metrics-integrator/publication.md) | Regional durable acceptance, seal coverage, refinement and unaware peers. |
+| E4-E5 | [Publishing to another stage](metrics-integrator/publication.md) | Regional OTAP input, point revisions and optional whole-publication delivery. |
 | E6, E6a-E6d | [Query-defined rules](metrics-integrator/queries.md) | One typed plan, OPL, PromQL/KQL semantics and verification boundaries. |
 | G1, G3-G4 | [Series attribution](metrics-integrator/series-attribution.md) | Weighted original-series samples and valid subset estimates. |
 | G2-G4 | [Trace links](metrics-integrator/trace-links.md) | Independent bounded selection of genuine trace-linked exemplars. |
@@ -92,9 +91,9 @@ the same deliverables; a chapter may cover several related items.
   fixture with a fixed rule and then an OPL aggregate as the first query
   milestone. After F1 add the UDP exporter and encode-only dialect codecs;
   check a semantic round trip with a fresh receiver.
-- [ ] **Ship F2 (E4).** Send sealed instance commits to the region; compare a
-  direct and a staged result at the same input cut, including after a lost
-  ACK. Keep F3's pressure and recovery checks alongside these examples.
+- [ ] **Ship F2 (E4).** Feed edge OTAP points to the same integrator on a
+  coarser grid. Compare direct and staged results at the same input cut,
+  including a lost ACK, a late revision and a gap versus an explicit series end.
 - [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
   [recording-rule front ends][rfc] and the independent Prometheus ingress
   start-time fix. Negotiate progressive refinement, gauge histograms and

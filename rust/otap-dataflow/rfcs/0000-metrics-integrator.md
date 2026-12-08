@@ -43,20 +43,24 @@ metrics data model. We expect:
 
 ## Extending OpenTelemetry Metrics data model
 
-These qualities are not achievable without minor extensions to
-OpenTelemetry protocol, breifly summarized:
+This RFC proposes the following point flags and attribute conventions.
+The new flag names describe semantics; no OTLP bit assignments are assumed.
+`NO_RECORDED_VALUE` is an existing OTLP flag.
 
 1. New metric data point flag UNCERTAIN for use in cases where the
    point may contain duplicate or missing data as a result of
    incomplete information.
 2. New metric data point flag REPEATED for use in cases where the
    point is a known duplicate for aggregation with earlier copies of itself.
-3. New metric data point flag TERMINAL for the final observation in a series.
-4. New general conventions for maintaining the single-writer property,
+3. `END_OF_REVISIONS`: the writer will produce no newer revision of this
+   point. The series can report another measurement interval.
+4. `END_OF_SERIES`: this point's end timestamp is the end of this writer's
+   series epoch. Points in that epoch can still receive revisions.
+5. New general conventions for maintaining the single-writer property,
    using two leading underscores in the attribute key
    (`__pipeline=A`). These artificially construct a slice of the
    metric collection space defined as a single-writer stream.
-5. New specific conventions used by integrator to signify spatial and
+6. New specific conventions used by integrator to signify spatial and
    temporal single-writers for correct multi-stage aggregation,
    `__temporal=<sequence>` (int64) and `__spatial=<name>` (string).
 
@@ -234,12 +238,31 @@ ascending `__temporal` attribute as follows:
 
 Revisions must remain ordered across restarts and clock changes. A read
 or retry reuses the published `__temporal`; it does not mint a revision.
-`TERMINAL` closes the sequence identified by the point. For example:
 
-- `requests{__spatial="A", __temporal=r2}` with `TERMINAL` on a minute's
-  final revision closes that minute. Writer A can report the next minute.
-- A stale-series marker for `requests{__spatial="A"}` with
-  `NO_RECORDED_VALUE|TERMINAL` closes A's series epoch, not B's.
+### Two ways a writer can finish
+
+`END_OF_REVISIONS` is about **revision order** (the arrival-time axis).
+For this writer, series and measurement interval, the marked revision is
+the last one the writer will produce. An older revision or a retry can
+still arrive later. `END_OF_SERIES` is about **measurement time**: after
+the indicated end, readers should expect no later intervals in this
+writer's epoch. It says nothing about another writer of the same metric.
+
+The flags are independent of each other and of value presence. For example,
+west can report a last measurement of `7` with `END_OF_SERIES`, then correct
+that same interval to `9` with both flags. The value changes; the epoch's
+end does not. Conversely, a minute can carry `END_OF_REVISIONS` while west
+continues reporting the next minute. These meanings also apply when a final
+reader omits `__spatial` and `__temporal`.
+
+**Suggested SDK behavior:** on graceful shutdown, an OpenTelemetry SDK
+could mark the last exported measurement of each series epoch it is ending
+with `END_OF_SERIES`. Preserve the measured value, including zero; if there
+is no last value to report, use `NO_RECORDED_VALUE | END_OF_SERIES`.
+Add `END_OF_REVISIONS` only if no further revision of that point will be
+produced. An ordinary flush does not end a series. Shutdown notification
+is best effort: a crash, lost export or SDK without this extension can
+leave a reader observing a gap instead.
 
 ### Entities
 
@@ -324,18 +347,25 @@ permitted by the OpenTelemetry data model, the integrator sets
 unbroken sequence of measurements; this enables overlap detection,
 too.
 
-When a series becomes stale, according to a configured threshold, the
-integrator will report a `NO_RECORDED_VALUE|TERMINAL` data point posted to
-readers. After the terminal report, the series may be removed from the
-snapshot and forgotten.
+When an expected reporting interval passes for a previously active series
+without a point or an explicit series end, represent the inferred gap as
+`UNCERTAIN | NO_RECORDED_VALUE`. A late measurement within the acceptance
+window can replace this marker. A timeout describes what the reader has
+observed; it does not declare that the writer ended its epoch.
+
+At the region, west and east are ordinary OTAP inputs to the same integrator.
+If west contributed `7` and east `5` in a five-minute window, a later gap in
+west's series leaves the observed total at `12`. The aggregate can carry
+`UNCERTAIN`, but it has a value. `NO_RECORDED_VALUE` belongs on the missing
+interval. Neither calculation requires a roster of all writers.
 
 The point value of the identical metric timeseries where
 `start_time_unix_nano` equals `time_unix_nano` is the first
 observation in its series. When evaluating the value of a timeseries
 at a point in time, use the most-recent series with
 `start_time_unix_nanos` less than or equal to the current time, then find
-points with `time_unix_nanos` overlapping the desired range until
-finding a terminal point.
+points with `time_unix_nanos` overlapping the desired range within that
+epoch, respecting any explicit `END_OF_SERIES`.
 
 ### Counter interpolation
 
@@ -373,8 +403,3 @@ The integrator will log and metric about problematic metric input data:
 - Overlapping timeseries
 - Missing start time
 - Etc.
-
-### Open questions
-
-When a final reader omits both writer attributes, how does it distinguish
-a final window revision from the end of the series if both carry a value?

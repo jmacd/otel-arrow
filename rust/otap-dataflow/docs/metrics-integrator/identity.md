@@ -72,8 +72,8 @@ A reader's temporality choice does not start a generation.
 | `A`, `C` | Instance input ordinals. `A` is durably accepted through; `C <= A` is incorporated in the published evaluation. The decision marker itself has an ordinal. |
 | `K` | First raw **segment** still needed by any rule group for recovery. One instance bookmark, inclusive. |
 | `P` | Instance commit sequence within `(writer, incarnation)`. One head and one publication stream; a reader token adds writer and incarnation. Rule edits do not reset `P`. |
-| `S` | Event-time sealed-through boundary per rule group. Each seal records its input cut, required sources and completeness. |
-| Upstream frontier | For each required upstream writer/incarnation, the highest contiguous durably accepted upstream `P`. This vector is recorded at a *local* cut `C`. |
+| `S` | Event-time sealed-through boundary per rule group. Each seal records its local input cut; expected intervals can have gaps. |
+| Optional publication frontier | For a follower of whole publications only, the highest contiguous durably accepted upstream `P` per writer/incarnation at local cut `C`. Ordinary regional OTAP input needs no such frontier. |
 
 A new writer incarnation is needed when durable identity/state is lost.
 The [commit](commits.md) atomically names group generations and their seals;

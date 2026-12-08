@@ -58,7 +58,7 @@ the socket write and releases it on completion, disconnect or deadline.
 - **Snapshot/range.** Resolve `latest` once, acquire a bounded lease on that
   immutable public view under the writer, then read the latest sealed values
   or a range of event-time window ends as of `P`. Return the token, relevant
-  seals, completeness and epochs. Delta uses recorded interval contributions;
+  seals, per-series gaps and epochs. Delta uses recorded interval contributions;
   cumulative uses recorded starts, closures and a cumulative base retained
   at the history floor. Evicting old deltas does not reset a continuing epoch.
   A no-data marker denotes absence, not zero. Keep earlier views unchanged
@@ -68,8 +68,8 @@ the socket write and releases it on completion, disconnect or deadline.
   Release on completion, cancellation or deadline. Refuse an over-budget
   response rather than truncate it. Neither a GET nor a range read registers
   a durable follower, advances a cursor, flushes or seals.
-- **Follow after `P`.** Atomically check retention and install a named
-  durable cursor at `P`. To read history and then follow without a race,
+- **Optional whole-publication follow after `P`.** Atomically check retention
+  and install a named durable cursor at `P`. To follow history without a race,
   register the cursor **while acquiring** the as-of token and read lease.
   Notifications wake the reader; commit positions determine what to send.
   Deliver `P+1` onward, including empty seal/progress commits on capable
@@ -98,7 +98,7 @@ work. For an expired token/range report a gap with requested and earliest
 available position/window and current head. Never silently shorten the range,
 advance to latest, or resnapshot on the caller's behalf.
 
-For an integrator-aware destination the ACK proves [durable contiguous
+For the optional whole-publication feed the ACK proves [durable contiguous
 acceptance](publication.md); a transport ACK does not. For an ordinary push
 peer, advance on the **exporter pipeline ACK** for all emitted data:
 at-least-once, cumulative recommended, delta allowed with a possible-duplicate

@@ -118,10 +118,11 @@ is not filesystem preallocation, and write or sync failures remain errors.
 
 [journal]: ../../crates/core-nodes/src/processors/metrics_integrator.rs
 
-At B, the same admission operation covers a complete child commit's identity,
-digest, coverage and public contributions together. The durable raw record is
-the basis for its ACK; B need not wait for a regional evaluation. See
-[publication](publication.md) for prefix checks and rebuilding the index.
+At the region, this operation journals the received OTAP points, including
+writer and revision attributes, timestamps and flags. The ACK confirms local
+admission; evaluation reconciles retries and late data by point identity.
+The edge's checkpoint position is not part of this input. See
+[publication](publication.md) for the separate whole-publication proposal.
 
 ## Space and progress on a full disk
 

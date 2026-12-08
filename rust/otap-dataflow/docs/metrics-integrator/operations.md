@@ -75,12 +75,12 @@ metrics with arbitrary peer addresses, series attributes or commit IDs.
   pin and unacknowledged suffix. Restore the lagging consumer or free physical
   capacity; keep [retention protection](retention.md) and checkpoint reserve
   intact. Do not advance `K` or a reader cursor by hand to clear an alarm.
-- **History expired or a writer is missing at cutoff.** A [reader gap](readers.md)
+- **History expired or a series missed an interval.** A [reader gap](readers.md)
   identifies the requested position, earliest retained position and head;
-  resnapshot at an explicitly agreed cut and report the gap. A cutoff instead
-  commits an incomplete result: inspect its missing writers/windows and
-  generation. Do not call a missing contribution zero or silently replace a
-  sealed result. A normal scrape is not a completeness diagnostic.
+  resnapshot at an explicitly agreed cut and report the gap. A measurement
+  gap instead concerns one series: inspect its cadence, epoch, flags and
+  acceptance window. An explicit series end explains later silence. A missed
+  interval leaves earlier accepted contributions in the aggregate.
 - **Recovery stopped.** An invalid head, a corrupt required group section,
   or a missing required object stops the **whole instance**. Preserve both
   stores and diagnostics; repair the storage fault and restore a consistent

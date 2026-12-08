@@ -16,7 +16,7 @@ follower position and public publication, **not** an event-time boundary.
   changed rule-group sections; unchanged sections remain reachable by
   validated references. The full view identifies each group's generation,
   effective plan/schema, boundary, sealed-through `S`, source progress and
-  recorded seal decision with its data cut, required and missing coverage.
+  recorded seal decision with its data cut and observed series gaps.
   Evaluation need not move `S`; an idle seal need not have any data rows.
 - **Input still needed.** Record exact replay/control ranges and the single
   inclusive segment `K`, the minimum need across *all* groups, including
@@ -36,8 +36,9 @@ follower position and public publication, **not** an event-time boundary.
   identities, epochs, baselines, in-horizon observations/edges, gauge levels,
   grouping values, closures and accepted child contributions; retain output
   epoch state, deterministic sampling/rebuild inputs where enabled, and
-  per-child accepted positions/digests. Reconstruct open-pane aggregates
-  from this ledger. Store a materialized value **or** a bounded recipe naming
+  per-child positions/digests only for optional whole-publication feeds.
+  Reconstruct open-pane aggregates from this ledger. Store a materialized
+  value **or** a bounded recipe naming
   retained input and control records; never count both. Sealed cells are
   committed, not regenerated from a scrape. An accumulator's mutable groups
   need not be drained to checkpoint an open pane; a negotiated public partial
@@ -87,8 +88,9 @@ or before it. Verify logical ordinal coverage across finalized segments and
 rotated/active WAL to `A`; skip overlap only for identical records. An
 incomplete tail strictly beyond `A` is unaccepted; never skip or discard a
 required record. Apply `(C,A]` once in order, honoring recorded seal/cutoff
-decisions, not today's clock. Rebuild the [child acceptance index](publication.md)
-through `A` before new admission. Preserve publication identities on resume.
+decisions, not today's clock. Restore each series' revision and epoch-end
+state so a retry stays a retry after restart. A [whole-publication
+follower](publication.md) also rebuilds its child acceptance index through `A`.
 
 ## Local minute checkpoints
 

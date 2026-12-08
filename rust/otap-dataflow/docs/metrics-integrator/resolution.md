@@ -26,11 +26,10 @@ For each contributor keep its input epoch and start evidence, the predecessor
 at or before the open edge, ordered in-horizon observations and their grouping
 attributes, last gauge observation (including absence), and any closure with
 its cut. A regional child is a contributor too: its designated writer
-attribute preserves the edge identity. Retain the last accepted child partial
-by contributor and child cell while replacement is possible. The
-[publication contract](publication.md) identifies retries and fences writer
-incarnations; it does not introduce a second ledger of measurement values.
-Never use numeric equality to deduplicate unrelated inputs.
+attribute (`__spatial`) preserves the edge identity. Reconcile `__temporal`
+revisions within the same writer, series, epoch and point interval before
+grouping. A retry of the same revision and value has no second effect;
+two writers reporting the same number still contribute independently.
 
 ## Decide what the first valued point means
 
@@ -50,12 +49,13 @@ establishes a new unknown baseline; a signed Sum decrease alone does not.
 Restarting the evaluator or the scraper is not a measurement reset.
 
 Use the [point views][views] to check `NO_RECORDED_VALUE` **before** reading
-a value, even if a numeric placeholder is present. Close only this
-contributor's live membership at the marker; do not subtract its lifetime
-total, erase its history or close a group that still has other members.
-Publish absence for a named output that becomes absent. To publish a last
-value of 4, send a valued 4; a later absence is neither 4 nor zero. No
-special "final valued point" flag is required.
+a value, even if a numeric placeholder is present. In the [proposed flag
+model][ends], `UNCERTAIN | NO_RECORDED_VALUE` marks an inferred gap in an
+expected interval; the writer's epoch stays open. `END_OF_SERIES` ends
+that contributor's epoch at the indicated time. Count any last measured
+value normally and keep earlier contributions. `END_OF_REVISIONS` closes
+only that point to newer revisions. Determine these flags for the output
+series itself: one contributor ending does not end the group's series.
 
 ## Insert and repair in event time
 
@@ -112,6 +112,7 @@ the [OTel unknown-start convention][unknown].
 
 [stream-id]: ../../crates/core-nodes/src/processors/temporal_reaggregation_processor/identity.rs
 [views]: ../../crates/pdata-views/src/views/metrics.rs
+[ends]: ../../rfcs/0000-metrics-integrator.md#two-ways-a-writer-can-finish
 [fixture]: fixtures.md#resolver
 [scraper]: ../../crates/core-nodes/src/receivers/prometheus_receiver/mod.rs
 [mapping]: https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#timestamps

@@ -66,17 +66,18 @@ whole child panes must not re-randomize those counts.
 | Horizon | What it controls |
 | --- | --- |
 | Gauge lookback | Which observations are eligible at the evaluation boundary. |
-| Allowed lateness | How long to wait for required coverage before a recorded cutoff. |
+| Allowed lateness | How long an event-time window remains open for late observations before the recorded cutoff. |
 | Restatement horizon | How long a negotiated refinement can revise an already sealed cell. |
 | Reader retention | How long results remain available at a particular commit. It never advances an event-time boundary. |
 
-The evaluator owns progress. Record the required writers, their progress,
-the boundary and input cut for each seal, including cutoff and incompleteness.
-Idle progress can seal an empty window; silence alone does not prove it
-empty. An incomplete seal does not fabricate a zero. The first release
-rejects and counts post-seal arrivals. With negotiated refinement a later
-commit may restate within the horizon; an earlier as-of read remains intact.
+The evaluator records the boundary and accepted input cut for each seal.
+Use the observations at that cut, including gaps in previously active
+series; no fleet-wide signal is needed to advance. An idle window with no
+observations has no measured zero. A local cutoff also makes no claim that
+an upstream writer has ended its series. The sealed-only policy rejects
+and counts post-seal arrivals. A refinement policy can instead publish a
+new revision within its horizon; an earlier as-of read remains intact.
 Replay consumes recorded decisions, not today's clock. See the [fixtures]
-and the [commit stream](publication.md) for missing children and lost ACKs.
+and the [regional example](examples.md#f2-did-retrying-a-minute-count-it-twice).
 
 [fixtures]: fixtures.md#window-split

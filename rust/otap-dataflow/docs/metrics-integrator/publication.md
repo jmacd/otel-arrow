@@ -2,14 +2,26 @@
 
 [Worklist](../metrics-integrator-worklist.md) | Work items: E4-E5
 
-A capable edge A sends region B the **public projection of each instance
-commit `P`, in order**, on one stream per `(WriterId, Incarnation)`. This is
-not the private checkpoint or one stream per rule, cell or reader. Rule edits
-change group generations, not the sequence. Start with sealed-only
-(`provisional: none`, `late: reject`); progressive refinement uses the same
-protocol and is gated separately. Ordinary OTAP peers need no changes.
+For the [regional example](examples.md#f2-did-retrying-a-minute-count-it-twice),
+the edge sends ordinary OTAP metric points. The region journals the inputs it
+receives and runs the same integrator over a coarser grid. `__spatial`
+identifies the writer; `__temporal` distinguishes revisions of its point.
+Retries retain those attributes even if batching changes. Arrival order is
+local to each collector; event time determines which window changes.
 
-## Frame a logical commit, not a transport attempt
+A missing expected interval is a gap in that series. Keep its earlier
+contributions and apply any late observations within the acceptance window.
+The [proposed point flags][ends] distinguish an inferred gap, a point's last
+revision and the writer's explicit series end. No edge commit sequence,
+digest chain, empty seal or proof of fleet completeness is needed for this path.
+
+## Optional design: following every publication
+
+The remaining protocol sketch concerns a different requirement: a follower
+explicitly requesting every whole edge publication, including empty ones.
+It is not a prerequisite for regional aggregation or SDK export.
+
+### Frame a logical commit, not a transport attempt
 
 Negotiate the capability, version, representation, required tables and bounds
 before sending extensions. Use the existing per-batch HPACK
@@ -47,7 +59,7 @@ bytes, reordering distance, concurrent writers/assemblies and lifetime
 on limits/timeouts backpressure or discard staging and request retry of the
 missing prefix. Incomplete staging may be lost on restart, never counted.
 
-## B's durable acceptance frontier
+### B's durable acceptance frontier
 
 For each admitted child writer/incarnation `w`, `H[w]` is the highest
 **contiguously and durably accepted** child `P`, not the highest received or
@@ -84,7 +96,7 @@ and digest. Keep distinct child writers distinct until resolution: the
 designated upstream writer attribute and child output series identify the
 contributor; the publication key serves delivery, not series grouping.
 
-## Refinement and parent completeness
+### Refinement on a whole-publication feed
 
 Phase (`provisional`, `sealed`, `late`) is **independent** of encoding
 (`delta` correction to the previous cell value, or `full` replacement).
@@ -98,16 +110,10 @@ contract](accumulators.md). If a minimum of 2 becomes 8 while another child
 has 5, the new minimum is 5. A histogram bucket falling from 4 to 3 needs a
 full replacement or an unsupported result, never an unsigned `-1`.
 
-For each parent cut, fix the required children and nested windows. Seal
-complete only after B's evaluator has accounted for their contiguous coverage
-through their seals, including empty windows. At cutoff exclude unresolved
-children, commit the subtotal **as incomplete** with the required/missing set
-and cut, and propagate that status to dependent results. Do not treat an
-unresolved child as a measured zero. Replay preserves the decision.
-`late: reject` closes the cell; negotiated late changes within a bounded
-horizon produce a new commit, not a rewrite. Count rejections outside it;
-cap open cells, changes, child partials, lag and retained bytes even if a
-seal stalls. Do not infer completion to free space.
+On this feed a missing commit is a delivery gap. It does not erase
+earlier accepted measurements or establish when a writer stopped measuring.
+Apply the region's ordinary event-time and lateness policy to the points
+it has accepted. Keep whole-publication receipts separate from point flags.
 
 ## What an ordinary peer sees
 
@@ -146,3 +152,4 @@ is an assigned OTLP standard.
 [wire]: ../../../../proto/opentelemetry/proto/experimental/arrow/v1/arrow_service.proto
 [exporter]: ../../crates/core-nodes/src/exporters/otap_exporter/mod.rs
 [receiver]: ../../crates/core-nodes/src/receivers/otap_receiver/mod.rs
+[ends]: ../../rfcs/0000-metrics-integrator.md#two-ways-a-writer-can-finish
