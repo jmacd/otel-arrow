@@ -148,9 +148,56 @@ and the mix of hot and untouched lookups can change the choice.
 
 The candidate knob is a **ceiling**, not a target depth or a production
 default. At depth `D`, a lookup in a range needs at most `D + 1` segment
-opens; a writer could compact earlier for dense changes. The example
+opens; a writer could compact earlier for dense changes. `--overlays`
 uses one file per overlay per touched range and retains historical files
 until exit. It does not expose a production setting.
+
+### Packing patches for neighboring ranges
+
+Run with `-- --packing` to repeat the same eight commits at depths 3 and
+7. Leave base files, changed keys, reads and compaction policy unchanged.
+Group neighboring ranges into stripes of 1, 4, 8 or 32 ranges. For each
+commit, put the stripe's sparse patches in one Quiver file, one bundle per
+touched range. The head records the file generation and bundle position.
+A stripe with just one patch still writes a standalone file.
+
+A writer transaction or scan starts with an empty FIFO cache of at most
+seven packed readers; base files are never cached. Adjacent ranges can
+reuse the same verified mapping. Independent lookups and scrapes pay for
+their own opens. On a miss Quiver maps and verifies the **whole file**,
+even for a point lookup that needs only one bundle.
+
+**Dispersed workload, Linux (WSL2, debug build).** Averages over eight
+commits, including compaction. Width 32 covers all 25 ranges in this
+fixture. KiB refer to mapped file lengths, not physical disk traffic.
+
+| Depth | Width | Written B/commit | Files/scrape | KiB/scrape | KiB/hot lookup | KiB/untouched lookup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 1 | 674,510 | 62.5 | 2,446.1 | 26.8 | 99.9 |
+| 3 | 4 | 615,848 | 35.5 | 2,328.6 | 27.8 | 102.0 |
+| 3 | 8 | 605,816 | 31.0 | 2,309.0 | 29.2 | 104.7 |
+| 3 | 32 | 596,198 | 26.5 | 2,290.1 | 35.4 | 117.2 |
+| 7 | 1 | 400,050 | 112.5 | 2,686.7 | 15.8 | 109.5 |
+| 7 | 4 | 333,354 | 49.5 | 2,412.6 | 17.0 | 114.4 |
+| 7 | 8 | 321,643 | 39.0 | 2,366.9 | 18.6 | 120.8 |
+| 7 | 32 | 310,506 | 28.5 | 2,322.7 | 25.9 | 149.8 |
+
+At depth 7, width 32 stored 175 logical patches in seven files rather
+than 175. Full scrapes benefited; hot lookups still opened one file but
+mapped 64% more bytes on average. The peak retained scrape **pack cache**
+was 116,928 bytes (excludes base mappings, decoded arrays and HTTP
+buffers). Peak compaction reads fell from 3,182,400 to 2,436,928 bytes.
+Peak compaction writes stayed at 2,321,791 bytes: all bases still needed
+replacement in that commit. Clustered updates touched only one range and
+produced identical costs at every width.
+
+Packing and depth control different costs. Depth limits how many versions
+a lookup may consult. Packing trades repeated file opens on scans for
+more bytes per isolated lookup. Width 8 is a useful comparison point for
+this workload, not a production default. A production pack should also
+have a byte ceiling: eight large patches need not cost the same as eight
+small ones. Retention and compaction of shared files with outstanding
+read leases are separate from these I/O measurements.
 
 [layout]: ../../crates/core-nodes/examples/metrics_snapshot_layout/main.rs
 

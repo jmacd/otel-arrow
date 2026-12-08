@@ -25,6 +25,8 @@ struct Costs {
     max_write: u64,
     bases: usize,
     patches: usize,
+    patch_files: usize,
+    max_compaction_read: usize,
     writer: Reads,
     hot: Reads,
     cold: Reads,
@@ -45,7 +47,7 @@ async fn probe(ctx: &SessionContext, cut: &Cut, key: usize, oracle: &[i64]) -> R
     Ok(table.reads())
 }
 
-async fn compare(depth: usize, workload: Workload) -> Result<Costs> {
+async fn compare(depth: usize, workload: Workload, pack_width: usize) -> Result<Costs> {
     let root = private_root()?;
     let _ = store::seed(root.path(), ROWS_PER_RANGE).await?;
     let mut cut = Cut::open(&root)?;
@@ -72,10 +74,14 @@ async fn compare(depth: usize, workload: Workload) -> Result<Costs> {
             }
             oracle[key] += INCREMENT;
         }
-        let written = store::increment_with_depth(&cut, &changes, depth).await?;
+        let written = store::increment_packed(&cut, &changes, depth, pack_width).await?;
         cost.writer += written.reads;
         cost.bases += written.bases;
         cost.patches += written.patches;
+        cost.patch_files += written.patch_files;
+        if written.bases > 0 {
+            cost.max_compaction_read = cost.max_compaction_read.max(written.reads.bytes);
+        }
         let bytes = written.data + written.head;
         cost.written += bytes;
         cost.max_write = cost.max_write.max(bytes);
@@ -116,26 +122,36 @@ async fn compare(depth: usize, workload: Workload) -> Result<Costs> {
     Ok(cost)
 }
 
-pub(super) async fn run() -> Result<()> {
+pub(super) async fn run(packing: bool) -> Result<()> {
+    let (depths, widths): (&[usize], &[usize]) = if packing {
+        (&[3, store::MAX_OVERLAYS], &[1, 4, 8, store::MAX_PACK_WIDTH])
+    } else {
+        (&[0, 1, 3, store::MAX_OVERLAYS], &[1])
+    };
     for workload in [Workload::Clustered, Workload::Dispersed] {
-        for depth in [0, 1, 3, store::MAX_OVERLAYS] {
-            let c = compare(depth, workload).await?;
-            writeln!(
-                io::stdout().lock(),
-                "workload={workload:?} rounds={ROUNDS} chunk_rows={ROWS_PER_RANGE} updates_per_round={BATCH_KEYS} max_overlays={depth} bases={} patches={} write_bytes={} max_commit_bytes={}\nwriter_reads={}/{} hot_lookup_reads={}/{} cold_lookup_reads={}/{} scrape_reads={}/{} (files/bytes, totals)",
-                c.bases,
-                c.patches,
-                c.written,
-                c.max_write,
-                c.writer.files,
-                c.writer.bytes,
-                c.hot.files,
-                c.hot.bytes,
-                c.cold.files,
-                c.cold.bytes,
-                c.scrape.files,
-                c.scrape.bytes
-            )?;
+        for &depth in depths {
+            for &width in widths {
+                let c = compare(depth, workload, width).await?;
+                writeln!(
+                    io::stdout().lock(),
+                    "workload={workload:?} rounds={ROUNDS} chunk_rows={ROWS_PER_RANGE} updates_per_round={BATCH_KEYS} max_overlays={depth} pack_width={width} bases={} patches={} patch_files={} write_bytes={} max_commit_bytes={} max_compaction_read_bytes={}\nwriter_reads={}/{} hot_lookup_reads={}/{} cold_lookup_reads={}/{} scrape_reads={}/{} (files/bytes, totals) peak_scrape_pack_cache_bytes={}",
+                    c.bases,
+                    c.patches,
+                    c.patch_files,
+                    c.written,
+                    c.max_write,
+                    c.max_compaction_read,
+                    c.writer.files,
+                    c.writer.bytes,
+                    c.hot.files,
+                    c.hot.bytes,
+                    c.cold.files,
+                    c.cold.bytes,
+                    c.scrape.files,
+                    c.scrape.bytes,
+                    c.scrape.peak_pack_cache
+                )?;
+            }
         }
     }
     Ok(())

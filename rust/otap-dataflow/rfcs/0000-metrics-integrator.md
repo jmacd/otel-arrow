@@ -409,6 +409,8 @@ can replace a whole range or publish only its changed rows. With a limit
 of `D` overlays, a point lookup consults at most `D + 1` segments; the
 writer compacts on the next update to a range at its limit. Readers can keep
 reading the old cut while a Prometheus scrape reads the new one.
+Packing several ranges' patches in one IPC segment lets a scrape reuse the
+mapping, while a point lookup pays to verify the whole segment.
 
 [layout]: ../docs/metrics-integrator/fixtures.md#large-snapshot-layout-experiment
 

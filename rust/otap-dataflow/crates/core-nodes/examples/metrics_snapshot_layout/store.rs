@@ -4,11 +4,11 @@
 use super::{EPOCH_NS, MAX_CHUNK_ROWS, MINUTE_NS, Result, SERIES, schema, service};
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::Int64Type;
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, stream};
 use otel_arrow_dfe_quiver::record_bundle::{
     BundleDescriptor, PayloadRef, RecordBundle, SlotDescriptor, SlotId,
 };
-use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentReader, SegmentSeq, SegmentWriter};
+use otel_arrow_dfe_quiver::segment::{OpenSegment, SegmentSeq, SegmentWriter};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -16,6 +16,10 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir, TempPath};
+
+mod files;
+pub(super) use files::MAX_PACK_WIDTH;
+use files::{Files, Layer};
 
 const SLOT: SlotId = SlotId::new(0);
 pub(super) const MAX_OVERLAYS: usize = 7;
@@ -50,7 +54,7 @@ pub(super) struct Range {
     generation: u64,
     slot: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    overlays: Vec<u64>,
+    overlays: Vec<Layer>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -58,6 +62,7 @@ pub(super) struct Reads {
     pub(super) files: usize,
     pub(super) bytes: usize,
     pub(super) largest: usize,
+    pub(super) peak_pack_cache: usize,
 }
 
 impl std::ops::AddAssign for Reads {
@@ -65,6 +70,7 @@ impl std::ops::AddAssign for Reads {
         self.files += rhs.files;
         self.bytes += rhs.bytes;
         self.largest = self.largest.max(rhs.largest);
+        self.peak_pack_cache = self.peak_pack_cache.max(rhs.peak_pack_cache);
     }
 }
 
@@ -86,43 +92,29 @@ impl Range {
         self.first.as_str() <= key && key <= self.last.as_str()
     }
 
-    fn filename(&self, generation: u64) -> String {
-        format!("{generation}-{}.qseg", self.slot)
-    }
-
-    fn load(&self, root: &Path, generation: u64, reads: &mut Reads) -> Result<RecordBatch> {
-        let reader = SegmentReader::open_mmap(root.join(self.filename(generation)))?;
-        let [entry] = reader.manifest() else {
-            return Err("expected one bundle per fixture segment".into());
-        };
-        let batch = reader
-            .read_bundle(entry)?
-            .into_payloads()
-            .remove(&SLOT)
-            .ok_or("missing requests table")?;
+    fn load(&self, root: &Path, layer: Layer, files: &mut Files) -> Result<RecordBatch> {
+        let batch = files.batch(root, self.slot, layer)?;
         if batch.schema_ref() != &schema() || !(1..=MAX_CHUNK_ROWS).contains(&batch.num_rows()) {
             return Err("invalid snapshot range shape".into());
         }
-        let bytes = reader.file_size();
-        *reads += Reads {
-            files: 1,
-            bytes,
-            largest: bytes,
-        };
+        let keys = batch.column(0).as_string::<i32>();
+        if !self.contains(keys.value(0)) || !self.contains(keys.value(keys.len() - 1)) {
+            return Err("bundle belongs to a different key range".into());
+        }
         Ok(batch)
     }
 
-    fn newest_first(&self) -> impl Iterator<Item = u64> + '_ {
+    fn newest_first(&self) -> impl Iterator<Item = Layer> + '_ {
         self.overlays
             .iter()
             .rev()
             .copied()
-            .chain(std::iter::once(self.generation))
+            .chain(std::iter::once(Layer::Separate(self.generation)))
     }
 
-    fn point(&self, root: &Path, key: &str, reads: &mut Reads) -> Result<RecordBatch> {
-        for generation in self.newest_first() {
-            let batch = self.load(root, generation, reads)?;
+    fn point(&self, root: &Path, key: &str, files: &mut Files) -> Result<RecordBatch> {
+        for layer in self.newest_first() {
+            let batch = self.load(root, layer, files)?;
             if let Some(i) = row(batch.column(0).as_string::<i32>(), key) {
                 return Ok(batch.slice(i, 1));
             }
@@ -130,15 +122,15 @@ impl Range {
         Ok(RecordBatch::new_empty(schema()))
     }
 
-    fn materialize(&self, root: &Path, reads: &mut Reads) -> Result<RecordBatch> {
-        let base = self.load(root, self.generation, reads)?;
+    fn materialize(&self, root: &Path, files: &mut Files) -> Result<RecordBatch> {
+        let base = self.load(root, Layer::Separate(self.generation), files)?;
         if self.overlays.is_empty() {
             return Ok(base);
         }
         let names = base.column(0).as_string::<i32>();
         let mut counts = base.column(1).as_primitive::<Int64Type>().values().to_vec();
-        for &generation in &self.overlays {
-            let layer = self.load(root, generation, reads)?;
+        for &layer in &self.overlays {
+            let layer = self.load(root, layer, files)?;
             let keys = layer.column(0).as_string::<i32>();
             let values = layer.column(1).as_primitive::<Int64Type>();
             for i in 0..layer.num_rows() {
@@ -156,14 +148,14 @@ impl Range {
         &self,
         root: &Path,
         updates: &[(&str, i64)],
-        reads: &mut Reads,
+        files: &mut Files,
     ) -> Result<RecordBatch> {
         let mut values = vec![None; updates.len()];
         let mut missing = values.len();
         // Check a previous cumulative value once per key, opening each layer
         // at most once for the entire range's batch of updates.
-        for generation in self.newest_first() {
-            let layer = self.load(root, generation, reads)?;
+        for layer in self.newest_first() {
+            let layer = self.load(root, layer, files)?;
             let keys = layer.column(0).as_string::<i32>();
             let old = layer.column(1).as_primitive::<Int64Type>();
             for (&(key, delta), value) in updates.iter().zip(&mut values) {
@@ -215,7 +207,18 @@ impl Cut {
             if last > manifest.sequence || r.overlays.len() > MAX_OVERLAYS {
                 return Err("invalid snapshot range history".into());
             }
-            for &next in &r.overlays {
+            for &layer in &r.overlays {
+                if let Layer::Packed {
+                    first_slot, bundle, ..
+                } = layer
+                    && !r
+                        .slot
+                        .checked_sub(first_slot)
+                        .is_some_and(|offset| offset < MAX_PACK_WIDTH && bundle <= offset)
+                {
+                    return Err("invalid packed overlay location".into());
+                }
+                let next = layer.generation();
                 if next <= last || next > manifest.sequence {
                     return Err("invalid overlay generation".into());
                 }
@@ -260,22 +263,28 @@ impl Cut {
         };
         let pinned = self.clone();
         let key = key.map(str::to_owned);
-        stream::iter(selected).then(move |i| {
-            let pinned = pinned.clone();
-            let key = key.clone();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let mut reads = Reads::default();
-                    let range = &pinned.ranges()[i];
-                    let batch = match key {
-                        Some(k) => range.point(pinned.root.path(), &k, &mut reads)?,
-                        None => range.materialize(pinned.root.path(), &mut reads)?,
+        stream::try_unfold(
+            (selected, Files::default()),
+            move |(mut selected, mut files)| {
+                let pinned = pinned.clone();
+                let key = key.clone();
+                async move {
+                    let Some(i) = selected.next() else {
+                        return Ok(None);
                     };
-                    Ok((batch, reads))
-                })
-                .await?
-            }
-        })
+                    let (item, files) = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let range = &pinned.ranges()[i];
+                        let batch = match key {
+                            Some(k) => range.point(pinned.root.path(), &k, &mut files)?,
+                            None => range.materialize(pinned.root.path(), &mut files)?,
+                        };
+                        Ok(((batch, std::mem::take(&mut files.reads)), files))
+                    })
+                    .await??;
+                    Ok(Some((item, (selected, files))))
+                }
+            },
+        )
     }
 }
 
@@ -286,20 +295,41 @@ pub(super) struct Written {
     pub(super) reads: Reads,
     pub(super) bases: usize,
     pub(super) patches: usize,
+    pub(super) patch_files: usize,
 }
 
-struct StagedRange {
-    range: Range,
+struct StagedFile {
+    name: String,
     file: TempPath,
     bytes: u64,
 }
 
-impl StagedRange {
-    fn install(self, root: &Path) -> Result<(Range, u64)> {
-        self.file
-            .persist_noclobber(root.join(self.range.filename(self.range.generation)))?;
-        Ok((self.range, self.bytes))
+impl StagedFile {
+    fn install(self, root: &Path) -> Result<u64> {
+        self.file.persist_noclobber(root.join(self.name))?;
+        Ok(self.bytes)
     }
+}
+
+async fn stage_file(
+    root: &Path,
+    generation: u64,
+    name: String,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) -> Result<StagedFile> {
+    let mut segment = OpenSegment::new();
+    for batch in batches {
+        let _ = segment.append(&Rows(batch))?;
+    }
+    let staging = NamedTempFile::new_in(root)?.into_temp_path();
+    let (bytes, _) = SegmentWriter::new(SegmentSeq::new(generation), cfg!(unix))
+        .write_segment(&staging, segment)
+        .await?;
+    Ok(StagedFile {
+        name,
+        file: staging,
+        bytes,
+    })
 }
 
 async fn stage_range(
@@ -307,7 +337,7 @@ async fn stage_range(
     generation: u64,
     slot: usize,
     batch: RecordBatch,
-) -> Result<StagedRange> {
+) -> Result<(Range, StagedFile)> {
     let names = batch.column(0).as_string::<i32>();
     let range = Range {
         first: names.value(0).into(),
@@ -316,17 +346,14 @@ async fn stage_range(
         slot,
         overlays: Vec::new(),
     };
-    let mut segment = OpenSegment::new();
-    let _ = segment.append(&Rows(batch))?;
-    let staging = NamedTempFile::new_in(root)?.into_temp_path();
-    let (bytes, _) = SegmentWriter::new(SegmentSeq::new(generation), cfg!(unix))
-        .write_segment(&staging, segment)
-        .await?;
-    Ok(StagedRange {
-        range,
-        file: staging,
-        bytes,
-    })
+    let file = stage_file(
+        root,
+        generation,
+        Layer::Separate(generation).filename(slot),
+        [batch],
+    )
+    .await?;
+    Ok((range, file))
 }
 
 fn publish(root: &Path, manifest: &Manifest, mut written: Written) -> Result<Written> {
@@ -352,9 +379,9 @@ pub(super) async fn seed(root: &Path, chunk_rows: usize) -> Result<Written> {
         let names = StringArray::from_iter_values(rows.clone().map(service));
         let counts = Int64Array::from_iter_values(rows.map(|i| i as i64 + 1));
         let batch = RecordBatch::try_new(schema(), vec![Arc::new(names), Arc::new(counts)])?;
-        let (range, bytes) = stage_range(root, 1, slot, batch).await?.install(root)?;
+        let (range, file) = stage_range(root, 1, slot, batch).await?;
         ranges.push(range);
-        written.data += bytes;
+        written.data += file.install(root)?;
         written.bases += 1;
     }
     publish(
@@ -396,8 +423,20 @@ pub(super) async fn increment_with_depth(
     changes: &BTreeMap<String, i64>,
     depth: usize,
 ) -> Result<Written> {
+    increment_packed(old, changes, depth, 1).await
+}
+
+pub(super) async fn increment_packed(
+    old: &Cut,
+    changes: &BTreeMap<String, i64>,
+    depth: usize,
+    pack_width: usize,
+) -> Result<Written> {
     if depth > MAX_OVERLAYS {
         return Err("unsupported snapshot overlay depth".into());
+    }
+    if !(1..=MAX_PACK_WIDTH).contains(&pack_width) {
+        return Err("unsupported snapshot pack width".into());
     }
     let mut by_slot = BTreeMap::<usize, Vec<(&str, i64)>>::new();
     for (key, &delta) in changes {
@@ -406,32 +445,60 @@ pub(super) async fn increment_with_depth(
     }
     let sequence = old.manifest.sequence + 1;
     let root = old.root.path();
-    let mut staged = Vec::with_capacity(by_slot.len());
     let mut written = Written::default();
-    for (slot, updates) in by_slot {
-        let range = &old.ranges()[slot];
-        let sparse = range.overlays.len() < depth;
-        let batch = if sparse {
-            range.sparse_update(root, &updates, &mut written.reads)?
-        } else {
-            apply_increments(range.materialize(root, &mut written.reads)?, &updates)?
-        };
-        staged.push((stage_range(root, sequence, slot, batch).await?, sparse));
-    }
-    // A bad increment in a later range must not claim any immutable name for
-    // this generation. Only install segments once the entire batch has staged.
     let mut ranges = old.ranges().to_vec();
-    for (segment, sparse) in staged {
-        let slot = segment.range.slot;
-        let (range, bytes) = segment.install(root)?;
-        if sparse {
-            ranges[slot].overlays.push(range.generation);
-            written.patches += 1;
-        } else {
-            ranges[slot] = range;
-            written.bases += 1;
+    let mut staged = Vec::new();
+    let mut files = Files::default();
+    let slots: Vec<_> = by_slot.into_iter().collect();
+    for stripe in slots.chunk_by(|a, b| a.0 / pack_width == b.0 / pack_width) {
+        let mut patches = Vec::new();
+        for (slot, updates) in stripe {
+            let range = &old.ranges()[*slot];
+            if range.overlays.len() < depth {
+                patches.push((*slot, range.sparse_update(root, updates, &mut files)?));
+            } else {
+                let batch = apply_increments(range.materialize(root, &mut files)?, updates)?;
+                let (replacement, file) = stage_range(root, sequence, *slot, batch).await?;
+                ranges[*slot] = replacement;
+                staged.push(file);
+                written.bases += 1;
+            }
         }
-        written.data += bytes;
+        if patches.is_empty() {
+            continue;
+        }
+        let first_slot = patches[0].0;
+        let packed = patches.len() > 1;
+        let location = |bundle| {
+            if packed {
+                Layer::Packed {
+                    generation: sequence,
+                    first_slot,
+                    bundle,
+                }
+            } else {
+                Layer::Separate(sequence)
+            }
+        };
+        for (bundle, (slot, _)) in patches.iter().enumerate() {
+            ranges[*slot].overlays.push(location(bundle));
+        }
+        written.patches += patches.len();
+        staged.push(
+            stage_file(
+                root,
+                sequence,
+                location(0).filename(first_slot),
+                patches.into_iter().map(|(_, b)| b),
+            )
+            .await?,
+        );
+        written.patch_files += 1;
+    }
+    written.reads = files.reads;
+    // Install immutable names only after every range has staged successfully.
+    for file in staged {
+        written.data += file.install(root)?;
     }
     publish(
         root,
@@ -498,16 +565,61 @@ async fn overlay_revisions_remain_independent_of_compaction() -> Result<()> {
     assert_eq!((compact.bases, compact.patches), (1, 0));
     let latest = Cut::open(&root)?;
     for (i, value, files) in [(0, 8, 2), (1, 10, 1), (2, 7, 1), (3, 4, 3)] {
-        let mut reads = Reads::default();
-        let batch = pinned.ranges()[0].point(root.path(), &service(i), &mut reads)?;
+        let mut files_read = Files::default();
+        let batch = pinned.ranges()[0].point(root.path(), &service(i), &mut files_read)?;
         assert_eq!(batch.column(1).as_primitive::<Int64Type>().value(0), value);
-        assert_eq!(reads.files, files);
+        assert_eq!(files_read.reads.files, files);
     }
     let values = |cut: &Cut| -> Result<Vec<i64>> {
-        let batch = cut.ranges()[0].materialize(root.path(), &mut Reads::default())?;
+        let batch = cut.ranges()[0].materialize(root.path(), &mut Files::default())?;
         Ok(batch.column(1).as_primitive::<Int64Type>().values()[..4].to_vec())
     };
     assert_eq!(values(&pinned)?, [8, 10, 7, 4]);
     assert_eq!(values(&latest)?, [8, 10, 7, 14]);
+    Ok(())
+}
+
+/// Scenario: Nonadjacent ranges share one patch file, then only one of them compacts while a third range gets its first update.
+/// Guarantees: Bundle positions address the correct keys, one scan opens the pack only once, and both the retained range and a previously pinned cut can still read it.
+#[cfg(test)]
+#[tokio::test]
+async fn packed_ranges_survive_independent_compaction() -> Result<()> {
+    use futures::TryStreamExt;
+    let root = super::private_root()?;
+    let _ = seed(root.path(), MAX_CHUNK_ROWS).await?;
+    let cut = Cut::open(&root)?;
+    let changes = |pairs: &[(usize, i64)]| pairs.iter().map(|&(i, n)| (service(i), n)).collect();
+    let (a, b, c) = (2, MAX_CHUNK_ROWS + 3, 2 * MAX_CHUNK_ROWS + 5);
+    let w = increment_packed(&cut, &changes(&[(a, 7), (c, 11)]), 1, 4).await?;
+    assert_eq!((w.bases, w.patches, w.patch_files), (0, 2, 1));
+    let pinned = Cut::open(&root)?;
+    let w = increment_packed(&pinned, &changes(&[(a, 1), (b, 3)]), 1, 4).await?;
+    assert_eq!((w.bases, w.patches, w.patch_files), (1, 1, 1));
+    let latest = Cut::open(&root)?;
+    for (cut, files, newer) in [
+        (&pinned, pinned.ranges().len() + 1, false),
+        (&latest, latest.ranges().len() + 2, true),
+    ] {
+        let mut reads = Reads::default();
+        let stream = cut.scan(None).map_ok(|(batch, r)| {
+            reads += r;
+            batch
+        });
+        super::verify_values(stream, 0..SERIES, |i| {
+            i as i64
+                + 1
+                + if i == a {
+                    7 + i64::from(newer)
+                } else if i == c {
+                    11
+                } else if i == b && newer {
+                    3
+                } else {
+                    0
+                }
+        })
+        .await?;
+        assert_eq!(reads.files, files);
+    }
     Ok(())
 }

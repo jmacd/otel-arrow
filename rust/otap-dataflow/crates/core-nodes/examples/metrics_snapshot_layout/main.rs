@@ -221,10 +221,14 @@ fn scrape_hash(boundary_ms: u64, values: impl Iterator<Item = i64>) -> Result<bl
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
-        if mode == "--overlays" && args.next().is_none() {
-            return overlays::run().await;
+        if args.next().is_none() {
+            match mode.as_str() {
+                "--overlays" => return overlays::run(false).await,
+                "--packing" => return overlays::run(true).await,
+                _ => {}
+            }
         }
-        return Err("expected no arguments or --overlays".into());
+        return Err("expected no arguments, --overlays, or --packing".into());
     }
     for chunk_rows in [1024, 4096, MAX_CHUNK_ROWS] {
         for workload in [Workload::Single, Workload::Clustered, Workload::Dispersed] {
