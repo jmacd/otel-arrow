@@ -272,6 +272,18 @@ earlier `7` in either case. Deliver a late point into the gap while the
 window is open: it replaces the gap marker. An actual zero is a valued
 observation, distinct from both silence and an end marker without a value.
 
+The [regional reference fold][region] exercises the proposed end flags
+symbolically. With `durable-buffer`, its [WAL fixture][region-wal] uses
+public snapshots from two real edge stores and supplies `__spatial` and
+`__temporal` as ordinary point attributes. After recovery, a rebatched
+retry still gives 12. A new delta revision of `+2` for west's original
+interval gives 14, including on replay of the region's local cutoff.
+This tests the point contract and storage together, ahead of a registered
+regional rule or a network pipeline.
+
+[region]: ../../crates/core-nodes/tests/region_retry/mod.rs
+[region-wal]: ../../crates/core-nodes/tests/region_retry/wal.rs
+
 ## Refinement
 
 A capable writer publishes a provisional 90 followed by a sealed correction

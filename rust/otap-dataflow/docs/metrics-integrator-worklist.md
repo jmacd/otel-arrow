@@ -94,6 +94,9 @@ the same deliverables; a chapter may cover several related items.
 - [ ] **Ship F2 (E4).** Feed edge OTAP points to the same integrator on a
   coarser grid. Compare direct and staged results at the same input cut,
   including a lost ACK, a late revision and a gap versus an explicit series end.
+  The [regional fixture](metrics-integrator/fixtures.md#region-retry) covers
+  point replay through a real WAL. Next, have a non-final edge reader emit
+  stable writer and revision attributes and bind the regional counter rule.
 - [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
   [recording-rule front ends][rfc] and the independent Prometheus ingress
   start-time fix. Negotiate progressive refinement, gauge histograms and

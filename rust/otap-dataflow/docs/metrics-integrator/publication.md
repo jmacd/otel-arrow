@@ -15,6 +15,9 @@ The [proposed point flags][ends] distinguish an inferred gap, a point's last
 revision and the writer's explicit series end. No edge commit sequence,
 digest chain, empty seal or proof of fleet completeness is needed for this path.
 
+The [regional retry fixture](fixtures.md#region-retry) compares a direct
+sum with a staged sum, including a retry after the region reopens its WAL.
+
 ## Optional design: following every publication
 
 The remaining protocol sketch concerns a different requirement: a follower
@@ -131,8 +134,8 @@ that a remote peer applied a delta twice.
 
 ## Acceptance and open choices
 
-- Run the [lost-ACK fixture](fixtures.md#region-retry) with a multipart
-  commit and an empty successor. Omit a part, restart both sides, then
+- If implementing the optional whole-publication feed, exercise a multipart
+  commit and an empty successor separately. Omit a part, restart both sides, then
   retransmit with different batching. The receiver can certify the empty
   window only after completing the prefix. Exercise both demonstrable
   conflicts and retries too old to verify.

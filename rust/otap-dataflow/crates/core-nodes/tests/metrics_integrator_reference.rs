@@ -8,6 +8,9 @@
 
 use std::collections::BTreeMap;
 
+#[path = "region_retry/mod.rs"]
+mod region_retry;
+
 const MINUTE: u64 = 60;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
