@@ -8101,6 +8101,7 @@ dependencies = [
  "otel-arrow-dfe-config",
  "otel-arrow-dfe-pdata",
  "otel-arrow-dfe-pdata-views",
+ "prometheus-expfmt",
  "prost 0.14.6",
  "serde",
  "serde_yaml",

@@ -18,4 +18,4 @@ issues: [2412]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Configure a route under pipeline extensions and enable max_snapshot_leases on its named writer. The listener starts after recovery, shares the pipeline codecs, and closes with the pipeline."
+subtext: "Configure up to 16 exact paths on one listener, each with its own reader and offers. Enable max_snapshot_leases on the named writers. The listener starts after recovery and closes with the pipeline."

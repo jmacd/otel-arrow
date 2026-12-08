@@ -22,8 +22,10 @@ extensions:
 ```
 
 Set `max_snapshot_leases` on the [writer][writer] to export its instance
-name. One extension serves one route and socket; the first supported source
-is a fixed counter, with `delta` or `cumulative` selected by the reader.
+name. Use `route` for one path, or `routes` for a list of 1-16 distinct
+exact paths on the same socket. Each selects its own reader, temporality,
+offers and response-byte limit. All paths share the connection limit and
+deadline policy. The first supported source is a fixed counter.
 After recovery, the service resolves the source and encoder, then opens the
 listener. A missing reader, incompatible codec or occupied port fails
 startup before receivers accept data.
@@ -35,6 +37,11 @@ limit and per-connection timeout cover slow readers. Each GET holds a lease
 on one commit through the response write. A GET before the first seal
 returns `204`; a sealed snapshot returns `200`. Requests do not advance the
 writer. Pipeline shutdown closes the listener and outstanding connections.
+
+The [one-core example][example] serves a cumulative `/metrics` on the same
+listener. It defaults to Prometheus text 0.0.4; request
+`application/openmetrics-text; version=1.0.0` for OpenMetrics. Protobuf
+remains available at `/snapshot/metrics`.
 
 - [Run, scrape and restart the one-core pipeline][example]
 - [Negotiation, status codes and resource limits][contract]

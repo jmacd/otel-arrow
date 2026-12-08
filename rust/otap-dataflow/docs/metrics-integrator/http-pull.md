@@ -22,8 +22,8 @@ this server.
 The embedded counter now supplies a [read-only handle](readers.md) for the
 one-core demo. A route can pin one commit and pass its owned native
 projection to the negotiated encoder, without opening the input log or
-calling the evaluator. The embedded loopback listener serves one such route.
-An embedded pipeline can now select a named reader in its route declaration.
+calling the evaluator. Each route on the loopback listener selects its
+named reader independently.
 Other snapshot sources can supply the same semantics.
 
 1. With no `Accept` header use the configured default. Otherwise determine
@@ -101,6 +101,13 @@ processor recovery, before receiver startup. On shutdown it closes the
 socket and releases in-flight leases. The writer option by itself only
 makes the read handle available.
 
+Use `routes` to share one listener across up to 16 exact paths. All readers
+and encoders must resolve before the socket opens. The request path selects
+the route before negotiation or pinning; an unconfigured path returns `404`.
+The connection slots and deadlines belong to the listener. Response-byte
+limits and media offers belong to each route, and routes for the same writer
+share its lease limit.
+
 [yaml]: ../../crates/core-nodes/examples/counter-route.yaml
 [walkthrough]: examples.md#serve-a-sealed-fixture-by-name
 [host]: ../../crates/core-nodes/src/exporters/http_pull/README.md
@@ -136,12 +143,24 @@ committed data:
 | `/metrics` | `text/plain; version=0.0.4; charset=utf-8` or `application/openmetrics-text; version=1.0.0; charset=utf-8` | A scrape selects one offered text format and decodes the expected counter and labels. |
 | `/snapshot/metrics` | `application/x-protobuf` with [`otlp-bytes`][otlp-bytes] | Decode one OTLP metrics service request and compare the descriptor, attributes, value, epoch start, temporality and boundary against the same `P`. |
 
-The proposed text encoders own name and unit translation, labels, timestamp
-units (Prometheus milliseconds, OpenMetrics seconds), and the OpenMetrics
-end marker. Reject translation collisions instead of merging series. Render
-a cumulative monotonic Sum as a counter and a non-monotonic Sum as a gauge;
-the latter remains additive in storage. Omit a stale series rather than print
-a zero. If the format cannot express incomplete coverage, withhold the
+The text encoders read native OTAP scalar points from one projected scope.
+They accept dimensionless units (`1` or empty); `.` and `-` in metric names
+become `_`. A cumulative monotonic Sum gets one `_total` sample suffix;
+gauges and signed cumulative sums render as gauges. Other units and delta
+sums are rejected rather than silently renamed or accumulated. String point
+labels use ASCII identifiers. Their values are escaped, and empty values
+have the same series identity as missing labels. Conflicting wire names or
+duplicate series fail the whole response. A no-recorded-value point emits
+no sample; an observed zero emits `0`.
+
+Timestamps come from the point's event time: integer milliseconds for
+Prometheus and seconds for OpenMetrics. A sealed empty snapshot is `200`
+with an empty Prometheus body or `# EOF` followed by a newline for
+OpenMetrics. The encoded-size limit is the smaller of the route budget and
+1 MiB. The scalar profile allows up to 8,192 input table rows and 32 labels
+per point; it returns a complete body or an error.
+
+If the format cannot express incomplete coverage, withhold the
 affected subtotal or fail the read per the [publication policy](publication.md);
 do not expose it as a complete value. Consult the reader's seal and coverage
 at `P`, not the scrape time.

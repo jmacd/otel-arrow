@@ -66,6 +66,8 @@ pub mod __private {
 
 /// Built-in codec identities and implementations.
 pub mod builtins {
+    #[cfg(feature = "prometheus-text")]
+    pub use crate::codecs::exposition::{OPENMETRICS_TEXT_ENCODING, PROMETHEUS_TEXT_ENCODING};
     pub use crate::codecs::otlp::{
         OTLP_ENCODING, OtlpBestEffortDecoder, OtlpEncoder, resolve_otlp,
     };

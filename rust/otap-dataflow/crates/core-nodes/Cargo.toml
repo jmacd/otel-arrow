@@ -147,7 +147,7 @@ transform = [
 
 # Exporters.
 file = []
-http-pull = ["durable-buffer"]
+http-pull = ["durable-buffer", "otel-arrow-dfe-pdata-codec/prometheus-text"]
 parquet = [
     "dep:object_store",
     "dep:parquet",

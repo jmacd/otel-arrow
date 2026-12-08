@@ -17,15 +17,25 @@ groups:
               listening_addr: "127.0.0.1:9464"
               max_connections: 4
               connection_timeout_ms: 5000
-              route:
-                path: /snapshot/metrics
-                source:
-                  instance: edge
-                  temporality: cumulative
-                max_response_bytes: 4096
-                offers:
-                  - media_type: application/x-protobuf
-                    encoding: otlp-bytes
+              routes:
+                - path: /snapshot/metrics
+                  source: {instance: edge, temporality: cumulative}
+                  max_response_bytes: 4096
+                  offers:
+                    - {media_type: application/x-protobuf, encoding: otlp-bytes}
+                - path: /snapshot/delta
+                  source: {instance: edge, temporality: delta}
+                  max_response_bytes: 4096
+                  offers:
+                    - {media_type: application/x-protobuf, encoding: otlp-bytes}
+                - path: /metrics
+                  source: {instance: edge, temporality: cumulative}
+                  max_response_bytes: 131072
+                  offers:
+                    - media_type: "text/plain; version=0.0.4; charset=utf-8"
+                      encoding: prometheus-text-0.0.4
+                    - media_type: "application/openmetrics-text; version=1.0.0; charset=utf-8"
+                      encoding: openmetrics-text-1.0.0
         nodes:
           counters:
             type: receiver:statsd

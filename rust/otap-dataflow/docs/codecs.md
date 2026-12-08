@@ -22,7 +22,18 @@ is the common processing representation, not a registered byte encoding.
 | Encoding | Signals | Decode to OTAP | Encode from OTAP | Native batching |
 | --- | --- | --- | --- | --- |
 | `otlp-bytes` | Logs, metrics, traces | Yes | Yes | Encoded bytes |
+| `prometheus-text-0.0.4` | Scalar metric snapshots | No | Yes | No |
+| `openmetrics-text-1.0.0` | Scalar metric snapshots | No | Yes | No |
 | `syslog-batch` | Logs | Yes | Yes | Framed message items |
+
+The `http-pull` feature links both text encoders through the codec crate's
+`prometheus-text` feature. They accept dimensionless gauges and cumulative
+sums from one projected resource and scope, with string point labels.
+Histograms, delta sums, exemplars, other units, and unprojected attribute
+tables are refused. See the [snapshot route contract][exposition] for wire
+names, timestamps and limits.
+
+[exposition]: metrics-integrator/http-pull.md#two-routes-for-the-same-metrics
 
 The syslog/CEF receiver creates independently decodable framed batches. This
 internal representation is not raw syslog TCP/UDP framing. A syslog batch can
@@ -39,7 +50,8 @@ There is no global `defaults` section and no node-level codec configuration.
 
 A **binding** selects one configuration per encoding per pipeline. An
 **implementation** identifies registered code, independently of the bytes it
-supports. Built-in IDs are `otel.otlp` and `otel.syslog_cef`. The latter is
+supports. Built-in IDs include `otel.otlp`, `otel.prometheus_text`,
+`otel.openmetrics_text`, and `otel.syslog_cef`. The last is
 available when the `syslog-cef` feature of `otel-arrow-dfe-pdata-codec` is enabled.
 The syslog/CEF receiver and Kafka enable this feature transitively; direct codec
 consumers do not need to link the receiver.

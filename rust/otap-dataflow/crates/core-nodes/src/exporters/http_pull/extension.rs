@@ -1,7 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::SnapshotRouteConfig;
+use super::{
+    SnapshotHttpError, SnapshotRoute, SnapshotRouteConfig, SnapshotSource,
+    listener::ListenerRoutes, response,
+};
 use crate::processors::metrics_integrator::CounterSourceConfig;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{error::Error as ConfigError, validation::deserialize_typed_config};
@@ -10,7 +13,8 @@ use otel_arrow_dfe_engine::{
     runtime_services::PipelineRuntimeServices,
 };
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
@@ -35,7 +39,55 @@ struct Config {
     listening_addr: SocketAddr,
     max_connections: NonZeroU16,
     connection_timeout_ms: NonZeroU32,
-    route: SnapshotRouteConfig<CounterSourceConfig>,
+    #[serde(alias = "route", deserialize_with = "route_list")]
+    routes: Vec<SnapshotRouteConfig<CounterSourceConfig>>,
+}
+
+type Declaration = SnapshotRouteConfig<CounterSourceConfig>;
+const MAX_ROUTES: usize = 16;
+
+fn route_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Declaration>, D::Error> {
+    struct Routes;
+    impl<'de> de::Visitor<'de> for Routes {
+        type Value = Vec<Declaration>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a snapshot route or a list of 1 to {MAX_ROUTES} routes")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            Ok(vec![Declaration::deserialize(
+                de::value::MapAccessDeserializer::new(map),
+            )?])
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut routes = Vec::new();
+            while routes.len() < MAX_ROUTES {
+                let Some(route) = seq.next_element()? else {
+                    if routes.is_empty() {
+                        return Err(de::Error::invalid_length(0, &self));
+                    }
+                    return Ok(routes);
+                };
+                routes.push(route);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(MAX_ROUTES + 1, &self));
+            }
+            Ok(routes)
+        }
+    }
+    input.deserialize_any(Routes)
+}
+
+impl<S: SnapshotSource> ListenerRoutes for BTreeMap<String, SnapshotRoute<S>> {
+    fn dispatch<B>(
+        &self,
+        request: &http::Request<B>,
+    ) -> Result<http::Response<bytes::Bytes>, SnapshotHttpError> {
+        match self.get(request.uri().path()) {
+            Some(route) => route.respond(request),
+            None => Ok(response(http::StatusCode::NOT_FOUND, bytes::Bytes::new())),
+        }
+    }
 }
 
 fn invalid(error: impl ToString) -> ConfigError {
@@ -50,12 +102,14 @@ impl Config {
         if !config.listening_addr.ip().is_loopback() {
             return Err(invalid("http_pull requires a loopback listening_addr"));
         }
-        config
-            .route
-            .validate()
-            .map_err(invalid)?
-            .validate_instance()
-            .map_err(invalid)?;
+        let mut paths = BTreeSet::new();
+        for route in &config.routes {
+            let (path, source) = route.validate().map_err(invalid)?;
+            if !paths.insert(path) {
+                return Err(invalid(format!("duplicate snapshot path {path:?}")));
+            }
+            source.validate_instance().map_err(invalid)?;
+        }
         Ok(config)
     }
 
@@ -64,13 +118,17 @@ impl Config {
         services: &PipelineRuntimeServices,
         name: otel_arrow_dfe_config::ExtensionId,
     ) -> Result<(SocketAddr, impl Future<Output = Result<(), Error>> + use<>), Error> {
-        let route =
-            self.route
-                .bind_pipeline(services)
-                .map_err(|source| Error::ExtensionService {
-                    extension: name.clone(),
-                    source: Box::new(source),
-                })?;
+        let mut routes = BTreeMap::new();
+        for declaration in self.routes {
+            let route =
+                declaration
+                    .bind_pipeline(services)
+                    .map_err(|source| Error::ExtensionService {
+                        extension: name.clone(),
+                        source: Box::new(source),
+                    })?;
+            let _ = routes.insert(route.path.path().to_owned(), route);
+        }
         let addr = self.listening_addr;
         let listen = || -> io::Result<_> {
             let socket = if addr.is_ipv4() {
@@ -91,8 +149,8 @@ impl Config {
             source: Box::new(ListenError { addr, source }),
         })?;
         Ok((actual, async move {
-            route
-                .serve_loopback(listener, self.max_connections, self.connection_timeout_ms)
+            routes
+                .run_loopback(listener, self.max_connections, self.connection_timeout_ms)
                 .await
                 .map_err(|source| Error::ExtensionService {
                     extension: name,
@@ -108,7 +166,7 @@ impl Config {
 #[distributed_slice(OTAP_EXTENSION_FACTORIES)]
 pub static HTTP_PULL_EXTENSION: ExtensionFactory = ExtensionFactory {
     name: HTTP_PULL_URN,
-    description: "Serves a codec-negotiated snapshot route from the local pipeline",
+    description: "Serves codec-negotiated snapshot routes from the local pipeline",
     documentation_url: "",
     capabilities: None,
     create: |_, name, user, runtime| {
@@ -148,12 +206,12 @@ mod tests {
             ("/listening_addr", json!("[::]:9464")),
             ("/max_connections", json!(0)),
             ("/connection_timeout_ms", json!(0)),
-            ("/route/source/instance", json!("../edge")),
-            ("/route/path", json!("/a?q=b")),
-            ("/route/max_response_bytes", json!(0)),
-            ("/route/offers", json!([])),
+            ("/routes/0/source/instance", json!("../edge")),
+            ("/routes/0/path", json!("/a?q=b")),
+            ("/routes/0/max_response_bytes", json!(0)),
+            ("/routes/0/offers", json!([])),
             (
-                "/route/offers",
+                "/routes/0/offers",
                 json!([{"media_type":"text/plain", "encoding":"a"},{"media_type":"TEXT/PLAIN","encoding":"b"}]),
             ),
         ] {
@@ -163,26 +221,100 @@ mod tests {
         }
     }
 
-    /// Scenario: The sample route starts with a missing reader or occupied port, then serves a live genesis and the writer's first packed count.
-    /// Guarantees: Binding preserves the cause of failure; repeated independent HTTP requests see the same sealed seven without opening another writer.
+    /// Scenario: A listener declares one legacy route or a list of paths, including duplicate, empty and oversized sets.
+    /// Guarantees: Existing single routes and at most sixteen distinct paths are accepted; ambiguous declarations cannot silently replace a route.
+    #[test]
+    fn validates_one_unambiguous_route_table() {
+        let validate = HTTP_PULL_EXTENSION.validate_config;
+        let mut cfg = declaration();
+        let first = cfg["routes"][0].clone();
+        cfg["route"] = first.clone();
+        assert!(validate(&cfg).is_err());
+        let _ = cfg.as_object_mut().unwrap().remove("routes");
+        validate(&cfg).unwrap();
+        let _ = cfg.as_object_mut().unwrap().remove("route");
+        cfg["routes"] = json!([first, first]);
+        assert!(validate(&cfg).is_err());
+        cfg["routes"] = json!([]);
+        assert!(validate(&cfg).is_err());
+        for i in 0..MAX_ROUTES {
+            let mut item = first.clone();
+            item["path"] = json!(format!("/metrics/{i}"));
+            cfg["routes"].as_array_mut().unwrap().push(item);
+        }
+        validate(&cfg).unwrap();
+        cfg["routes"].as_array_mut().unwrap().push(first);
+        assert!(validate(&cfg).is_err());
+    }
+
+    async fn get(addr: SocketAddr, path: &str, accept: &str) -> Vec<u8> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = socket.read_to_end(&mut reply).await.unwrap();
+        reply
+    }
+
+    async fn check_text_scrapes(addr: SocketAddr) {
+        for (accept, content_type, expected) in [
+            (
+                "*/*",
+                "text/plain; version=0.0.4; charset=utf-8",
+                "# TYPE requests_total counter\nrequests_total{service=\"api\"} 7 120000\n",
+            ),
+            (
+                "application/openmetrics-text; version=1.0.0",
+                "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                "# TYPE requests counter\nrequests_total{service=\"api\"} 7 120\n# EOF\n",
+            ),
+            (
+                "text/plain",
+                "text/plain; version=0.0.4; charset=utf-8",
+                "# TYPE requests_total counter\nrequests_total{service=\"api\"} 7 120000\n",
+            ),
+        ] {
+            let reply = get(addr, "/metrics", accept).await;
+            let (headers, body) = str::from_utf8(&reply)
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "));
+            assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&format!("content-type: {content_type}"))));
+            assert_eq!(body, expected);
+        }
+    }
+
+    /// Scenario: A packed count seals on a live protobuf and text listener; that writer stops and a fresh listener recovers the same store.
+    /// Guarantees: All routes bind before listening, honor their own offers and temporalities, and repeat the same sealed seven after restart without readmission.
     #[tokio::test]
     #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
     async fn serves_the_live_configured_counter() {
         use crate::processors::metrics_integrator::{FirstCounter, LocalInput};
         use crate::receivers::statsd_receiver::{CounterIngress, Dialect};
         use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
-            MetricsData, metric, number_data_point,
+            AggregationTemporality, MetricsData, metric, number_data_point,
         };
         use otel_arrow_dfe_quiver::QuiverConfig;
         use prost::Message as _;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
+        use tokio::net::TcpListener;
         const MINUTE: u64 = 60_000_000_000;
 
         let services = PipelineRuntimeServices::new(Default::default()).unwrap();
         let cfg = |addr: SocketAddr| {
             let mut value = declaration();
             value["listening_addr"] = json!(addr);
+            value["routes"][1]["offers"][0]["media_type"] =
+                json!("application/vnd.test.delta+protobuf");
             Config::parse(&value).unwrap()
         };
         let any = "127.0.0.1:0".parse().unwrap();
@@ -190,41 +322,58 @@ mod tests {
         let held = busy.local_addr().unwrap();
         assert!(
             matches!(cfg(held).bind(&services, "snap".into()).err(), Some(Error::ExtensionService { source, .. })
-            if matches!(source.downcast_ref(), Some(super::super::SnapshotHttpError::UnknownSource(name)) if name == "edge"))
+            if matches!(source.downcast_ref(), Some(SnapshotHttpError::UnknownSource(name)) if name == "edge"))
         );
         let parent = tempfile::tempdir().unwrap();
-        let mut writer = FirstCounter::create(
-            QuiverConfig::builder()
-                .data_dir(parent.path().join("store"))
-                .build()
-                .unwrap(),
-            42,
-            256 << 20,
-            MINUTE,
-        )
-        .await
-        .unwrap();
-        let _registration = services
+        let config = QuiverConfig::builder()
+            .data_dir(parent.path().join("store"))
+            .build()
+            .unwrap();
+        let mut writer = FirstCounter::create(config.clone(), 42, 256 << 20, MINUTE)
+            .await
+            .unwrap();
+        let registration = services
             .snapshot_readers()
             .register("edge".into(), writer.bind_reader(NonZeroU16::MIN).unwrap())
             .unwrap();
+        let mut missing = declaration();
+        missing["listening_addr"] = json!(held);
+        missing["routes"][1]["source"]["instance"] = json!("other");
+        assert!(
+            matches!(Config::parse(&missing).unwrap().bind(&services, "snap".into()).err(), Some(Error::ExtensionService { source, .. })
+            if matches!(source.downcast_ref(), Some(SnapshotHttpError::UnknownSource(name)) if name == "other"))
+        );
         assert!(
             matches!(cfg(held).bind(&services, "snap".into()).err(), Some(Error::ExtensionService { source, .. })
             if source.downcast_ref::<ListenError>().is_some_and(|e| e.addr == held && e.source.kind() == io::ErrorKind::AddrInUse))
         );
         let (addr, run) = cfg(any).bind(&services, "snap".into()).unwrap();
-        let get = || async {
-            let mut socket = TcpStream::connect(addr).await.unwrap();
-            socket
-                .write_all(b"GET /snapshot/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-            let mut reply = Vec::new();
-            let _ = socket.read_to_end(&mut reply).await.unwrap();
-            reply
-        };
         let client = async {
-            assert!(get().await.starts_with(b"HTTP/1.1 204 "));
+            assert!(
+                get(addr, "/metrics", "*/*")
+                    .await
+                    .starts_with(b"HTTP/1.1 204 ")
+            );
+            assert!(
+                get(addr, "/metrics", "application/x-protobuf")
+                    .await
+                    .starts_with(b"HTTP/1.1 406 ")
+            );
+            assert!(
+                get(addr, "/snapshot/metrics", "*/*")
+                    .await
+                    .starts_with(b"HTTP/1.1 204 ")
+            );
+            assert!(
+                get(addr, "/snapshot", "*/*")
+                    .await
+                    .starts_with(b"HTTP/1.1 404 ")
+            );
+            assert!(
+                get(addr, "/snapshot/delta", "application/x-protobuf")
+                    .await
+                    .starts_with(b"HTTP/1.1 406 ")
+            );
             let mut ingress = CounterIngress::new(Dialect::DogStatsdV11);
             let _ = ingress
                 .observe(
@@ -240,8 +389,13 @@ mod tests {
                 .await
                 .unwrap();
             let _ = writer.on_wakeup(2 * MINUTE).await.unwrap().unwrap();
-            for _ in 0..2 {
-                let reply = get().await;
+            check_text_scrapes(addr).await;
+            for (path, temporality) in [
+                ("/snapshot/metrics", AggregationTemporality::Cumulative),
+                ("/snapshot/delta", AggregationTemporality::Delta),
+                ("/snapshot/metrics", AggregationTemporality::Cumulative),
+            ] {
+                let reply = get(addr, path, "*/*").await;
                 assert!(reply.starts_with(b"HTTP/1.1 200 "));
                 let end = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                 let data = MetricsData::decode(&reply[end..]).unwrap();
@@ -250,6 +404,7 @@ mod tests {
                 else {
                     panic!("expected counter sum")
                 };
+                assert_eq!(sum.aggregation_temporality, temporality as i32);
                 assert_eq!(
                     sum.data_points[0].value,
                     Some(number_data_point::Value::AsInt(7))
@@ -259,6 +414,21 @@ mod tests {
         tokio::select! {
             result = run => panic!("listener exited before all requests: {result:?}"),
             result = tokio::time::timeout(std::time::Duration::from_secs(60), client) => result.expect("client failed to receive the sealed counter"),
+        }
+        drop(registration);
+        drop(writer);
+        let services = PipelineRuntimeServices::new(Default::default()).unwrap();
+        let mut resumed = FirstCounter::resume(config, 42, 256 << 20, MINUTE)
+            .await
+            .unwrap();
+        let _registration = services
+            .snapshot_readers()
+            .register("edge".into(), resumed.bind_reader(NonZeroU16::MIN).unwrap())
+            .unwrap();
+        let (addr, run) = cfg(any).bind(&services, "snap".into()).unwrap();
+        tokio::select! {
+            result = run => panic!("recovered listener exited: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), check_text_scrapes(addr)) => result.expect("recovered scrape did not finish"),
         }
     }
 }

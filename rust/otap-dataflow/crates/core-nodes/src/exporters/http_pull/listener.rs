@@ -1,10 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{SnapshotRoute, SnapshotSource, response};
+use super::{SnapshotHttpError, SnapshotRoute, SnapshotSource, response};
 use bytes::Bytes;
 use futures::{TryStream, TryStreamExt, stream};
-use http::{Method, Request, StatusCode};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use hyper::server::conn::http1;
@@ -27,6 +27,26 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
     /// Poll on the pipeline runtime; dropping this future closes the listener
     /// and all its connections and releases their snapshots. No tasks detach.
     pub async fn serve_loopback(
+        &self,
+        listener: TcpListener,
+        max_connections: NonZeroU16,
+        connection_timeout_ms: NonZeroU32,
+    ) -> io::Result<()> {
+        self.run_loopback(listener, max_connections, connection_timeout_ms)
+            .await
+    }
+}
+
+impl<S: SnapshotSource> ListenerRoutes for SnapshotRoute<S> {
+    fn dispatch<B>(&self, request: &Request<B>) -> Result<Response<Bytes>, SnapshotHttpError> {
+        self.respond(request)
+    }
+}
+
+pub(super) trait ListenerRoutes {
+    fn dispatch<B>(&self, request: &Request<B>) -> Result<Response<Bytes>, SnapshotHttpError>;
+
+    async fn run_loopback(
         &self,
         listener: TcpListener,
         max_connections: NonZeroU16,
@@ -99,7 +119,7 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
             let result = if request.method() == Method::GET && !request.body().is_end_stream() {
                 response(StatusCode::BAD_REQUEST, Bytes::new())
             } else {
-                self.respond(&request).unwrap_or_else(|error| {
+                self.dispatch(&request).unwrap_or_else(|error| {
                     otel_warn!("http_pull.snapshot_failed", error = %error);
                     error.response()
                 })

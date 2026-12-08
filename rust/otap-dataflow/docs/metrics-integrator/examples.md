@@ -78,12 +78,25 @@ python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).send
 ```
 
 Wait for `processor.metrics_integrator`'s `sealed.unix.nano` to reach the
-end of the packet's minute. Decode two GETs as shown below, using
-`url=http://127.0.0.1:9464/snapshot/metrics`. After durable admission both
-must show cumulative `requests{service="api"} = 7`. A GET at genesis returns
-`204`. Stop the engine, rerun it with the **original** environment, and read
-the same URL again without resending. The output epoch and count persist;
-an idle seal may have advanced the end timestamp.
+end of the packet's minute, then request both text representations:
+
+```sh
+url=http://127.0.0.1:9464/metrics
+curl -fsS "$url"
+curl -fsS -H 'Accept: application/openmetrics-text; version=1.0.0' "$url"
+```
+
+Both scrapes show `requests_total{service="api"} 7` followed by the sealed
+timestamp. Prometheus text uses milliseconds; OpenMetrics uses seconds and
+ends with `# EOF`. A GET at genesis returns `204`. The protobuf route at
+`/snapshot/metrics` includes the cumulative epoch start; decode it as below.
+Stop the engine, rerun it with the **original** environment, and repeat the
+GETs without resending. The epoch and count persist; an idle seal may have
+advanced the end timestamp.
+
+On the same port, `/snapshot/delta` returns the latest sealed minute alone.
+At the commit containing the packed packet it reports `7`; a later empty
+minute has no delta points. Reading either path leaves the other unchanged.
 
 For offline inspection only, stop the engine and run:
 
@@ -104,7 +117,7 @@ fixture; `seed-udp` below uses the socket peer and UTC clock. Both run on
 one Tokio thread with Unix directory locking and fsync. For continuous
 ingress, the [StatsD console pipeline](../../configs/statsd-console.yaml)
 runs the registered receiver without a store. The registered writer above
-uses the same fixed rule; the text codecs remain F1 work.
+uses the same fixed rule for its text and protobuf routes.
 
 From `rust/otap-dataflow` on Linux, choose a **new** state directory under
 an existing parent and a numeric incarnation. Reuse both on every `serve`:
