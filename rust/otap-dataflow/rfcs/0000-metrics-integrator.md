@@ -292,6 +292,21 @@ downstream consumers.  These attributes are computed by the integrator
 and propagated from integrator to integrator for successive stages of
 metrics aggregation.
 
+When two cumulative series claim the **same writer and output identity** over
+the same event time, prefer the series with the later `start_time`. Keep the
+older series up to that start and prune its remaining fragments. Warn with
+the writer, both starts, and the handoff time. A late packet from the older
+epoch cannot move the handoff. Distinct writers still contribute independently.
+
+![One window gets 3 requests from P before the handoff and 14 from Q after][handoff]
+
+[handoff]: images/counter-notation/03-overlap.svg
+
+The handoff can fall between old observations. In the example it falls at
+13 s: interpolate on P up to 13 s, then count changes from Q's own baseline.
+Never difference a value from P against a value from Q. A conflicting pair
+with identical starts has no younger member; report that ambiguity separately.
+
 The `__spatial` attribute is set to a string, could be host name or
 instance name. The spatial attribute setting should be unique within
 its output domain, among the set of inputs seen by downstream
@@ -448,6 +463,24 @@ crosses an output window boundary, linear interpolation allocates its change
 in proportion to the time spent on each side. For cumulative input, use the
 reading at the boundary if present; otherwise, interpolate between the
 immediately preceding and following observations in the same series epoch.
+
+For pull input, scheduling a scrape shortly before a boundary gives the
+target a chance to sample near it. The lead time is a scheduling choice,
+not a correction to point timestamps. Latency varies: a request started
+before the boundary can sample after it. Use sample time to place the
+point and receipt time to determine when it is available. If the target
+supplies no timestamp, use the receiver's timestamp convention; the exact
+sampling instant within the scrape is unknown.
+
+![Two early pulls bracket the boundary; only a counter is interpolated][pull]
+
+[pull]: images/counter-notation/05-pull-timing.svg
+
+At 20 s the last eligible gauge reading is the one at 9 s (age 11 s,
+assuming it is within lookback). The reading at 21 s belongs after the
+boundary. For the counter, once both readings arrive, they bracket 20 s
+and allow an estimate there. A reading closer to the boundary can reduce
+the need for estimation; a scheduled scrape is not a measurement.
 
 ![Counter readings and their cumulative and delta outputs][interpolation]
 

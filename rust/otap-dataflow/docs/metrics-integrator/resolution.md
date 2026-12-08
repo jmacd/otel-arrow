@@ -42,8 +42,14 @@ two writers reporting the same number still contribute independently.
 
 A new, nonoverlapping known start declares a reset: `907` then `2` from a
 new known zero contributes 2, not `2 - 907`. A new valued unknown-start
-marker opens an epoch without an increment. Reject overlapping claimed
-epochs. A decrease with an explicitly unchanged start in a monotonic Sum
+marker opens an epoch without an increment. For overlapping cumulative
+epochs of one contributor, warn with both starts and trim the older epoch at
+the younger start in event time. Split a straddling old edge using the
+[window policy](windows.md); compute the younger changes against their own
+baseline. A later receipt from the older epoch cannot restore its pruned
+tail. Repair affected open cells, subject to the existing seal policy.
+Equal-start contradictory observations have no younger epoch to prefer.
+A decrease with an explicitly unchanged start in a monotonic Sum
 is inconsistent, not a rollover. With missing starts a monotonic decrease
 establishes a new unknown baseline; a signed Sum decrease alone does not.
 Restarting the evaluator or the scraper is not a measurement reset.
