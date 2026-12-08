@@ -5,16 +5,17 @@ RFC PR: Pending
 Tracking Issue: Pending
 ---
 
-# RFC NNNN: Storage-backed placement for a self-hosted telemetry ingest queue
+# RFC 0000: Storage-backed placement for a cluster of metrics integrators
 
 ## Summary
 
-Let any ingest agent receive telemetry, use OTAP to forward it to a preferred
-writer, and use Delta Lake to publish immutable Parquet files for independent
-query workers. Agents exchange membership, load, and placement through shared
-storage. The placement algorithm runs in an agent; operators do not need to
-deploy a separate Assigner service. **Placement chooses where the next batch
-should go. A confirmed data commit determines what readers can see.**
+Run one StatefulSet of peers. Each peer can run a [metrics integrator], route
+its published OTAP points, write them locally or for another peer, and propose
+placement changes. Integrators determine what points mean; placement groups
+output into large Parquet files; Delta Lake publishes those files in shared
+storage for independent readers. Operators deploy neither an external Assigner
+nor a broker. The [implementation worklist] and [Parquet publication plan]
+describe proposed work, not shipped capabilities.
 
 ## Motivation
 
@@ -32,26 +33,32 @@ into an unordered collection, not a broker with ordered partition offsets.
 
 ## Guide-level explanation
 
-Consider agents A and B receiving telemetry for the same tenant. Both run a
-**router** (Dicer's Clerk role) and a **writer** (its Slicelet role). A
-logical shard is a stable grouping of telemetry, for example a tenant plus a
-fixed hash bucket; its identity does not include an agent or CPU core.
+An integrator is a **metric writer**. Its `__spatial` identifies the writer;
+`__temporal` distinguishes revisions of a point in the same event-time window.
+A **Parquet publisher** can store that output on its behalf. Sending the
+point to another pod preserves its resource, scope, descriptor, retained
+attributes, start/end timestamps, writer, revision, value and flags.
 
-1. A receives a batch for shard 17. Its cached placement map names B, so A
-   forwards the batch to B over OTAP. B would write locally if it had received
-   the batch directly.
-2. B stages the batch in local Quiver. The exporter writes Parquet files, and
-   its commit coordinator publishes the batch to Delta. Once that publication
-   is confirmed, B acknowledges A, and A can acknowledge the sender.
-3. Placement changes to prefer A. A starts collecting new batches locally.
-   B can finish publishing its backlog. Readers see the committed data from
-   both writers; no files or open WALs move as part of the rebalance.
-4. When query load rises, more query workers can read the same committed
-   snapshot. A query worker needs neither a writer assignment nor access to
-   either agent's disk.
+1. A's integrator produces a minute for shard 17. Its router (Dicer's Clerk)
+   looks up the preferred publisher for that shard and output window. A uses
+   the local path if selected, or sends the OTAP batch one hop to B.
+2. B's shard receiver (Slicelet role) accepts the batch for publication. Only
+   a confirmed Delta publication returns a remote receipt to A. This is the
+   integrator's **output** path: its original input may already have been
+   acknowledged at its own durable Quiver admission boundary.
+3. Peers agree to move publication from B to A after 12:05 on the minute
+   grid. The window `(12:04, 12:05]` uses the old period's destination;
+   `(12:05, 12:06]` uses the new one. A correction arriving at 12:08 for the
+   first window still goes to its old logical destination. A healthy peer can
+   write there even if B is gone. No accumulator, WAL, or file moves.
+4. Query workers read committed snapshots directly from shared storage.
+   Adding a reader or losing a publisher does not change the query result.
 
-A one-agent deployment follows the same path without the forwarding hop.
-Placement is transparent to OTLP senders.
+A one-agent deployment exercises the entire export contract without a network
+hop. It is the baseline against which to measure any benefit of placement.
+Adding peers lets independent integrator instances contribute to the same
+dataset. Distributing raw observations that need a shared writer baseline is
+a separate aggregation decision; this map places already evaluated output.
 
 ## Reference-level explanation
 
@@ -61,7 +68,7 @@ Placement is transparent to OTLP senders.
 | --- | --- | --- |
 | Pending bundles, WAL, local replay progress | Quiver on the writer's disk | The writer and its local recovery path |
 | Membership and load | Small control records in shared storage | Each agent publishes its endpoint, incarnation, readiness, and load, including an idle heartbeat |
-| Preferred writers | A versioned shard map in a Delta control table | An embedded publisher proposes updates; agents cache committed maps |
+| Preferred publishers | A versioned map with effective window boundaries in a control table | Peers propose conditional updates; routers cache committed maps |
 | Published telemetry | Immutable Parquet files referenced by committed Delta state | Query workers and downstream consumers |
 
 The publisher reads recent agent reports and the previous map. It keeps
@@ -77,22 +84,26 @@ agents propose successors, one wins and the other rereads before proposing
 again. Two blind Delta appends do not implement this check. The control-table
 implementation must demonstrate conflict detection for the same map revision.
 The map governs routing only, so a data commit needs no transaction spanning
-the control and telemetry tables.
+the control and telemetry tables. Use an integrator grid boundary, rather
+than arrival time, wall-clock time at the publisher, the cumulative epoch
+start, or `__temporal`, to select the period. Keep the logical destination
+derivable for the full late-revision and retry horizon.
 
 ### Routing and publication
 
-Ingress computes the shard within the authenticated tenant's namespace. A
-request spanning shards is divided into independently publishable batches,
-preserving OTAP parent/child relationships. Ingress acknowledges the request
-only after all its parts commit. Forwarding is at most one hop: a writer
-accepts a forwarded batch locally or returns a retryable failure, rather than
-forwarding it again. With no usable map, an authorized, healthy local writer
-can ingest directly. Normal capacity limits still apply.
+The router computes the logical destination from the authenticated tenant,
+shard and output period, independently of pod identity. Split a mixed batch
+by destination, preserving OTAP parent/child relationships. Complete its
+output receipt only after every part commits. A peer can publish to the
+resolved destination or return a retryable refusal; it never re-forwards.
+An absent or stale peer preference permits an authorized local write to that
+same destination. An unknown destination is a reason to retain and retry.
 
-The proposed [Delta Kernel Rust] integration has two responsibilities. A
-Parquet writer produces files and their metadata. A transaction writer
-publishes them and returns a commit receipt. These can live in a Delta
-exporter or be split between the existing Parquet writer and a coordinator.
+The proposed [Delta Kernel Rust] integration is an opt-in publication mode of
+`exporter:parquet`. Keep plain file export as the default. Reuse the OTAP
+Parquet layout and stage immutable files; a transaction writer publishes their
+metadata and returns a receipt. It accepts a logical destination and needs no
+knowledge of membership, placement policy or integrator internals.
 [RFC 0009] describes hosting a service across one node's per-core instances
 and explicitly considers an exporter transaction writer. That is a useful
 local boundary; cross-agent placement comes from shared storage, rather than
@@ -105,7 +116,15 @@ complete batch discoverable. A Delta commit is atomic **per table**. If the
 payload layout uses separate tables, the writer must first commit the payloads
 and then publish a manifest naming the required table versions; readers use
 that manifest as their visibility boundary. Closing files or observing a
-parent row alone is insufficient.
+parent row alone is insufficient. A manifest identifies the exact files or
+rows for its group, not every file visible in a payload table at that version.
+
+The integrator defines point identity and revision semantics. A retry of the
+same contribution has no second metric effect; a later revision can correct
+the original window. A publication ID answers whether *this export* committed.
+It is neither the point's identity nor a claim that blind Parquet appends
+enforce row uniqueness. Readers aggregating integrator output must preserve
+these distinctions.
 
 ### Acknowledgement and recovery
 
@@ -118,7 +137,7 @@ bundles until the remote publication receipt arrives.
 | Event | Required outcome |
 | --- | --- |
 | Writer restarts with its disk intact | Replay pending Quiver bundles, including shards now assigned elsewhere. |
-| Writer and disk are lost before publication | No remote-durable success was returned. The sender can retry at any agent. |
+| Publisher and disk are lost before publication | No remote receipt was returned. The output sender can replay retained points at another peer. |
 | Files are uploaded but publication fails | Readers see no partial batch. Retry publication or reclaim unreferenced files after a safe retention interval. |
 | Commit outcome or reply is lost | Resolve the publication by a stable ID recorded before the attempt. A fresh client retry can still duplicate telemetry; there is no end-to-end exactly-once promise. |
 | Remote storage is unavailable or slow | Limit pending bytes, open files, outstanding commits, and ingress waiters. Apply backpressure or return a retryable failure; never report a local write as a remote success. |
@@ -170,10 +189,14 @@ version. Quiver supplies local replay while publication is pending.
 ## Future possibilities
 
 Measured load could justify a more sophisticated placement algorithm without
-changing the ingest or query protocol. Durable consumer offsets, exclusive
-ordered writers, and serving queries over uncommitted local data would each
-add a different correctness contract and are outside this proposal.
+changing the ingest or query protocol. Manual or OpAMP-triggered moves would
+use the same conditional map change as automatic moves. Durable consumer
+offsets, exclusive ordered writers, and serving queries over uncommitted
+local data would each add a different correctness contract.
 
+[implementation worklist]: ../docs/delta-ingest-placement-worklist.md
+[Parquet publication plan]: ../docs/delta-ingest-placement/parquet-publication.md
+[metrics integrator]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
 [durable buffer]: ../crates/core-nodes/src/processors/durable_buffer_processor/README.md
 [Quiver]: ../crates/quiver/README.md
 [Parquet exporter]: ../crates/core-nodes/src/exporters/parquet_exporter/README.md
