@@ -153,6 +153,60 @@ fn owner_checkpoint_enforces_the_physical_limit() {
     assert!(fs::metadata(dir.join("head.tmp")).unwrap().len() <= size);
 }
 
+/// Scenario: A checkpoint object's name is replaced with an identical regular file while the owner still holds the original inode.
+/// Guarantees: Reads and retirement reject the substitution instead of serving or unlinking the replacement.
+#[test]
+fn checkpoint_object_retirement_requires_the_held_inode() {
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("store");
+    let owner = open(&root, true, DurabilityMode::SegmentOnly).unwrap();
+    let mut files = ReplayCheckpoint::open(owner, "metrics", NonZeroU64::MAX, true)
+        .unwrap()
+        .with_object_slots(std::num::NonZeroU8::MIN, NonZeroU64::new(32 << 10).unwrap())
+        .unwrap();
+    let slot = files.write_object(segment("range")).unwrap();
+    let path = root
+        .join("metrics_checkpoints")
+        .join(format!("object-{slot:02x}.qseg"));
+    let saved = parent.path().join("original");
+    fs::rename(&path, &saved).unwrap();
+    let _ = fs::copy(&saved, &path).unwrap();
+    assert!(files.read_object(slot).is_err());
+    assert!(files.retain_objects(&[]).is_err());
+    assert_eq!(fs::read(path).unwrap(), fs::read(saved).unwrap());
+}
+
+/// Scenario: A new companion segment exceeds its own byte limit while an earlier head remains published.
+/// Guarantees: The speculative slot cannot exceed its budget or become a head; reopening the validated head allows the partial slot to be retired.
+#[test]
+fn interrupted_checkpoint_object_is_bounded_and_reclaimable() {
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("store");
+    let owner = open(&root, true, DurabilityMode::SegmentOnly).unwrap();
+    let limit = NonZeroU64::new(8192).unwrap();
+    let open_files = |create| {
+        ReplayCheckpoint::open(owner.clone(), "metrics", NonZeroU64::MAX, create)
+            .unwrap()
+            .with_object_slots(std::num::NonZeroU8::MIN, limit)
+            .unwrap()
+    };
+    let mut files = open_files(true)
+        .publish(segment("old"), |_| Ok::<_, SegmentError>(()))
+        .unwrap();
+    let dir = root.join("metrics_checkpoints");
+    let head = fs::read(dir.join("head.qseg")).unwrap();
+    assert!(files.write_object(segment(&"x".repeat(16_384))).is_err());
+    let object = dir.join("object-00.qseg");
+    assert!(fs::metadata(&object).unwrap().len() <= limit.get());
+    assert_eq!(fs::read(dir.join("head.qseg")).unwrap(), head);
+    drop(files);
+    let files = open_files(false);
+    assert_eq!(files.read().unwrap().bundle_count(), 1);
+    let mut files = files.finish_recovery().unwrap();
+    files.retain_objects(&[]).unwrap();
+    assert!(!object.exists());
+}
+
 /// Scenario: The staging name changes after the owner validates its segment, with the checkpoint handle as the only remaining lock holder.
 /// Guarantees: The worker retains the raw writer lock during readback and cannot install an unverified replacement under the head name.
 #[test]

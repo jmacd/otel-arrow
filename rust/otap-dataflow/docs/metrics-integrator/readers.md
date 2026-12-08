@@ -37,6 +37,11 @@ the same nonzero lease limit. At the limit the call returns `ReadLimit`
 without queuing. Hold the lease through the response and drop it on
 completion, error or cancellation.
 
+For direct Arrow access, `lease.service_ranges()` iterates the selected
+cut's public batches in service order. A null delta means no observation
+in that minute; an observed zero is a valid zero. The batches own their
+buffers and need neither the writer lock nor a fresh filesystem lookup.
+
 An acquired lease still projects its original commit after history eviction
 or writer shutdown. While the next head is staged, new reads select the
 previous head. An unresolved publication fences new pins. Once the head is

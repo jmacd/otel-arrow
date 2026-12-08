@@ -4,7 +4,7 @@
 use super::{ReplayBookmark, SegmentError};
 use crate::segment::{OpenSegment, SegmentReader};
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU8, NonZeroU64};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -29,7 +29,12 @@ pub struct ReplayCheckpoint {
     files: AtomicHead,
     #[cfg(unix)]
     ready: bool,
+    #[cfg(unix)]
+    objects: Option<objects::Slots>,
 }
+
+#[cfg(unix)]
+mod objects;
 
 impl ReplayCheckpoint {
     pub(crate) fn open(
@@ -66,6 +71,7 @@ impl ReplayCheckpoint {
                 limit,
                 files,
                 ready: create,
+                objects: None,
             };
             this.verify_namespace()?;
             Ok(this)
@@ -105,12 +111,111 @@ impl ReplayCheckpoint {
         #[cfg(unix)]
         {
             self.verify_namespace()?;
+            if let Some(objects) = &self.objects {
+                objects.verify(&self.files.dir)?;
+            }
             self.files.finish_recovery()?;
             self.verify_namespace()?;
             Ok(Self {
                 ready: true,
                 ..self
             })
+        }
+    }
+
+    /// Pin a bounded arena of immutable companion segments in the same locked
+    /// directory. A slot absent at open is created exclusively. Existing
+    /// inodes (including interrupted writes) are never opened for writing.
+    pub fn with_object_slots(self, count: NonZeroU8, max_bytes: NonZeroU64) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = (count, max_bytes);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        #[cfg(unix)]
+        {
+            if self.objects.is_some() {
+                return Err(io::Error::other("checkpoint objects already configured"));
+            }
+            self.verify_namespace()?;
+            let objects = Some(objects::Slots::open(&self.files.dir, count, max_bytes)?);
+            self.verify_namespace()?;
+            Ok(Self { objects, ..self })
+        }
+    }
+
+    /// Read one held object through a fresh descriptor with an independent
+    /// offset. The returned bounded buffer does not keep the writer lock.
+    pub fn read_object(&self, slot: u8) -> Result<SegmentReader, SegmentError> {
+        #[cfg(not(unix))]
+        {
+            let _ = slot;
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+        #[cfg(unix)]
+        {
+            self.verify_namespace()?;
+            let reader = self
+                .objects
+                .as_ref()
+                .ok_or_else(|| io::Error::other("no checkpoint objects"))?
+                .read(&self.files.dir, slot)?;
+            self.verify_namespace()?;
+            Ok(reader)
+        }
+    }
+
+    /// Write a new immutable segment and sync its file and directory entry
+    /// before returning its slot. Only a later head publication makes it live.
+    pub fn write_object(&mut self, segment: OpenSegment) -> Result<u8, SegmentError> {
+        #[cfg(not(unix))]
+        {
+            let _ = segment;
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+        #[cfg(unix)]
+        {
+            if !self.ready {
+                return Err(io::Error::other("checkpoint is not ready").into());
+            }
+            self.verify_namespace()?;
+            self.files.verify_live()?;
+            self.ready = false;
+            let slot = self
+                .objects
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no checkpoint objects"))?
+                .write(&self.files.dir, segment)?;
+            self.verify_namespace()?;
+            self.ready = true;
+            Ok(slot)
+        }
+    }
+
+    /// Remove only pinned companion inodes outside the caller's validated
+    /// published history. Call after head sync, or after full recovery. Readers
+    /// must own any bytes they still need from otherwise unreferenced slots.
+    pub fn retain_objects(&mut self, live: &[u8]) -> io::Result<()> {
+        #[cfg(not(unix))]
+        {
+            let _ = live;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        #[cfg(unix)]
+        {
+            if !self.ready {
+                return Err(io::Error::other("checkpoint is not ready"));
+            }
+            self.verify_namespace()?;
+            self.files.verify_live()?;
+            self.ready = false;
+            self.objects
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no checkpoint objects"))?
+                .retain(&self.files.dir, live)?;
+            self.verify_namespace()?;
+            self.ready = true;
+            Ok(())
         }
     }
 
@@ -122,6 +227,22 @@ impl ReplayCheckpoint {
         self,
         segment: OpenSegment,
         validate: impl FnOnce(SegmentReader) -> Result<(), E>,
+    ) -> Result<Self, E>
+    where
+        E: From<SegmentError> + From<io::Error>,
+    {
+        self.publish_with_objects(segment, |reader, _| validate(reader))
+    }
+
+    /// Like [`Self::publish`], with read-only access to the companion segments
+    /// during staged head validation.
+    pub fn publish_with_objects<E>(
+        self,
+        segment: OpenSegment,
+        validate: impl FnOnce(
+            SegmentReader,
+            &dyn Fn(u8) -> Result<SegmentReader, SegmentError>,
+        ) -> Result<(), E>,
     ) -> Result<Self, E>
     where
         E: From<SegmentError> + From<io::Error>,
@@ -140,7 +261,13 @@ impl ReplayCheckpoint {
             }
             let diagnostic = Path::new("head.tmp");
             self.files.replace(
-                || self.verify_namespace(),
+                || {
+                    self.verify_namespace()?;
+                    if let Some(objects) = &self.objects {
+                        objects.verify(&self.files.dir)?;
+                    }
+                    Ok(())
+                },
                 |file| {
                     Ok(SegmentWriter::write_checkpoint(
                         file,
@@ -151,11 +278,10 @@ impl ReplayCheckpoint {
                 },
                 |file| {
                     file.rewind()?;
-                    validate(SegmentReader::read_file(
-                        file,
-                        diagnostic,
-                        self.limit.get(),
-                    )?)
+                    validate(
+                        SegmentReader::read_file(file, diagnostic, self.limit.get())?,
+                        &|slot| self.read_object(slot),
+                    )
                 },
             )?;
             Ok(self)

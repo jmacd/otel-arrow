@@ -119,26 +119,35 @@ For deltas 7 and 2, the second cumulative read returns 9 and the first still
 returns 7. A service absent this minute has no delta but keeps its cumulative
 value; an observed zero has a delta of zero. Reading never advances a cutoff.
 
-In this slice the two most recent commits, with their cutoff references and
-complete reader projections, fit in one checksummed Quiver segment. Older
-as-of requests report a history gap; a future sequence is not yet available.
+One checksummed head indexes the two most recent commits. For each cut it
+names sorted, immutable Quiver range files with up to 64 service rows each:
+`service`, nullable minute `delta`, and `cumulative`. Each reference records
+the slot, first and last key, row count and a digest over the typed contents.
+Identical ranges can be shared across cuts; inserting new services can shift
+range boundaries. Older as-of requests report a history gap; a future
+sequence is not yet available.
 The writer opens `metrics_checkpoints` relative to the journal's locked
-store. It creates `head.tmp` exclusively, streams at most 1 MiB, syncs
-that file, and reads back the same open file to verify the proposed cut.
+store. It creates new range files exclusively and syncs each file and its
+directory entry before staging the index. It creates `head.tmp` exclusively,
+streams at most 1 MiB, syncs it, then checks the proposed cut and every
+referenced range before replacing the head.
 It replaces `head.qseg` relative to the held directory and syncs the
 directory before exposing the new commit. The publishing worker retains
 the raw writer lock through that barrier even if its caller is cancelled.
 
 Creation publishes an explicit empty head. Resume requires the original
 layout and a singly linked regular head; staging is never a substitute.
-Only after validating the head and its raw dependencies does recovery
-remove the staging inode it found on open. A changed directory, head or
-staging name during publication requires recovery before further writes.
+Only after validating the head, its ranges and raw dependencies does
+recovery remove stale staging and unreferenced range inodes. An interrupted
+publication can leave speculative files; their existence never selects a
+cut. A missing, corrupt or substituted referenced range fails recovery.
+Older inline v1/v2 heads remain readable and upgrade on the next successful
+publication. Older binaries cannot reopen the new index.
 
 The latest head also records the first raw segment still needed (`K`).
 An early cell keeps its source segment. Otherwise, a cutoff partway through
 a segment keeps the segment for the following bundles; a cutoff at the end
-releases it. The older public snapshot remains readable from the head alone.
+releases it. The older public snapshot uses its indexed ranges, not raw input.
 Only after publishing does the writer advance the Quiver bookmark and reclaim
 eligible files. If the bookmark update fails, the new commit remains readable;
 resume before admitting more input. Restart verifies the head under the raw
@@ -150,7 +159,10 @@ next publication.
 Labels are limited to
 128 bytes, an input bundle to 65,536 table rows for evaluation, the pane to
 4,096 source cells, the epoch to 256 services, and the head to 1 MiB. Allow
-2 MiB outside the raw budget for the head and its replacement. Configurable
+2 MiB outside the raw budget for the head and its replacement, plus 384 KiB
+for up to twelve 32 KiB range slots (two retained cuts and a successor).
+Readers own verified in-memory Arrow buffers, so an outstanding read does
+not prevent recycling an unreferenced disk slot. Configurable
 history, cumulative input baselines and OTAP export remain separate increments.
 
 [minute-evaluator]: ../../crates/core-nodes/src/processors/metrics_integrator/checkpoint.rs

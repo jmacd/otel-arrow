@@ -204,6 +204,16 @@ staging file with the owner's callback, enforces the byte limit on both write
 and readback, and returns the publishing handle only after the atomic rename
 and directory sync. The handle keeps the raw store locked until dropped.
 
+A head can instead name immutable companion segments. Set the same
+`with_object_slots` count and per-file byte limit on create and resume.
+`write_object` returns a slot only after file and directory sync. Store the
+slot **and a content identity** in the head: a slot number alone can be
+reused. Use `publish_with_objects` to verify every reference during head
+readback. Only after publication, or after validating the whole recovered
+head and its raw dependencies, call `retain_objects` with the union of
+slots needed by all retained cuts. Readers holding the buffers returned by
+`read_object` do not need to keep an obsolete file or the writer lock.
+
 In `SegmentOnly` mode only successfully finalized segments are durable. In a
 bookmarked `Wal` store, `ingest` synchronizes one bundle and durably records
 its accepted byte end before returning success. If several bundles are ready,

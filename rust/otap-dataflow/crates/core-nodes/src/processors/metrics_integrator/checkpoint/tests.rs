@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 mod processor;
+mod service_ranges;
 
 const DIRECTORY: &str = "metrics_checkpoints";
 const HEAD: &str = "head.qseg";
@@ -1242,11 +1243,17 @@ async fn staging_is_not_a_published_cutoff() {
     ));
 }
 
-/// Scenario: A v1 first-minute head has no early-input reference and publication of its successor is interrupted before rename.
-/// Guarantees: The first result stays authoritative; a fresh resume recovers the early delta exactly once and publishes both snapshots together.
+/// Scenario: A v1 or v2 inline first-minute head has early input and publication of its range-backed successor is interrupted before rename.
+/// Guarantees: The inline head stays authoritative on failure; a retry migrates both cuts together and recovers the early delta exactly once after restart.
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn upgrade_first_minute_after_failed_successor() {
+    for profile in [LEGACY_PROFILE, PROFILE] {
+        upgrade_inline(profile).await;
+    }
+}
+
+async fn upgrade_inline(profile: &str) {
     let parent = tempfile::tempdir().unwrap();
     let config = config(parent.path());
     let dir = config.data_dir.join(DIRECTORY);
@@ -1265,22 +1272,26 @@ async fn upgrade_first_minute_after_failed_successor() {
         .unwrap();
     journal.engine.flush().await.unwrap();
     fs::create_dir(&dir).unwrap();
-    let header = format!(
-        r#"{{"incarnation":{INCARNATION},"epoch_start":{MINUTE},"commit":{{"First":{{"ordinal":2,"segment":0,"bundle":1}}}}}}"#
-    );
+    let commit = if profile == LEGACY_PROFILE {
+        r#"{"First":{"ordinal":2,"segment":0,"bundle":1}}"#
+    } else {
+        r#"{"Sealed":{"sequence":1,"cutoff":{"ordinal":2,"segment":0,"bundle":1},"replay_from":{"ordinal":1,"segment":0,"bundle":0},"late_points":0}}"#
+    };
+    let header =
+        format!(r#"{{"incarnation":{INCARNATION},"epoch_start":{MINUTE},"commit":{commit}}}"#);
     let fingerprint = *blake3::hash(header.as_bytes()).as_bytes();
-    let schema = Schema::new_with_metadata(
-        LEGACY_FIELDS.clone(),
-        HashMap::from([(LEGACY_PROFILE.into(), header)]),
-    );
-    let rows = RecordBatch::try_new(
-        Arc::new(schema),
-        vec![
-            Arc::new(StringArray::from(vec!["api", "db"])),
-            Arc::new(Int64Array::from(vec![7, 11])),
-        ],
-    )
-    .unwrap();
+    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(StringArray::from(vec!["api", "db"])),
+        Arc::new(Int64Array::from(vec![7, 11])),
+    ];
+    let fields = if profile == LEGACY_PROFILE {
+        LEGACY_FIELDS.clone()
+    } else {
+        columns.push(columns[1].clone());
+        FIELDS.clone()
+    };
+    let schema = Schema::new_with_metadata(fields, HashMap::from([(profile.into(), header)]));
+    let rows = RecordBatch::try_new(Arc::new(schema), columns).unwrap();
     let mut segment = OpenSegment::new();
     let _ = segment.append(&HeadBundle(rows, fingerprint)).unwrap();
     let _ = SegmentWriter::new(SegmentSeq::new(1), false)
@@ -1288,14 +1299,16 @@ async fn upgrade_first_minute_after_failed_successor() {
         .await
         .unwrap();
     drop(journal);
+    let inline = fs::read(dir.join(HEAD)).unwrap();
     let mut instance = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
         .await
         .unwrap();
     fs::create_dir(dir.join(STAGING)).unwrap();
     assert!(instance.evaluate_next().await.is_err());
     drop(instance);
+    assert_eq!(fs::read(dir.join(HEAD)).unwrap(), inline);
     fs::remove_dir(dir.join(STAGING)).unwrap();
-    let mut instance = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+    let mut instance = FirstCounter::resume(config.clone(), INCARNATION, CAP, MINUTE)
         .await
         .unwrap();
     assert_eq!(instance.checkpoint().unwrap().unwrap().sequence, 1);
@@ -1316,4 +1329,10 @@ async fn upgrade_first_minute_after_failed_successor() {
     );
     let first = instance.checkpoint_at(NonZeroU64::MIN).unwrap().unwrap();
     assert_eq!(first.by_service["api"], 7);
+    drop(instance);
+    let mut resumed = FirstCounter::resume(config, INCARNATION, CAP, MINUTE)
+        .await
+        .unwrap();
+    assert!(resumed.evaluate_next().await.unwrap().is_none());
+    assert_eq!(resumed.checkpoint().unwrap().unwrap().sequence, 2);
 }

@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The latest two local counter commits share one atomically replaced segment.
+//! One atomic head indexes immutable public ranges for the last two counter commits.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -25,8 +25,10 @@ use serde::{Deserialize, Serialize};
 use super::journal::{JournalLocation, RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
+mod ranges;
 mod reader;
 mod snapshot;
+use ranges::{Catalog, ReadObject, ServiceRange, Store};
 pub use reader::{CounterReadLease, CounterReader, CounterSourceConfig};
 pub use snapshot::{CounterCommit, CounterSnapshot};
 
@@ -75,7 +77,7 @@ pub struct CounterCheckpoint {
     pub by_service: BTreeMap<String, i64>,
     /// Points admitted behind the previous seal and excluded from both projections.
     pub late_points: u64,
-    cumulative: BTreeMap<String, i64>,
+    ranges: Vec<ServiceRange>,
     marker: BundleRef,
     replay_from: Option<SourceRef>,
     keep_from: u64,
@@ -112,19 +114,31 @@ impl CounterCheckpoint {
     /// Read either projection at this cut, without consuming any state.
     #[must_use]
     pub fn point(&self, service: &str, temporality: CounterTemporality) -> Option<CounterPoint> {
-        let (start, counts) = self.projection(temporality);
+        let i = self.ranges.partition_point(|r| r.last() < service);
+        let value = self.ranges.get(i)?.point(service, temporality)?;
         Some(CounterPoint {
-            start,
+            start: self.start(temporality),
             end: self.boundary,
-            value: *counts.get(service)?,
+            value,
         })
     }
 
-    fn projection(&self, temporality: CounterTemporality) -> (u64, &BTreeMap<String, i64>) {
+    fn start(&self, temporality: CounterTemporality) -> u64 {
         match temporality {
-            CounterTemporality::Delta => (self.boundary - MINUTE, &self.by_service),
-            CounterTemporality::Cumulative => (self.epoch_start, &self.cumulative),
+            CounterTemporality::Delta => self.boundary - MINUTE,
+            CounterTemporality::Cumulative => self.epoch_start,
         }
+    }
+
+    fn values(&self, t: CounterTemporality) -> impl Iterator<Item = (&str, i64)> {
+        self.ranges.iter().flat_map(move |r| r.values(t))
+    }
+
+    /// Ordered, immutable Arrow ranges: `service`, nullable minute `delta`,
+    /// and `cumulative`. An absent delta differs from an observed zero.
+    #[must_use]
+    pub fn service_ranges(&self) -> impl ExactSizeIterator<Item = &RecordBatch> {
+        self.ranges.iter().map(|r| &r.batch)
     }
 }
 
@@ -235,6 +249,8 @@ fn head_bundle(
     incarnation: u128,
     epoch_start: u64,
     result: Option<&CounterCheckpoint>,
+    store: &mut Store,
+    retained: &mut Catalog,
 ) -> Result<HeadBundle, JournalError> {
     let manifest = serde_json::to_string(&Manifest {
         incarnation,
@@ -247,24 +263,12 @@ fn head_bundle(
             keep_from: s.keep_from,
         }),
     })?;
-    let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
-    let schema =
-        Schema::new_with_metadata(FIELDS.clone(), HashMap::from([(PROFILE.into(), manifest)]));
-    let rows = result.into_iter().flat_map(|s| &s.cumulative);
-    let batch = RecordBatch::try_new(
-        Arc::new(schema),
-        vec![
-            Arc::new(StringArray::from_iter_values(
-                rows.clone().map(|(key, _)| key.as_str()),
-            )),
-            Arc::new(Int64Array::from_iter(rows.clone().map(|(key, _)| {
-                result.and_then(|s| s.by_service.get(key).copied())
-            }))),
-            Arc::new(Int64Array::from_iter_values(rows.map(|(_, n)| *n))),
-        ],
+    ranges::index_bundle(
+        manifest,
+        result.map_or(&[], |s| s.ranges.as_slice()),
+        store,
+        retained,
     )
-    .expect("same ordered rows supply both fixed columns");
-    Ok(HeadBundle(batch, fingerprint))
 }
 
 fn boundary(epoch: u64, sequence: u64) -> Result<u64, JournalError> {
@@ -292,7 +296,11 @@ fn cumulative_counts(
     previous: Option<&CounterCheckpoint>,
     delta: &BTreeMap<String, i64>,
 ) -> Result<BTreeMap<String, i64>, JournalError> {
-    let mut counts = previous.map(|s| s.cumulative.clone()).unwrap_or_default();
+    let mut counts: BTreeMap<_, _> = previous
+        .into_iter()
+        .flat_map(|s| s.values(CounterTemporality::Cumulative))
+        .map(|(key, n)| (key.to_owned(), n))
+        .collect();
     for (service, value) in delta {
         if let Some(total) = counts.get_mut(service) {
             *total = total
@@ -314,16 +322,28 @@ fn decode(
     batch: &RecordBatch,
     incarnation: u128,
     epoch: u64,
+    read: &ReadObject<'_>,
+    cache: &mut BTreeMap<u8, ServiceRange>,
 ) -> Result<Option<CounterCheckpoint>, JournalError> {
     let schema = batch.schema_ref();
     let legacy = schema.metadata().contains_key(LEGACY_PROFILE);
+    let indexed = schema.metadata().contains_key(ranges::INDEX);
     let fields = if legacy { &*LEGACY_FIELDS } else { &*FIELDS };
-    if schema.fields() != fields || batch.num_rows() > MAX_SERVICES {
+    if (indexed && schema.metadata().len() != 1)
+        || (!indexed && schema.fields() != fields)
+        || batch.num_rows() > MAX_SERVICES
+    {
         return Err(JournalError::Invalid("invalid checkpoint table shape"));
     }
     let header = schema
         .metadata()
-        .get(if legacy { LEGACY_PROFILE } else { PROFILE })
+        .get(if indexed {
+            ranges::INDEX
+        } else if legacy {
+            LEGACY_PROFILE
+        } else {
+            PROFILE
+        })
         .filter(|s| s.len() <= 512)
         .ok_or(JournalError::Invalid(
             "unknown checkpoint profile or oversized manifest",
@@ -335,7 +355,12 @@ fn decode(
         ));
     }
     let (sequence, cutoff, replay_from, late_points, keep_from) = match manifest.commit {
-        Commit::Genesis if batch.num_rows() == 0 => return Ok(None),
+        Commit::Genesis if batch.num_rows() == 0 => {
+            if indexed {
+                let _ = ranges::resolve(batch, read, cache)?;
+            }
+            return Ok(None);
+        }
         Commit::First(cutoff) if legacy => {
             // A v1 head left early cells in the pinned prefix without an index.
             let replay = (cutoff.ordinal != NonZeroU64::MIN).then_some(SourceRef {
@@ -370,6 +395,41 @@ fn decode(
     {
         return Err(JournalError::Invalid("invalid checkpoint input references"));
     }
+    let ranges = if indexed {
+        ranges::resolve(batch, read, cache)?
+    } else {
+        legacy_ranges(batch, legacy)?
+    };
+    let mut by_service = BTreeMap::new();
+    for r in &ranges {
+        for (key, n) in r.values(CounterTemporality::Delta) {
+            let _ = by_service.insert(key.to_owned(), n);
+        }
+        if sequence == 1
+            && !r
+                .values(CounterTemporality::Cumulative)
+                .eq(r.values(CounterTemporality::Delta))
+        {
+            return Err(JournalError::Invalid("inconsistent first minute totals"));
+        }
+    }
+    let snapshot = CounterCheckpoint {
+        sequence,
+        processed_through: InputOrdinal(cutoff.ordinal),
+        epoch_start: epoch,
+        boundary: end,
+        by_service,
+        ranges,
+        marker: cutoff.location(),
+        replay_from,
+        late_points,
+        keep_from,
+    };
+    let _ = snapshot.recovery_start()?;
+    Ok(Some(snapshot))
+}
+
+fn legacy_ranges(batch: &RecordBatch, legacy: bool) -> Result<Vec<ServiceRange>, JournalError> {
     let keys = batch.column(0).as_string::<i32>();
     let deltas = batch.column(1).as_primitive::<Int64Type>();
     let totals = if legacy {
@@ -392,7 +452,7 @@ fn decode(
             return Err(JournalError::Invalid("invalid service count in checkpoint"));
         }
         let delta = deltas.is_valid(row).then(|| deltas.value(row));
-        if delta.is_some_and(|v| v < 0 || v > total) || (sequence == 1 && delta != Some(total)) {
+        if delta.is_some_and(|v| v < 0 || v > total) {
             return Err(JournalError::Invalid(
                 "inconsistent delta and cumulative count",
             ));
@@ -401,27 +461,20 @@ fn decode(
             let _ = by_service.insert(key.to_owned(), value);
         }
     }
-    let snapshot = CounterCheckpoint {
-        sequence,
-        processed_through: InputOrdinal(cutoff.ordinal),
-        epoch_start: epoch,
-        boundary: end,
-        by_service,
-        cumulative,
-        marker: cutoff.location(),
-        replay_from,
-        late_points,
-        keep_from,
-    };
-    let _ = snapshot.recovery_start()?;
-    Ok(Some(snapshot))
+    ranges::build(&cumulative, &by_service, &[])
 }
 
-fn load(reader: SegmentReader, incarnation: u128, epoch: u64) -> Result<History, JournalError> {
+fn load(
+    reader: SegmentReader,
+    incarnation: u128,
+    epoch: u64,
+    read: &ReadObject<'_>,
+) -> Result<(History, Catalog), JournalError> {
     if !(1..=RETAINED).contains(&reader.bundle_count()) {
         return Err(JournalError::Invalid("invalid retained checkpoint count"));
     }
     let mut history: History = Vec::with_capacity(reader.bundle_count());
+    let mut cache = BTreeMap::new();
     for entry in reader.manifest() {
         let record = reader.read_bundle(entry)?;
         let batch = record
@@ -430,9 +483,9 @@ fn load(reader: SegmentReader, incarnation: u128, epoch: u64) -> Result<History,
             .ok_or(JournalError::Invalid(
                 "expected one result table per commit",
             ))?;
-        let Some(s) = decode(batch, incarnation, epoch)? else {
+        let Some(s) = decode(batch, incarnation, epoch, read, &mut cache)? else {
             if reader.bundle_count() == 1 {
-                return Ok(history);
+                return Ok((history, Catalog::new()));
             }
             return Err(JournalError::Invalid("genesis mixed with sealed commits"));
         };
@@ -441,7 +494,10 @@ fn load(reader: SegmentReader, incarnation: u128, epoch: u64) -> Result<History,
                 || prev.marker >= s.marker
                 || prev.processed_through >= s.processed_through
                 || prev.keep_from > s.keep_from
-                || cumulative_counts(Some(prev), &s.by_service)? != s.cumulative)
+                || !cumulative_counts(Some(prev), &s.by_service)?
+                    .iter()
+                    .map(|(k, n)| (k.as_str(), *n))
+                    .eq(s.values(CounterTemporality::Cumulative)))
         {
             return Err(JournalError::Invalid("discontinuous checkpoint history"));
         }
@@ -450,30 +506,44 @@ fn load(reader: SegmentReader, incarnation: u128, epoch: u64) -> Result<History,
     if history.len() == 1 && history[0].sequence != 1 {
         return Err(JournalError::Invalid("missing checkpoint predecessor"));
     }
-    Ok(history)
+    Ok((history, ranges::catalog(cache)?))
 }
 
 fn publish(
-    files: ReplayCheckpoint,
+    mut store: Store,
     incarnation: u128,
     epoch: u64,
     history: History,
-) -> Result<(ReplayCheckpoint, History), JournalError> {
+) -> Result<(Store, History), JournalError> {
     let mut segment = OpenSegment::new();
+    let mut live = Catalog::new();
     if history.is_empty() {
-        let _ = segment.append(&head_bundle(incarnation, epoch, None)?)?;
+        let _ = segment.append(&head_bundle(
+            incarnation,
+            epoch,
+            None,
+            &mut store,
+            &mut live,
+        )?)?;
     } else {
         for snapshot in &history {
-            let _ = segment.append(&head_bundle(incarnation, epoch, Some(snapshot))?)?;
+            let _ = segment.append(&head_bundle(
+                incarnation,
+                epoch,
+                Some(snapshot),
+                &mut store,
+                &mut live,
+            )?)?;
         }
     }
-    let files = files.publish(segment, |reader| {
-        if load(reader, incarnation, epoch)? != history {
+    let files = store.files.publish_with_objects(segment, |reader, read| {
+        let (actual, slots) = load(reader, incarnation, epoch, read)?;
+        if actual != history || slots != live {
             return Err(JournalError::Invalid("checkpoint readback mismatch"));
         }
         Ok(())
     })?;
-    Ok((files, history))
+    Ok((Store { files, live }, history))
 }
 
 /// Embedded, single-writer fixed counter, retaining the current and preceding minute commits.
@@ -489,7 +559,7 @@ pub struct FirstCounter {
 enum Phase {
     // The blocking publisher takes this handle, including the raw writer lock,
     // and returns it only after directory sync. Cancellation leaves no writer.
-    Ready(ReplayCheckpoint),
+    Ready(Store),
     Publishing,
     Reconciling,
 }
@@ -544,8 +614,17 @@ impl FirstCounter {
         let journal = InputJournal::create_at(location, incarnation, raw_capacity).await?;
         let engine = Arc::clone(&journal.engine);
         let (checkpoint_files, head) = tokio::task::spawn_blocking(move || {
-            let files = engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
-            publish(files, incarnation, epoch, Vec::new())
+            let files =
+                Store::arena(engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?)?;
+            publish(
+                Store {
+                    files,
+                    live: Catalog::new(),
+                },
+                incarnation,
+                epoch,
+                Vec::new(),
+            )
         })
         .await??;
         Ok(Self {
@@ -606,8 +685,11 @@ impl FirstCounter {
             raw_capacity,
             move |recovery| {
                 let end = recovery.segments().end;
-                let files = recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
-                let head = load(files.read()?, incarnation, epoch)?;
+                let files =
+                    Store::arena(recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?)?;
+                let (head, live) = load(files.read()?, incarnation, epoch, &|slot| {
+                    files.read_object(slot)
+                })?;
                 let start = if let Some(s) = head.last() {
                     if s.marker.segment_seq >= end {
                         return Err(JournalError::Invalid(
@@ -618,7 +700,7 @@ impl FirstCounter {
                 } else {
                     RecoveryStart::GENESIS
                 };
-                Ok((start, (files, head)))
+                Ok((start, (Store { files, live }, head)))
             },
         )
         .await?;
@@ -670,7 +752,11 @@ impl FirstCounter {
                 }
             }
             // Only after validating the published head and its dependencies.
-            Ok((files.finish_recovery()?, head))
+            let store = Store {
+                files: files.files.finish_recovery()?,
+                live: files.live,
+            };
+            Ok((store.prune()?, head))
         })
         .await??;
         if let Some(s) = head.last() {
@@ -706,7 +792,7 @@ impl FirstCounter {
         let _ = self.checkpoint()?;
         if matches!(self.phase, Phase::Reconciling) {
             return Err(JournalError::Invalid(
-                "published checkpoint needs raw retention recovery; resume the instance",
+                "published checkpoint needs retention recovery; resume the instance",
             ));
         }
         Ok(())
@@ -808,6 +894,12 @@ impl FirstCounter {
         self.head = head;
         notify.confirm(&self.head);
         self.phase = Phase::Reconciling;
+        let sequence = self.head.last().expect("published a cutoff").sequence;
+        let files = tokio::task::spawn_blocking(move || files.prune())
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+            .map_err(|source| JournalError::PublishedRangeRetention { sequence, source })?;
         Self::release_prefix(&self.journal, self.head.last().expect("published a cutoff")).await?;
         self.phase = Phase::Ready(files);
         self.checkpoint()
@@ -936,7 +1028,11 @@ impl FirstCounter {
                     processed_through: ordinal,
                     epoch_start: epoch,
                     boundary: end,
-                    cumulative: cumulative_counts(previous, &pane.totals)?,
+                    ranges: ranges::build(
+                        &cumulative_counts(previous, &pane.totals)?,
+                        &pane.totals,
+                        previous.map_or(&[], |s| s.ranges.as_slice()),
+                    )?,
                     by_service: pane.totals,
                     late_points: pane.late_points,
                     marker,

@@ -120,6 +120,15 @@ pub enum JournalError {
         #[source]
         source: otel_arrow_dfe_quiver::QuiverError,
     },
+    /// The head is durable, but retirement of unreferenced range files failed.
+    #[error("commit {sequence} is published; resume to reconcile its service ranges: {source}")]
+    PublishedRangeRetention {
+        /// Already published commit sequence.
+        sequence: u64,
+        /// Failure after the head's durability barrier.
+        #[source]
+        source: std::io::Error,
+    },
     /// The caller's snapshot token belongs to a different store incarnation.
     #[error(
         "counter snapshot belongs to incarnation {requested}, not the open incarnation {current}"

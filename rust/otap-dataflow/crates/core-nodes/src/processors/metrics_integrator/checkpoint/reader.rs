@@ -140,6 +140,13 @@ impl CounterReadLease {
         self.commit
     }
 
+    /// Scan this cut's sorted public service rows without opening the writer
+    /// or looking up the current head. Cloned batches own their Arrow buffers.
+    #[must_use]
+    pub fn service_ranges(&self) -> impl ExactSizeIterator<Item = &arrow::array::RecordBatch> {
+        self.checkpoint.service_ranges()
+    }
+
     /// Project the selected commit without consulting the writer or catalog.
     pub fn snapshot(
         &self,
@@ -332,7 +339,7 @@ mod tests {
             epoch_start: minute,
             boundary: 2 * minute,
             by_service: Default::default(),
-            cumulative: Default::default(),
+            ranges: Default::default(),
             late_points: 0,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(0)),
             replay_from: None,

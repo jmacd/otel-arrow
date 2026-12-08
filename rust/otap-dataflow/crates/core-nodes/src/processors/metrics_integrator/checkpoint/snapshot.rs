@@ -115,9 +115,10 @@ impl CounterSnapshot {
 
 impl CounterCheckpoint {
     fn project_metrics(&self, temporality: CounterTemporality) -> Result<Metrics, JournalError> {
-        let (start, counts) = self.projection(temporality);
+        let start = self.start(temporality);
+        let mut counts = self.values(temporality).peekable();
         let mut metrics = Metrics::default();
-        if counts.is_empty() {
+        if counts.peek().is_none() {
             return Ok(metrics);
         }
 
@@ -140,13 +141,13 @@ impl CounterCheckpoint {
         let mut attrs =
             StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&["service"]);
         let [service_key] = KnownKey::slots();
-        for (index, (service, value)) in counts.iter().enumerate() {
+        for (index, (service, value)) in counts.enumerate() {
             let id = u32::try_from(index).expect("fixed counter limits the number of services");
             points.append_id(id);
             points.append_parent_id(0);
             points.append_start_time_unix_nano(Some(start as i64));
             points.append_time_unix_nano(self.boundary as i64);
-            points.append_int_value(Some(*value));
+            points.append_int_value(Some(value));
             points.append_double_value(None);
             points.append_flags(0);
             attrs.append_parent_id(&id);
@@ -186,13 +187,19 @@ mod tests {
     fn projects_only_public_sealed_points() {
         let minute = super::super::MINUTE;
         let large = (1_i64 << 53) + 1;
+        let deltas = BTreeMap::from([("api".into(), 0)]);
         let head = CounterCheckpoint {
             sequence: 2,
             processed_through: InputOrdinal::FIRST.next().unwrap(),
             epoch_start: minute,
             boundary: 3 * minute,
-            by_service: BTreeMap::from([("api".into(), 0)]),
-            cumulative: BTreeMap::from([("api".into(), 7), ("db".into(), large)]),
+            ranges: super::super::ranges::build(
+                &BTreeMap::from([("api".into(), 7), ("db".into(), large)]),
+                &deltas,
+                &[],
+            )
+            .unwrap(),
+            by_service: deltas,
             late_points: 3,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(1)),
             replay_from: None,
