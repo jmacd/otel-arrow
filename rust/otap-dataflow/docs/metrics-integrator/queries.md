@@ -3,11 +3,9 @@
 [Worklist](../metrics-integrator-worklist.md) (E6, E6a-E6d) | [Query RFC][rfc] |
 [Accumulator contracts](accumulators.md)
 
-Start with the fixed-rule counter in the [local example](examples.md).
-The first real query is a proposed native OPL `aggregate` over that same
-input, not a second recording engine. Do not make PromQL import, KQL bins,
-a query server or a DataFusion scan prerequisites for the first demo. These
-are design targets, not syntax accepted by today's transform processor.
+The [local example](examples.md) accepts one native OPL `aggregate` as an
+alternative spelling of its fixed counter. Both select the same durable
+recorder. PromQL import, KQL bins and DataFusion scans remain design targets.
 
 ## First query: count requests, not datagrams
 
@@ -22,16 +20,24 @@ In the [DogStatsD v1.1 fixture](fixtures.md#edge-count),
 [receiver](statsd.md) emits an aligned OTAP delta Sum cell per sender,
 series and type; the rule binds a compatible minute grid. `point` refers
 to the count's data point, not the resource. With a nonnegative integer
-count descriptor, the proposed `explain` for both OPL and fixed rules is:
+count descriptor, both declarations lower to this plan:
 
 ```text
 Select    requests: monotonic Sum
-Resolve   changes per contributor, before dropping sender
+Resolve   one aligned 10s delta cell per sender, service and start
 Window    (start,end], period=range=1m, UTC origin=Unix epoch
 Aggregate sum by point.service; partial=checked integer sum
 Emit      requests: monotonic Sum, inherited unit
-Fixed     select=requests, retain=[point.service], period=1m, aggregate=sum
 ```
+
+Set `opl_query` on `processor:metrics_integrator`, or omit it for the fixed
+rule. The `metrics_integrator.rule.ready` startup event identifies the bound
+plan (`RequestsByService`), metric, point key and period in nanoseconds.
+`60s` and `1m` bind identically. Other selectors, periods, grouping keys or
+stages fail configuration before the store opens. The input contract stays
+the same: `statsd` scope, unit `1`, nonnegative integer monotonic delta Sum
+and aligned ten-second cells. Switching spellings preserves the checkpoint
+and epoch; reader temporality is independent of the query.
 
 At the commit sealing that minute the `service=api` cell contains 7, not 2
 packed values or 1 packet. Two separate `|c` lines contributing 3 and 4 in
@@ -69,13 +75,12 @@ source span. At input bind, exclude and count incompatible descriptors,
 units or label collisions with a rate-limited diagnostic. Warn if nothing
 binds by the first sealed window.
 
-OPL's [existing grammar][grammar] has metric sources and per-batch `where`,
-`set`, `rename`, `scale_metric` and `apply`, but no terminal `aggregate`.
-Propose `aggregate every <period> by <keys> [using <fn>]`; without `using`,
-choose the bound metric kind's natural aggregation. Reuse typed, deterministic
-columnar expressions and the [OTAP parent/child joins][join] where valid.
-Those joins neither retain writer history nor schedule boundaries. Reject
-routing, side effects, mismatched periods and unsupported transforms.
+OPL's [grammar][grammar] has a separate entry point for the terminal
+recording aggregate. Per-batch `where`, `set`, `rename`, `scale_metric` and
+`apply` retain their existing transform semantics. Multiple grouping keys,
+`using <fn>` and additional expressions are future extensions. Reuse
+typed columnar expressions and [OTAP parent/child joins][join] where valid;
+those joins neither retain writer history nor schedule boundaries.
 
 ## Gated: Prometheus rule syntax, OTel interval semantics
 

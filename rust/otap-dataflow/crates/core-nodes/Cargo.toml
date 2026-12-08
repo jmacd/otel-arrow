@@ -133,7 +133,7 @@ syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef"]
 
 # Processors.
 durable-buffer = ["dep:otel-arrow-dfe-quiver"]
-metrics-integrator = ["durable-buffer"]
+metrics-integrator = ["durable-buffer", "dep:otel-arrow-dfe-query-engine-languages"]
 partition = [
     "dep:otel-arrow-dfe-query-engine",
     "dep:otel-arrow-dfe-query-engine-languages",

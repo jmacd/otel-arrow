@@ -17,6 +17,7 @@ mod assignment;
 mod expression;
 mod operator;
 mod pipeline;
+pub mod recording;
 mod temporal;
 
 #[allow(missing_docs)]

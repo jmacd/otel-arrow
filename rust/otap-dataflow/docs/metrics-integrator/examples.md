@@ -43,12 +43,10 @@ an unbroken epoch; a temperature Gauge ends at `4`. Supply explicitly typed
 input, not an inferred interpretation of `|g`. This comparison does not gate
 the first counter demo on general gauge aggregation or a StatsD exporter.
 
-Try **one equivalent OPL recording rule early**, once the fixed rule works.
-Select `requests` from `sums` and `aggregate every 1m` by the point's
-`service` attribute. Bind the same descriptor and envelope, inspect the
-[lowered plan](queries.md), then run edge-count with the same accepted input
-and seal. Require the same output series, value and restart behavior; this
-is not a requirement for broader OPL, KQL or PromQL support.
+The configuration below uses the [OPL rule](queries.md) for `requests` by
+point `service`. To compare with the fixed rule, omit `opl_query`; all
+other settings stay the same. You can also switch spellings at restart
+and read the original seven without sending another packet.
 
 ### Run the registered writer
 
@@ -117,7 +115,7 @@ fixture; `seed-udp` below uses the socket peer and UTC clock. Both run on
 one Tokio thread with Unix directory locking and fsync. For continuous
 ingress, the [StatsD console pipeline](../../configs/statsd-console.yaml)
 runs the registered receiver without a store. The registered writer above
-uses the same fixed rule for its text and protobuf routes.
+uses the same counter plan for its text and protobuf routes.
 
 From `rust/otap-dataflow` on Linux, choose a **new** state directory under
 an existing parent and a numeric incarnation. Reuse both on every `serve`:

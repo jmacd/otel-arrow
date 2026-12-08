@@ -25,6 +25,18 @@ receiver to the processor and leave the processor without outgoing edges.
 | `lateness` | Duration after each minute boundary before the writer may seal it. |
 | `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
 | `max_snapshot_leases` | Optional limit from 1 to 65535 on concurrently pinned snapshots across all live routes. Omit to keep the reader private. |
+| `opl_query` | Optional OPL spelling of the fixed rule. The complete query must fit in 4096 bytes. |
+
+```yaml
+opl_query: |
+  sums
+  | where name == "requests"
+  | aggregate every 1m by point.attributes["service"]
+```
+
+Omitting `opl_query` selects the identical plan. Either spelling can resume
+the other's checkpoint. A different metric, period or grouping key fails
+configuration; see the [supported recording rule][rule].
 
 Set `engine.state_dir` to a trusted absolute directory. Provision the named
 instance once and use the same root, name, incarnation and epoch on restart.
@@ -39,7 +51,8 @@ without opening the store. Setting the limit alone opens no listening socket.
 ## Examples
 
 The [one-core configuration][config] receives packed DogStatsD counters on
-loopback UDP and serves committed counts at `127.0.0.1:9464/snapshot/metrics`.
+loopback UDP and serves committed counts at `/metrics` (Prometheus or
+OpenMetrics) and `/snapshot/metrics` (cumulative OTLP) on `127.0.0.1:9464`.
 See the [walkthrough][run] to provision, scrape and restart the writer.
 
 ## Telemetry
@@ -61,5 +74,6 @@ delivery guarantee.
 - [Snapshot reader semantics](../../../../../docs/metrics-integrator/readers.md)
 
 [config]: ../../../../../configs/statsd-integrator.yaml
+[rule]: ../../../../../docs/metrics-integrator/queries.md
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

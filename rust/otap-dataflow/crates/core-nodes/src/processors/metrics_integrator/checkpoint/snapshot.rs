@@ -16,6 +16,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
     arrow::v1::ArrowPayloadType, metrics::v1::AggregationTemporality,
 };
 
+use super::super::counter_pane::{GROUP_KEY, METRIC};
 use super::{CounterCheckpoint, CounterTemporality, FirstCounter, History, JournalError};
 
 /// As-of token for the embedded counter at a particular instance.
@@ -127,7 +128,7 @@ impl CounterCheckpoint {
         root.scope.append_id(Some(0));
         root.scope.append_name(Some(b"metrics_integrator"));
         root.append_id(0);
-        root.append_name(b"requests");
+        root.append_name(METRIC.as_bytes());
         root.append_unit(b"1");
         root.append_metric_type(MetricType::Sum as u8);
         let aggregation = match temporality {
@@ -139,7 +140,7 @@ impl CounterCheckpoint {
 
         let mut points = NumberDataPointsRecordBatchBuilder::new();
         let mut attrs =
-            StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&["service"]);
+            StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&[GROUP_KEY]);
         let [service_key] = KnownKey::slots();
         for (index, (service, value)) in counts.enumerate() {
             let id = u32::try_from(index).expect("fixed counter limits the number of services");

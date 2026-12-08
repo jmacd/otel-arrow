@@ -51,6 +51,10 @@ groups:
               raw_capacity_bytes: 268435456
               lateness: 2s
               max_snapshot_leases: 4
+              opl_query: |
+                sums
+                | where name == "requests"
+                | aggregate every 1m by point.attributes["service"]
         connections:
           - from: counters
             to: record

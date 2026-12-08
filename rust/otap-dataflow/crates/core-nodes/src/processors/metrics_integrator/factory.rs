@@ -1,8 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::counter_pane::{GROUP_KEY, METRIC, MINUTE, check_epoch};
 use super::processor::{CounterProcessor, REQUIREMENTS, with_clock};
-use super::{FirstCounter, JournalError, counter_pane::check_epoch, journal::check_instance};
+use super::{FirstCounter, JournalError, journal::check_instance};
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{error::Error as ConfigError, validation::deserialize_typed_config};
@@ -19,6 +20,7 @@ use otel_arrow_dfe_engine::runtime_services::{
 use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_engine::wiring_contract::WiringContract;
 use otel_arrow_dfe_otap::{OTAP_PROCESSOR_FACTORIES, pdata::OtapPdata};
+use otel_arrow_dfe_query_engine_languages::opl::parser::recording::RecordingSum;
 use otel_arrow_dfe_quiver::{DiskBudget, QuiverConfig, RetentionPolicy};
 use otel_arrow_dfe_telemetry::{instrument::Gauge, metrics::MetricSet};
 use otel_arrow_dfe_telemetry_macros::metric_set;
@@ -46,6 +48,41 @@ struct Config {
     #[serde(default = "default_timeout")]
     startup_timeout_ms: NonZeroU32,
     max_snapshot_leases: Option<NonZeroU16>,
+    #[serde(
+        default,
+        rename = "opl_query",
+        deserialize_with = "bind_recording_query"
+    )]
+    rule: RulePlan,
+}
+
+// Only this plan can resume the existing fixed-counter checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RulePlan {
+    #[default]
+    RequestsByService,
+}
+
+fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<RulePlan, D::Error> {
+    let query = String::deserialize(d)?;
+    let plan = RecordingSum::parse(&query).map_err(D::Error::custom)?;
+    let unsupported = if plan.metric.value != METRIC {
+        Some((plan.metric.span, "expected the requests sum"))
+    } else if plan.period.value != Duration::from_nanos(MINUTE) {
+        Some((plan.period.span, "expected a one-minute tumbling window"))
+    } else if plan.point_attribute.value != GROUP_KEY {
+        Some((
+            plan.point_attribute.span,
+            "expected the service point attribute",
+        ))
+    } else {
+        None
+    };
+    if let Some((span, message)) = unsupported {
+        let (line, col) = span.start_pos().line_col();
+        return Err(D::Error::custom(format!("at {line}:{col}: {message}")));
+    }
+    Ok(RulePlan::RequestsByService)
 }
 
 fn incarnation<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
@@ -173,15 +210,17 @@ impl Processor<OtapPdata> for Registered {
                     ),
                     source_detail: format_error_sources(&e),
                 };
-                let counter = FirstCounter::resume_in(
-                    root,
-                    &config.instance,
-                    config.incarnation,
-                    config.raw_capacity_bytes,
-                    config.epoch_start_unix_nano,
-                )
-                .await
-                .map_err(failed)?;
+                let counter = match config.rule {
+                    RulePlan::RequestsByService => FirstCounter::resume_in(
+                        root,
+                        &config.instance,
+                        config.incarnation,
+                        config.raw_capacity_bytes,
+                        config.epoch_start_unix_nano,
+                    )
+                    .await
+                    .map_err(failed)?,
+                };
                 let mut processor = with_clock(
                     counter,
                     config.lateness,
@@ -202,6 +241,14 @@ impl Processor<OtapPdata> for Registered {
                             })?,
                     );
                 }
+                otel_info!(
+                    "metrics_integrator.rule.ready",
+                    instance = %config.instance,
+                    plan = ?config.rule,
+                    metric = METRIC,
+                    group_by_point_attribute = GROUP_KEY,
+                    period_ns = MINUTE
+                );
                 self.state = State::Running(Box::new(processor));
                 Ok(())
             }),
@@ -254,9 +301,47 @@ impl Processor<OtapPdata> for Registered {
 
 #[cfg(test)]
 mod tests {
-    use super::super::counter_pane::MINUTE;
     use super::*;
     use serde_json::{Value, json};
+
+    fn example_pipeline() -> Value {
+        let doc: Value = serde_yaml::from_str(include_str!(
+            "../../../../../configs/statsd-integrator.yaml"
+        ))
+        .unwrap();
+        doc["groups"]["default"]["pipelines"]["main"].clone()
+    }
+
+    fn example_query() -> String {
+        example_pipeline()["nodes"]["record"]["config"]["opl_query"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "http-pull"))]
+    fn check_scrapes(services: &PipelineRuntimeServices) {
+        use super::super::CounterSourceConfig;
+        use crate::exporters::http_pull::SnapshotRouteConfig;
+        let pipeline = example_pipeline();
+        let routes = pipeline["extensions"]["snapshot"]["config"]["routes"]
+            .as_array()
+            .unwrap();
+        let cfg = routes.iter().find(|r| r["path"] == "/metrics").unwrap();
+        let route = serde_json::from_value::<SnapshotRouteConfig<CounterSourceConfig>>(cfg.clone())
+            .unwrap()
+            .bind_pipeline(services)
+            .unwrap();
+        let get = http::Request::get("/metrics").body(()).unwrap();
+        for _ in 0..2 {
+            let reply = route.respond(&get).unwrap();
+            assert_eq!(reply.status(), http::StatusCode::OK);
+            assert_eq!(
+                reply.body().as_ref(),
+                b"# TYPE requests_total counter\nrequests_total{service=\"api\"} 7 120000\n"
+            );
+        }
+    }
 
     fn declaration() -> Value {
         json!({"instance": "edge", "incarnation": u128::MAX.to_string(),
@@ -286,11 +371,56 @@ mod tests {
         }
     }
 
-    /// Scenario: The factory recovers a packed counter and pending cutoff; a route reads alongside the writer and rebinds after restart.
-    /// Guarantees: Missing, locked or damaged state exports no reader. Successful recovery exposes the same sealed seven without opening a second writer or retargeting the old route.
+    /// Scenario: The sample OPL rule or an alternate spelling is configured in place of the fixed rule; other selectors, grids and operators are requested.
+    /// Guarantees: Only equivalent plans bind. An unsupported operand points back to its source, and no trailing operator or unsupported syntax is ignored.
+    #[test]
+    fn binds_only_the_supported_recording_plan() {
+        let fixed = Config::parse(&declaration()).unwrap();
+        let parse = |q: &str| {
+            let mut cfg = declaration();
+            cfg["opl_query"] = json!(q);
+            Config::parse(&cfg).map(|c| c.rule)
+        };
+        let query = example_query();
+        assert_eq!(parse(&query).unwrap(), fixed.rule);
+        assert_eq!(
+            parse("sums | where /* select */ name == 'requests' | aggregate every 60s by point.attributes['service']").unwrap(),
+            fixed.rule
+        );
+        for (from, to, why) in [
+            ("requests", "errors", "at 2:17: expected the requests sum"),
+            ("1m", "10s", "at 3:19: expected a one-minute"),
+            ("service", "host", "expected the service point attribute"),
+        ] {
+            let err = parse(&query.replace(from, to)).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        for invalid in [
+            query.replace("sums", "gauges"),
+            query.replace("where name", "wherename"),
+            query.replace("1m", "0m"),
+            query.replace("1m", "18446744073709551615m"),
+            query.replace("point.", "resource."),
+            format!("{query} | drop"),
+            " ".repeat(4097),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    /// Scenario: Fixed and OPL writers seal the same packed count in fresh stores, then each restarts using the other spelling without resending.
+    /// Guarantees: Both publish the same protobuf bytes and sealed seven; invalid storage exports no reader and an old route cannot retarget the resumed writer.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn resumes_only_provisioned_state_and_publishes_idle_cutoff() {
+        let query = example_query();
+        let fixed = recovered_counter(None, Some(&query)).await;
+        let opl = recovered_counter(Some(&query), None).await;
+        assert_eq!(fixed, opl);
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn recovered_counter(first: Option<&str>, restart: Option<&str>) -> Vec<u8> {
         use super::super::LocalInput;
         use crate::exporters::http_pull::{SnapshotHttpError, SnapshotRouteConfig};
         use crate::processors::metrics_integrator::CounterSourceConfig;
@@ -341,12 +471,15 @@ mod tests {
             .unwrap()
             .bind_pipeline(services)
         };
-        let prepare = |export: bool| {
+        let prepare = |export: bool, query: Option<&str>| {
             let services = services.clone();
             let pipeline = pipeline.clone();
+            let mut config = declaration();
+            if let Some(query) = query {
+                config["opl_query"] = json!(query);
+            }
             async move {
                 let node = test_node("record");
-                let mut config = declaration();
                 if export {
                     config["max_snapshot_leases"] = json!(1);
                 }
@@ -377,7 +510,7 @@ mod tests {
                 matches!(e, Error::ProcessorError { error, .. } if error.contains("cannot resume integrator instance \"edge\""))
             )
         };
-        failed(prepare(true).await.err().expect("missing state"));
+        failed(prepare(true, first).await.err().expect("missing state"));
         assert!(matches!(
             bind(&services),
             Err(SnapshotHttpError::UnknownSource(_))
@@ -385,7 +518,7 @@ mod tests {
         let mut writer = FirstCounter::create_in(&root, "edge", u128::MAX, 256 << 20, MINUTE)
             .await
             .unwrap();
-        failed(prepare(true).await.err().expect("writer lock held"));
+        failed(prepare(true, first).await.err().expect("writer lock held"));
         let mut ingress = CounterIngress::new(Dialect::DogStatsdV11);
         let _ = ingress
             .observe(
@@ -395,23 +528,29 @@ mod tests {
             )
             .unwrap();
         let metrics = ingress.flush_next(2 * MINUTE).unwrap().unwrap();
-        let _ = writer
-            .admit(vec![
-                LocalInput::Metrics(metrics),
-                LocalInput::Cutoff {
-                    boundary_unix_nano: 2 * MINUTE,
-                },
-            ])
-            .await
-            .unwrap();
+        // Compare replay of a recorded fixed-rule cutoff with live OPL admission.
+        let live_input = if first.is_some() {
+            Some(metrics)
+        } else {
+            let _ = writer
+                .admit(vec![
+                    LocalInput::Metrics(metrics),
+                    LocalInput::Cutoff {
+                        boundary_unix_nano: 2 * MINUTE,
+                    },
+                ])
+                .await
+                .unwrap();
+            None
+        };
         drop(writer);
-        let private = prepare(false).await.unwrap();
+        let private = prepare(false, first).await.unwrap();
         assert!(matches!(
             bind(&services),
             Err(SnapshotHttpError::UnknownSource(_))
         ));
         drop(private);
-        let mut ctx = prepare(true).await.unwrap();
+        let mut ctx = prepare(true, first).await.unwrap();
         let route = bind(&services).unwrap();
         assert!(matches!(
             bind(&test_pipeline_runtime_services()),
@@ -422,6 +561,13 @@ mod tests {
             route.respond(&get).unwrap().status(),
             http::StatusCode::NO_CONTENT
         );
+        if let Some(metrics) = live_input {
+            ctx.process(Message::PData(OtapPdata::new_default(
+                otel_arrow_dfe_pdata::OtapArrowRecords::from(metrics).into(),
+            )))
+            .await
+            .unwrap();
+        }
         let due = ctx
             .next_local_control_deadline()
             .expect("initial idle wakeup");
@@ -444,12 +590,14 @@ mod tests {
             Some(number_data_point::Value::AsInt(7))
         );
         assert_eq!(route.respond(&get).unwrap().body().as_ref(), saved);
+        #[cfg(feature = "http-pull")]
+        check_scrapes(&services);
         drop(ctx);
         assert!(matches!(
             bind(&services),
             Err(SnapshotHttpError::UnknownSource(_))
         ));
-        let resumed = prepare(true).await.unwrap();
+        let resumed = prepare(true, restart).await.unwrap();
         assert!(matches!(
             route.respond(&get),
             Err(SnapshotHttpError::Unavailable(_))
@@ -463,6 +611,8 @@ mod tests {
                 .as_ref(),
             saved
         );
+        #[cfg(feature = "http-pull")]
+        check_scrapes(&services);
         drop(resumed);
         let writer = FirstCounter::resume_in(&root, "edge", u128::MAX, 256 << 20, MINUTE)
             .await
@@ -478,10 +628,11 @@ mod tests {
             b"broken",
         )
         .unwrap();
-        failed(prepare(true).await.err().expect("damaged head"));
+        failed(prepare(true, restart).await.err().expect("damaged head"));
         assert!(matches!(
             bind(&services),
             Err(SnapshotHttpError::UnknownSource(_))
         ));
+        saved
     }
 }

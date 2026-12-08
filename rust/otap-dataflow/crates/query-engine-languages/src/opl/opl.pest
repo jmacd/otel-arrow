@@ -292,3 +292,14 @@ pipeline = {
 program = {
     SOI ~ pipeline ~ EOI
 }
+
+// Separate entry point: only the durable recorder can schedule an aggregate.
+recording_where = @{ "where" ~ (WHITESPACE | COMMENT)+ ~ "name" }
+recording_every = @{ "aggregate" ~ (WHITESPACE | COMMENT)+ ~ "every" ~ !("_" | ASCII_ALPHANUMERIC) }
+recording_period = @{ integer_literal ~ ("s" | "m") ~ !("_" | ASCII_ALPHANUMERIC) }
+recording_by = @{ "by" ~ (WHITESPACE | COMMENT)+ ~ "point" }
+recording_sum = {
+    SOI ~ "sums" ~ "|" ~ recording_where ~ "==" ~ string_literal
+    ~ "|" ~ recording_every ~ recording_period
+    ~ recording_by ~ "." ~ "attributes" ~ "[" ~ string_literal ~ "]" ~ EOI
+}

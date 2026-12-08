@@ -19,6 +19,8 @@ use super::JournalError;
 
 const CELL: u64 = 10_000_000_000;
 pub(super) const MINUTE: u64 = 6 * CELL;
+pub(super) const METRIC: &str = "requests";
+pub(super) const GROUP_KEY: &str = "service";
 pub(super) const MAX_SERVICES: usize = 256;
 pub(super) const MAX_LABEL: usize = 128;
 const MAX_SOURCE_CELLS: usize = 4096;
@@ -192,7 +194,7 @@ fn visit_cells(
                 continue;
             }
             for metric in scope.metrics() {
-                if metric.name() != b"requests" {
+                if metric.name() != METRIC.as_bytes() {
                     continue;
                 }
                 if metric.unit() != b"1"
@@ -243,7 +245,7 @@ fn visit_cells(
                             .ok_or(JournalError::Invalid("missing counter resource"))?;
                         writer = Some(label(r.attributes(), b"network.peer.address", true)?);
                     }
-                    let service = label(point.attributes(), b"service", false)?;
+                    let service = label(point.attributes(), GROUP_KEY.as_bytes(), false)?;
                     visit(
                         writer.as_deref().expect("writer resolved"),
                         service,
