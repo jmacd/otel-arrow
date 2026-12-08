@@ -512,6 +512,15 @@ The user can configure the expected dimensions for metric names using
 a schema registry, allowing configure output dimensions correctly at
 start time, to quiet warnings about mixed schemas.
 
+The admin aggregate endpoint illustrates why a scope name alone cannot
+define a reader's schema. [open-telemetry/otel-arrow#4670][admin-aggregate]
+proposes preserving `messages`, `items`, and `size` when separate
+descriptors contribute them to `node.input`. An integrator reader should
+likewise retain every selected instrument and check that same-name
+definitions are compatible before combining their values.
+
+[admin-aggregate]: https://github.com/open-telemetry/otel-arrow/pull/4670
+
 ### Diagnostics
 
 The integrator will log and metric about problematic metric input data:
