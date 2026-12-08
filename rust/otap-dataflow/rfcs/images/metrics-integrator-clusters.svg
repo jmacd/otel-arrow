@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="492" viewBox="0 0 860 492"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Cluster and global aggregation during a WAN outage</title>
+  <desc id="desc">Both clusters serve local dashboards and push one-minute deltas
+    by service. On each point, __spatial identifies its writer and __temporal
+    orders revisions of that writer's point. For checkout in the minute ending at
+    12:02, the global integrator has four requests from A and three from B. B counts
+    five locally while its link is down. On reconnect, B exports the correction
+    of two at revision r2 for that same minute. The original fleet window reaches
+    nine; a retry of B's r2 leaves it at nine.</desc>
+  <style>
+    text { font-family: sans-serif; fill: #152e40; }
+    .section { font-size: 15px; font-weight: bold; letter-spacing: 1px; }
+    .heading { font-size: 20px; font-weight: bold; }
+    .label { font-size: 16px; }
+    .key { font-family: monospace; font-size: 16px; }
+    .flow { fill: none; stroke: #21665e; stroke-width: 2.4; marker-end: url(#tip); }
+    .offline { fill: none; stroke: #924817; stroke-width: 2.4; stroke-dasharray: 6 5; }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#21665e"/>
+    </marker>
+  </defs>
+  <rect width="860" height="492" rx="12" fill="#fff"/>
+  <g text-anchor="middle">
+    <g class="section">
+      <text x="155" y="34">STAGE 1: CLUSTER</text>
+      <text x="425" y="34">WAN: 1-MINUTE EXPORTS</text>
+      <text x="700" y="34">STAGE 2: GLOBAL</text>
+    </g>
+
+    <g fill="#e8f1fa" stroke="#9ab4c8">
+      <rect x="20" y="52" width="270" height="112" rx="8"/>
+      <rect x="20" y="184" width="270" height="112" rx="8"/>
+    </g>
+    <text x="155" y="82" class="heading">Cluster A integrator</text>
+    <path d="M155 90v20" class="flow"/>
+    <text x="155" y="132" class="label" font-weight="bold">Local dashboard</text>
+    <text x="155" y="153" class="label">10 s by service and route</text>
+    <text x="155" y="214" class="heading">Cluster B integrator</text>
+    <path d="M155 222v20" class="flow"/>
+    <text x="155" y="264" class="label" font-weight="bold">Local dashboard</text>
+    <text x="155" y="285" class="label">10 s by service and route</text>
+
+    <text x="425" y="75" class="key">__spatial="A"</text>
+    <text x="425" y="98" class="key">__temporal=r1</text>
+    <path d="M290 78h17v35h248" class="flow"/>
+    <text x="425" y="140" class="label">A keeps exporting</text>
+
+    <text x="425" y="190" class="key">__spatial="B"</text>
+    <text x="425" y="213" class="key">__temporal=r2</text>
+    <path d="M290 210h17v20h102m32 0h95v-69h24" class="offline"/>
+    <path d="M417 222l16 16m0-16l-16 16" stroke="#924817" stroke-width="3.5"/>
+    <text x="425" y="260" class="label" font-weight="bold" style="fill:#813e15">B disconnected</text>
+    <text x="425" y="283" class="label">r1 delivered; r2 waits</text>
+
+    <rect x="560" y="52" width="280" height="244" rx="8" fill="#f1f8f6" stroke="#83afa6"/>
+    <text x="700" y="82" class="heading">Global integrator</text>
+    <text x="700" y="116" class="label">__spatial identifies the writer.</text>
+    <text x="700" y="143" class="label">For that writer and minute,</text>
+    <text x="700" y="165" class="label">__temporal orders revisions</text>
+    <text x="700" y="187" class="label">of the same service's point.</text>
+    <path d="M700 201v27" class="flow"/>
+    <text x="700" y="258" class="heading">Fleet dashboard</text>
+    <text x="700" y="283" class="label">5 min by service</text>
+  </g>
+
+  <path d="M20 318H840" stroke="#cfdae0"/>
+  <text x="20" y="346" class="heading">Backfill one minute: checkout requests for 12:01 to 12:02 UTC</text>
+  <text x="20" y="370" class="label">The fleet window from 12:00 to 12:05 still accepts updates when B reconnects.</text>
+  <rect x="20" y="384" width="386" height="90" rx="8" fill="#fcf1e5"/>
+  <rect x="454" y="384" width="386" height="90" rx="8" fill="#dbefe9"/>
+  <path d="M412 430h35" class="flow"/>
+  <g text-anchor="middle">
+    <text x="213" y="408" class="label">During outage: A/r1 and B/r1 received</text>
+    <text x="213" y="437" class="heading">Fleet: 4 + 3 = 7 (partial)</text>
+    <text x="213" y="461" class="label">B's local dashboard already shows 5.</text>
+    <text x="647" y="408" class="label">On reconnect: B/r2 adds 5 - 3 = 2</text>
+    <text x="647" y="437" class="heading">Same fleet window: 4 + 5 = 9</text>
+    <text x="647" y="461" class="label">Retry B/r2: the total stays 9.</text>
+  </g>
+</svg>

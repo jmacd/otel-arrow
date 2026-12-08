@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="515" viewBox="0 0 840 515"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Two aggregation stages and two independent readers</title>
+  <desc id="desc">SDKs at two sites send metrics to their respective edge integrators.
+    A and B push 10-second points with writer and revision identity to a gateway.
+    From one snapshot, a final push reader sends one-minute deltas by service to a
+    backend after the acceptance window closes. A scraper requests cumulative totals
+    by service and route through a pull extension.</desc>
+  <style>
+    text { font-family: sans-serif; fill: #152e40; }
+    .heading { font-size: 20px; font-weight: bold; }
+    .label { font-size: 16px; }
+    .code { font: 16px monospace; }
+    .data { fill: none; stroke: #21665e; stroke-width: 2.4; marker-end: url(#data-tip); }
+    .request { fill: none; stroke: #924817; stroke-width: 2.4; stroke-dasharray: 6 4; marker-end: url(#request-tip); }
+  </style>
+  <defs>
+    <marker id="data-tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#21665e"/>
+    </marker>
+    <marker id="request-tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#924817"/>
+    </marker>
+  </defs>
+  <rect width="840" height="515" rx="12" fill="#fff"/>
+  <g text-anchor="middle">
+    <g class="label">
+      <text x="214" y="30">SDK writers at site A</text>
+      <text x="626" y="30">SDK writers at site B</text>
+    </g>
+    <path d="M214 39V61" class="data"/><path d="M626 39V61" class="data"/>
+
+    <g fill="#e8f1fa" stroke="#9ab4c8">
+      <rect x="48" y="66" width="332" height="68" rx="8"/>
+      <rect x="460" y="66" width="332" height="68" rx="8"/>
+    </g>
+    <g class="heading">
+      <text x="214" y="94">Stage 1: Edge A</text><text x="626" y="94">Stage 1: Edge B</text>
+    </g>
+    <g class="code">
+      <text x="214" y="119">__spatial="A"</text><text x="626" y="119">__spatial="B"</text>
+    </g>
+    <path d="M214 134V174H374V196" class="data"/>
+    <path d="M626 134V174H466V196" class="data"/>
+    <g class="label">
+      <text x="315" y="161">10 s push</text><text x="525" y="161">10 s push</text>
+    </g>
+
+    <rect x="26" y="200" width="788" height="186" rx="12" fill="#f1f8f6" stroke="#83afa6"/>
+    <text x="420" y="230" class="heading">Stage 2: Gateway integrator</text>
+    <text x="420" y="255" class="label">One snapshot aggregates A and B by service and route</text>
+    <path d="M420 265V277H214V297" class="data"/>
+    <path d="M420 277H626V297" class="data"/>
+
+    <g fill="#dbefe9" stroke="#83afa6">
+      <rect x="48" y="302" width="332" height="70" rx="8"/>
+      <rect x="460" y="302" width="332" height="70" rx="8"/>
+    </g>
+    <text x="214" y="331" class="heading">Push reader: output port</text>
+    <text x="214" y="356" class="label">1-minute delta by service</text>
+    <text x="626" y="331" class="heading">Pull reader: extension</text>
+    <text x="626" y="356" class="label">Cumulative by service and route</text>
+
+    <path d="M214 372V444" class="data"/>
+    <text x="226" y="420" text-anchor="start" class="label">after acceptance window closes</text>
+    <path d="M570 372V444" class="data"/>
+    <path d="M690 448V375" class="request"/>
+    <text x="558" y="420" text-anchor="end" class="label">result</text>
+    <text x="702" y="420" text-anchor="start" class="label">scrape</text>
+
+    <g fill="#f3f5f7" stroke="#b3c2ca">
+      <rect x="48" y="449" width="332" height="48" rx="8"/>
+      <rect x="460" y="449" width="332" height="48" rx="8"/>
+    </g>
+    <text x="214" y="479" class="heading">Metrics backend</text>
+    <text x="626" y="479" class="heading">Scraper</text>
+  </g>
+</svg>
