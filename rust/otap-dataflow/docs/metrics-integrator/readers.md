@@ -21,13 +21,24 @@ genesis returns no snapshot; an expired sequence or another incarnation
 returns an error.
 
 Nonempty projections contain one monotonic integer Sum named `requests`,
-unit `1`, in the `metrics_integrator` instrumentation scope. Each point has
-only the string `service` attribute. Delta uses the minute start; cumulative
-uses the output epoch start. Both end at the selected seal. A seal with no
-points for the requested projection still returns its token and boundary,
+unit `1`, in the `metrics_integrator` instrumentation scope. On a final
+reader each point has only the string `service` attribute. Delta uses the
+minute start; cumulative uses the output epoch start. Both end at the
+selected seal. A seal with no points still returns its token and boundary,
 with an empty metrics payload. Tokens and raw journal positions are not
 metric labels. The owned tables can be encoded after the writer advances or
 closes without pinning a journal segment.
+
+For a downstream integrator, set `intermediate: true` in the route's `source`
+or call `lease.intermediate_snapshot(temporality)`. Each point also carries
+`__spatial` (string) and `__temporal` (int64). Choose a unique processor
+`spatial_id` before its first stamped publication, or let the writer assign
+a UUID. The writer persists both attributes when publishing, even if no
+reader is connected. Retrying a retained cut after restart returns the
+same values. The demo's `/snapshot/forward` offers this delta projection
+as OTLP protobuf; the text scrape and existing protobuf routes stay final.
+Use a codec that preserves typed point attributes for intermediate output.
+A latest-only GET does not install a follower or reserve history.
 
 An embedder can call `bind_reader(max_leases)` and give the returned
 `CounterReader` to a route instead of sharing the writer. `try_pin(None)`

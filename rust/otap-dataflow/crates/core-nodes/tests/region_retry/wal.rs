@@ -10,7 +10,7 @@ use otel_arrow_dfe_core_nodes::{
 use otel_arrow_dfe_pdata::{
     OtapArrowRecords,
     proto::opentelemetry::{
-        common::v1::{AnyValue, KeyValue, any_value},
+        common::v1::{AnyValue, any_value},
         metrics::v1::{
             AggregationTemporality, DataPointFlags, MetricsData, NumberDataPoint, metric,
             number_data_point,
@@ -22,7 +22,12 @@ use otel_arrow_dfe_quiver::{
     BundleIndex, BundleRef, QuiverConfig, QuiverEngine, SegmentConfig, SegmentProvider,
     segment::SegmentSeq,
 };
-use std::{error::Error, num::NonZeroU64, path::Path, time::Duration};
+use std::{
+    error::Error,
+    num::{NonZeroU16, NonZeroU64},
+    path::Path,
+    time::Duration,
+};
 
 const NS: u64 = 1_000_000_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -38,7 +43,9 @@ fn store(path: &Path) -> Result<QuiverConfig> {
 }
 
 async fn edge_point(path: &Path, writer: &str, start: u64, packet: &[u8]) -> Result<MetricsData> {
-    let mut edge = FirstCounter::create(store(path)?, 42, 256 << 20, start * NS).await?;
+    let config = store(path)?;
+    let mut edge = FirstCounter::create(config.clone(), 42, 256 << 20, start * NS).await?;
+    edge.set_spatial_id(writer)?;
     let mut ingress = CounterIngress::new(Dialect::DogStatsdV11);
     assert_eq!(
         ingress
@@ -54,18 +61,47 @@ async fn edge_point(path: &Path, writer: &str, start: u64, packet: &[u8]) -> Res
         .on_wakeup((start + MINUTE) * NS)
         .await?
         .ok_or("edge did not seal")?;
-    let snapshot = edge
-        .snapshot(None, CounterTemporality::Delta)?
-        .ok_or("missing public edge point")?;
-    let mut decoded = decode_metrics(snapshot.metrics.into());
-    let p = single_point(&mut decoded)?;
-    // The F1 public reader is final. Supply the intermediate reader's ordinary
-    // OTAP attributes here, rather than inventing a regional commit envelope.
-    p.attributes
-        .push(KeyValue::new("__spatial", AnyValue::new_string(writer)));
-    p.attributes
-        .push(KeyValue::new("__temporal", AnyValue::new_int(17)));
-    Ok(decoded)
+    let reader = edge.bind_reader(NonZeroU16::MIN)?;
+    let snapshot = reader
+        .try_pin(None)?
+        .ok_or("missing public edge point")?
+        .intermediate_snapshot(CounterTemporality::Delta)?;
+    let published = decode_metrics(snapshot.metrics.into());
+    let _ = edge
+        .on_wakeup((start + 2 * MINUTE) * NS)
+        .await?
+        .ok_or("missing second seal")?;
+    let idle = reader.try_pin(None)?.ok_or("missing idle seal")?;
+    let empty = idle.intermediate_snapshot(CounterTemporality::Delta)?;
+    assert!(
+        decode_metrics(empty.metrics.into())
+            .resource_metrics
+            .is_empty()
+    );
+    let cumulative = idle.intermediate_snapshot(CounterTemporality::Cumulative)?;
+    let mut cumulative = decode_metrics(cumulative.metrics.into());
+    let p = single_point(&mut cumulative)?;
+    assert_eq!(
+        (p.start_time_unix_nano, p.time_unix_nano),
+        (start * NS, (start + 2 * MINUTE) * NS)
+    );
+    assert!(
+        matches!(p.attributes.iter().find(|kv| kv.key == "__spatial").and_then(|kv| kv.value.as_ref()?.value.as_ref()),
+        Some(any_value::Value::StringValue(id)) if id == writer)
+    );
+    drop(idle);
+    drop(edge);
+    let mut resumed = FirstCounter::resume(config, 42, 256 << 20, start * NS).await?;
+    assert!(resumed.set_spatial_id("different").is_err());
+    let retry = resumed
+        .bind_reader(NonZeroU16::MIN)?
+        .try_pin(Some(snapshot.commit))?
+        .ok_or("missing retained edge point")?
+        .intermediate_snapshot(CounterTemporality::Delta)?;
+    let mut retried = decode_metrics(retry.metrics.into());
+    assert_eq!(retried, published);
+    assert_eq!(report(single_point(&mut retried)?)?.writer, writer);
+    Ok(retried)
 }
 
 fn single_point(data: &mut MetricsData) -> Result<&mut NumberDataPoint> {
@@ -94,10 +130,14 @@ fn batch(data: &MetricsData) -> LocalInput {
     LocalInput::Metrics(metrics)
 }
 
-fn correction(data: &MetricsData, revision: i64, delta: i64) -> Result<LocalInput> {
+fn correction(data: &MetricsData, ordinal_after_first: i64, delta: i64) -> Result<LocalInput> {
     let mut copy = data.clone();
     let p = single_point(&mut copy)?;
     p.value = Some(number_data_point::Value::AsInt(delta));
+    let revision = report(p)?
+        .revision
+        .checked_add(ordinal_after_first)
+        .ok_or("fixture revision overflow")?;
     p.attributes
         .iter_mut()
         .find(|kv| kv.key == "__temporal")
@@ -268,7 +308,7 @@ async fn recover_then_retry_ordinary_otap_points() -> Result<()> {
     append(&engine, 3, batch(&retry)).await?;
     assert_eq!(replay(&engine).await?.0.read("api", END), expected);
 
-    append(&engine, 4, correction(&west, 93, 2)?).await?;
+    append(&engine, 4, correction(&west, 1, 2)?).await?;
     append(
         &engine,
         5,
@@ -277,7 +317,7 @@ async fn recover_then_retry_ordinary_otap_points() -> Result<()> {
         },
     )
     .await?;
-    append(&engine, 6, correction(&west, 94, 1)?).await?;
+    append(&engine, 6, correction(&west, 2, 1)?).await?;
     drop(engine);
     let engine = open().resume_replay_bookmark("region", 1).build().await?;
     let (region, n) = replay(&engine).await?;

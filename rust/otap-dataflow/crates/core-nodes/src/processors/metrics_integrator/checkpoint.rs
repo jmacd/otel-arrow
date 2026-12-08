@@ -25,9 +25,12 @@ use serde::{Deserialize, Serialize};
 use super::journal::{JournalLocation, RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
+mod publication;
 mod ranges;
 mod reader;
 mod snapshot;
+use publication::Publication;
+pub(super) use publication::check_spatial_id;
 use ranges::{Catalog, ReadObject, ServiceRange, Store};
 pub use reader::{CounterReadLease, CounterReader, CounterSourceConfig};
 pub use snapshot::{CounterCommit, CounterSnapshot};
@@ -77,6 +80,8 @@ pub struct CounterCheckpoint {
     pub by_service: BTreeMap<String, i64>,
     /// Points admitted behind the previous seal and excluded from both projections.
     pub late_points: u64,
+    // Absent on retained cuts published before intermediate readers existed.
+    publication: Option<Publication>,
     ranges: Vec<ServiceRange>,
     marker: BundleRef,
     replay_from: Option<SourceRef>,
@@ -185,6 +190,8 @@ struct Manifest {
     incarnation: u128,
     epoch_start: u64,
     commit: Commit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<Publication>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -252,9 +259,11 @@ fn head_bundle(
     store: &mut Store,
     retained: &mut Catalog,
 ) -> Result<HeadBundle, JournalError> {
+    let publication = result.and_then(|s| s.publication.as_ref());
     let manifest = serde_json::to_string(&Manifest {
         incarnation,
         epoch_start,
+        publication: publication.cloned(),
         commit: result.map_or(Commit::Genesis, |s| Commit::Sealed {
             sequence: s.sequence,
             cutoff: SourceRef::new(s.processed_through, s.marker),
@@ -264,6 +273,11 @@ fn head_bundle(
         }),
     })?;
     ranges::index_bundle(
+        if publication.is_some() {
+            ranges::INDEX
+        } else {
+            ranges::UNSTAMPED_INDEX
+        },
         manifest,
         result.map_or(&[], |s| s.ranges.as_slice()),
         store,
@@ -327,7 +341,8 @@ fn decode(
 ) -> Result<Option<CounterCheckpoint>, JournalError> {
     let schema = batch.schema_ref();
     let legacy = schema.metadata().contains_key(LEGACY_PROFILE);
-    let indexed = schema.metadata().contains_key(ranges::INDEX);
+    let stamped = schema.metadata().contains_key(ranges::INDEX);
+    let indexed = stamped || schema.metadata().contains_key(ranges::UNSTAMPED_INDEX);
     let fields = if legacy { &*LEGACY_FIELDS } else { &*FIELDS };
     if (indexed && schema.metadata().len() != 1)
         || (!indexed && schema.fields() != fields)
@@ -337,25 +352,38 @@ fn decode(
     }
     let header = schema
         .metadata()
-        .get(if indexed {
+        .get(if stamped {
             ranges::INDEX
+        } else if indexed {
+            ranges::UNSTAMPED_INDEX
         } else if legacy {
             LEGACY_PROFILE
         } else {
             PROFILE
         })
-        .filter(|s| s.len() <= 512)
+        .filter(|s| s.len() <= if stamped { 768 } else { 512 })
         .ok_or(JournalError::Invalid(
             "unknown checkpoint profile or oversized manifest",
         ))?;
     let manifest: Manifest = serde_json::from_str(header)?;
+    if stamped != manifest.publication.is_some() {
+        return Err(JournalError::Invalid(
+            "checkpoint publication metadata mismatch",
+        ));
+    }
+    if let Some(p) = &manifest.publication {
+        check_spatial_id(&p.spatial)?;
+        if p.temporal < 0 {
+            return Err(JournalError::Invalid("negative publication revision"));
+        }
+    }
     if manifest.incarnation != incarnation || manifest.epoch_start != epoch {
         return Err(JournalError::Invalid(
             "checkpoint incarnation or rule epoch mismatch",
         ));
     }
     let (sequence, cutoff, replay_from, late_points, keep_from) = match manifest.commit {
-        Commit::Genesis if batch.num_rows() == 0 => {
+        Commit::Genesis if !stamped && batch.num_rows() == 0 => {
             if indexed {
                 let _ = ranges::resolve(batch, read, cache)?;
             }
@@ -419,6 +447,7 @@ fn decode(
         epoch_start: epoch,
         boundary: end,
         by_service,
+        publication: manifest.publication,
         ranges,
         marker: cutoff.location(),
         replay_from,
@@ -489,6 +518,15 @@ fn load(
             }
             return Err(JournalError::Invalid("genesis mixed with sealed commits"));
         };
+        if let Some(old) = history.last().and_then(|s| s.publication.as_ref())
+            && s.publication
+                .as_ref()
+                .is_none_or(|new| new.spatial != old.spatial || new.temporal <= old.temporal)
+        {
+            return Err(JournalError::Invalid(
+                "discontinuous checkpoint writer or revision",
+            ));
+        }
         if let Some(prev) = history.last()
             && (prev.sequence.checked_add(1) != Some(s.sequence)
                 || prev.marker >= s.marker
@@ -548,6 +586,7 @@ fn publish(
 
 /// Embedded, single-writer fixed counter, retaining the current and preceding minute commits.
 pub struct FirstCounter {
+    configured_spatial: Option<String>,
     reader_binding: Option<reader::ReaderBinding>,
     journal: InputJournal,
     incarnation: u128,
@@ -628,6 +667,7 @@ impl FirstCounter {
         })
         .await??;
         Ok(Self {
+            configured_spatial: None,
             reader_binding: None,
             journal,
             incarnation,
@@ -763,6 +803,7 @@ impl FirstCounter {
             Self::release_prefix(&journal, s).await?;
         }
         Ok(Self {
+            configured_spatial: None,
             reader_binding: None,
             journal,
             incarnation,
@@ -1025,6 +1066,11 @@ impl FirstCounter {
                 };
                 return Ok(Some(CounterCheckpoint {
                     sequence,
+                    publication: Some(Publication::next(
+                        previous.and_then(|p| p.publication.as_ref()),
+                        self.configured_spatial.as_deref(),
+                        SystemTime::now(),
+                    )?),
                     processed_through: ordinal,
                     epoch_start: epoch,
                     boundary: end,

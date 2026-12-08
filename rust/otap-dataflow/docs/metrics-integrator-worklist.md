@@ -95,8 +95,8 @@ the same deliverables; a chapter may cover several related items.
   coarser grid. Compare direct and staged results at the same input cut,
   including a lost ACK, a late revision and a gap versus an explicit series end.
   The [regional fixture](metrics-integrator/fixtures.md#region-retry) covers
-  point replay through a real WAL. Next, have a non-final edge reader emit
-  stable writer and revision attributes and bind the regional counter rule.
+  point replay through a real WAL using non-final edge reader projections.
+  Next, bind the five-minute regional counter rule to those points.
 - [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
   [recording-rule front ends][rfc] and the independent Prometheus ingress
   start-time fix. Negotiate progressive refinement, gauge histograms and

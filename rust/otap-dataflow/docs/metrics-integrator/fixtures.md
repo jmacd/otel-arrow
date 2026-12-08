@@ -274,8 +274,9 @@ observation, distinct from both silence and an end marker without a value.
 
 The [regional reference fold][region] exercises the proposed end flags
 symbolically. With `durable-buffer`, its [WAL fixture][region-wal] uses
-public snapshots from two real edge stores and supplies `__spatial` and
-`__temporal` as ordinary point attributes. After recovery, a rebatched
+intermediate reader snapshots from two real edge stores. Each edge reopens
+and rereads its first cut behind a newer seal; both point attributes must
+match the original publication. After regional recovery, a rebatched
 retry still gives 12. A new delta revision of `+2` for west's original
 interval gives 14, including on replay of the region's local cutoff.
 This tests the point contract and storage together, ahead of a registered

@@ -15,7 +15,8 @@ const SLOTS: NonZeroU8 = {
     NonZeroU8::new(slots as u8).expect("positive arena")
 };
 const MAX_OBJECT: NonZeroU64 = NonZeroU64::new(32 << 10).expect("positive range limit");
-pub(super) const INDEX: &str = "metrics_integrator.requests_minute.v3";
+pub(super) const UNSTAMPED_INDEX: &str = "metrics_integrator.requests_minute.v3";
+pub(super) const INDEX: &str = "metrics_integrator.requests_minute.v4";
 const DOMAIN: &[u8] = b"metrics_integrator.requests.service-range.v1";
 pub(super) type Catalog = BTreeMap<[u8; 32], u8>;
 pub(super) type ReadObject<'a> =
@@ -191,6 +192,7 @@ static INDEX_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
 });
 
 pub(super) fn index_bundle(
+    profile: &str,
     manifest: String,
     ranges: &[ServiceRange],
     store: &mut Store,
@@ -217,7 +219,7 @@ pub(super) fn index_bundle(
     let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
     let schema = Schema::new_with_metadata(
         INDEX_FIELDS.clone(),
-        HashMap::from([(INDEX.into(), manifest)]),
+        HashMap::from([(profile.into(), manifest)]),
     );
     let batch = RecordBatch::try_new(
         Arc::new(schema),

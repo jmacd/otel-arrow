@@ -19,6 +19,7 @@ receiver to the processor and leave the processor without outgoing edges.
 | Field | Requirement |
 | --- | --- |
 | `instance` | Stable name: 1-64 ASCII letters, digits, hyphens or underscores. |
+| `spatial_id` | Optional writer name for intermediate readers: 1-64 ASCII letters, digits, dots, hyphens or underscores. Choose a name unique among the downstream inputs. |
 | `incarnation` | Quoted decimal unsigned 128-bit writer incarnation. |
 | `epoch_start_unix_nano` | Positive UTC minute boundary used when provisioning the instance. |
 | `raw_capacity_bytes` | Finite raw-store budget large enough for the WAL and segments; the example uses 256 MiB. |
@@ -47,6 +48,11 @@ starting its replacement.
 With `max_snapshot_leases` set, recovery exports a read-only handle named
 `instance` to this pipeline runtime. A host can [bind a snapshot route][pull]
 without opening the store. Setting the limit alone opens no listening socket.
+
+The first stamped publication persists `spatial_id` or assigns a UUID if
+it is omitted. After that, omitting the option reuses the saved name;
+changing it fails startup. A route with `source.intermediate: true` emits
+the writer and point revision. Default readers keep their final labels.
 
 ## Examples
 

@@ -1335,4 +1335,27 @@ async fn upgrade_inline(profile: &str) {
         .unwrap();
     assert!(resumed.evaluate_next().await.unwrap().is_none());
     assert_eq!(resumed.checkpoint().unwrap().unwrap().sequence, 2);
+    let reader = resumed.bind_reader(std::num::NonZeroU16::MIN).unwrap();
+    let first = reader
+        .try_pin(Some(CounterCommit {
+            incarnation: INCARNATION,
+            sequence: NonZeroU64::MIN,
+        }))
+        .unwrap()
+        .unwrap();
+    assert!(first.snapshot(CounterTemporality::Delta).is_ok());
+    assert!(
+        first
+            .intermediate_snapshot(CounterTemporality::Delta)
+            .is_err()
+    );
+    drop(first);
+    assert!(
+        reader
+            .try_pin(None)
+            .unwrap()
+            .unwrap()
+            .intermediate_snapshot(CounterTemporality::Delta)
+            .is_ok()
+    );
 }

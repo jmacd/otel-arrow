@@ -39,6 +39,7 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 #[serde(deny_unknown_fields)]
 struct Config {
     instance: String,
+    spatial_id: Option<String>,
     #[serde(deserialize_with = "incarnation")]
     incarnation: u128,
     epoch_start_unix_nano: u64,
@@ -111,6 +112,9 @@ impl Config {
 
     fn validate(&self) -> Result<(), JournalError> {
         check_instance(&self.instance)?;
+        if let Some(id) = &self.spatial_id {
+            super::checkpoint::check_spatial_id(id)?;
+        }
         check_epoch(self.epoch_start_unix_nano)?;
         if self.raw_capacity_bytes == u64::MAX {
             return Err(JournalError::Invalid("raw capacity must be finite"));
@@ -210,7 +214,7 @@ impl Processor<OtapPdata> for Registered {
                     ),
                     source_detail: format_error_sources(&e),
                 };
-                let counter = match config.rule {
+                let mut counter = match config.rule {
                     RulePlan::RequestsByService => FirstCounter::resume_in(
                         root,
                         &config.instance,
@@ -221,6 +225,9 @@ impl Processor<OtapPdata> for Registered {
                     .await
                     .map_err(failed)?,
                 };
+                if let Some(id) = &config.spatial_id {
+                    counter.set_spatial_id(id).map_err(failed)?;
+                }
                 let mut processor = with_clock(
                     counter,
                     config.lateness,
@@ -356,6 +363,7 @@ mod tests {
         validate(&declaration()).unwrap();
         for (field, invalid) in [
             ("instance", json!("../edge")),
+            ("spatial_id", json!("bad writer")),
             ("incarnation", json!(42)),
             ("incarnation", json!(format!("{}0", u128::MAX))),
             ("epoch_start_unix_nano", json!(MINUTE + 1)),

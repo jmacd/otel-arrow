@@ -61,6 +61,8 @@ impl View {
 pub struct CounterSourceConfig {
     instance: String,
     temporality: CounterTemporality,
+    #[serde(default)]
+    intermediate: bool,
 }
 
 impl CounterSourceConfig {
@@ -96,6 +98,7 @@ impl CounterSourceConfig {
         Ok(CounterSource {
             reader,
             temporality: self.temporality,
+            intermediate: self.intermediate,
         })
     }
 }
@@ -152,7 +155,23 @@ impl CounterReadLease {
         &self,
         temporality: CounterTemporality,
     ) -> Result<CounterSnapshot, JournalError> {
-        CounterSnapshot::project(self.commit, &self.checkpoint, temporality)
+        CounterSnapshot::project(self.commit, &self.checkpoint, temporality, None)
+    }
+
+    /// Project points for a downstream integrator with the persisted writer and
+    /// revision of this cut. A legacy cut has no published intermediate identity.
+    pub fn intermediate_snapshot(
+        &self,
+        temporality: CounterTemporality,
+    ) -> Result<CounterSnapshot, JournalError> {
+        let stamp = self
+            .checkpoint
+            .publication
+            .as_ref()
+            .ok_or(JournalError::Invalid(
+                "checkpoint predates intermediate point identities",
+            ))?;
+        CounterSnapshot::project(self.commit, &self.checkpoint, temporality, Some(stamp))
     }
 }
 
@@ -172,6 +191,7 @@ impl CounterReader {
         CounterSource {
             reader: self,
             temporality,
+            intermediate: false,
         }
     }
 
@@ -208,6 +228,7 @@ pub(super) struct ReaderBinding(CounterReader);
 struct CounterSource {
     reader: CounterReader,
     temporality: CounterTemporality,
+    intermediate: bool,
 }
 
 impl SnapshotSource for CounterSource {
@@ -225,9 +246,12 @@ impl SnapshotSource for CounterSource {
         let Some(lease) = lease else {
             return Ok(None);
         };
-        let snapshot = lease
-            .snapshot(self.temporality)
-            .map_err(|e| SnapshotHttpError::Projection(Box::new(e)))?;
+        let snapshot = if self.intermediate {
+            lease.intermediate_snapshot(self.temporality)
+        } else {
+            lease.snapshot(self.temporality)
+        }
+        .map_err(|e| SnapshotHttpError::Projection(Box::new(e)))?;
         Ok(Some((snapshot.metrics.into(), lease)))
     }
 }
@@ -311,6 +335,7 @@ mod tests {
         let select = |name: &str| CounterSourceConfig {
             instance: name.into(),
             temporality: CounterTemporality::Delta,
+            intermediate: false,
         };
         assert!(
             matches!(select("edge").resolve(&BTreeMap::new()), Err(SnapshotHttpError::UnknownSource(name)) if name == "edge")
@@ -339,6 +364,7 @@ mod tests {
             epoch_start: minute,
             boundary: 2 * minute,
             by_service: Default::default(),
+            publication: None,
             ranges: Default::default(),
             late_points: 0,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(0)),

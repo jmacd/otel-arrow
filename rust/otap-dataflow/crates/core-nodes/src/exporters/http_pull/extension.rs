@@ -295,12 +295,13 @@ mod tests {
     }
 
     /// Scenario: A packed count seals on a live protobuf and text listener; that writer stops and a fresh listener recovers the same store.
-    /// Guarantees: All routes bind before listening, honor their own offers and temporalities, and repeat the same sealed seven after restart without readmission.
+    /// Guarantees: Final routes retain only service, while the intermediate route repeats the same sealed seven, writer and revision after restart without readmission.
     #[tokio::test]
     #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
     async fn serves_the_live_configured_counter() {
         use crate::processors::metrics_integrator::{FirstCounter, LocalInput};
         use crate::receivers::statsd_receiver::{CounterIngress, Dialect};
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value;
         use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
             AggregationTemporality, MetricsData, metric, number_data_point,
         };
@@ -309,6 +310,37 @@ mod tests {
         use tokio::net::TcpListener;
         const MINUTE: u64 = 60_000_000_000;
 
+        let forward = |addr| async move {
+            let reply = get(addr, "/snapshot/forward", "application/x-protobuf").await;
+            assert!(reply.starts_with(b"HTTP/1.1 200 "));
+            let end = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let data = MetricsData::decode(&reply[end..]).unwrap();
+            let Some(metric::Data::Sum(sum)) =
+                &data.resource_metrics[0].scope_metrics[0].metrics[0].data
+            else {
+                panic!("expected a sum")
+            };
+            assert_eq!(
+                sum.aggregation_temporality,
+                AggregationTemporality::Delta as i32
+            );
+            let [p] = sum.data_points.as_slice() else {
+                panic!("expected one point")
+            };
+            assert_eq!(p.value, Some(number_data_point::Value::AsInt(7)));
+            let attr = |name| {
+                p.attributes
+                    .iter()
+                    .find(|kv| kv.key == name)
+                    .and_then(|kv| kv.value.as_ref()?.value.as_ref())
+            };
+            assert_eq!(p.attributes.len(), 3);
+            assert!(
+                matches!(attr("__spatial"), Some(any_value::Value::StringValue(id)) if uuid::Uuid::parse_str(id).is_ok())
+            );
+            assert!(matches!(attr("__temporal"), Some(any_value::Value::IntValue(r)) if *r >= 0));
+            data
+        };
         let services = PipelineRuntimeServices::new(Default::default()).unwrap();
         let cfg = |addr: SocketAddr| {
             let mut value = declaration();
@@ -405,16 +437,19 @@ mod tests {
                     panic!("expected counter sum")
                 };
                 assert_eq!(sum.aggregation_temporality, temporality as i32);
+                assert_eq!(sum.data_points[0].attributes.len(), 1);
+                assert_eq!(sum.data_points[0].attributes[0].key, "service");
                 assert_eq!(
                     sum.data_points[0].value,
                     Some(number_data_point::Value::AsInt(7))
                 );
             }
+            forward(addr).await
         };
-        tokio::select! {
+        let expected = tokio::select! {
             result = run => panic!("listener exited before all requests: {result:?}"),
             result = tokio::time::timeout(std::time::Duration::from_secs(60), client) => result.expect("client failed to receive the sealed counter"),
-        }
+        };
         drop(registration);
         drop(writer);
         let services = PipelineRuntimeServices::new(Default::default()).unwrap();
@@ -428,7 +463,10 @@ mod tests {
         let (addr, run) = cfg(any).bind(&services, "snap".into()).unwrap();
         tokio::select! {
             result = run => panic!("recovered listener exited: {result:?}"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(60), check_text_scrapes(addr)) => result.expect("recovered scrape did not finish"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                check_text_scrapes(addr).await;
+                assert_eq!(forward(addr).await, expected);
+            }) => result.expect("recovered scrape did not finish"),
         }
     }
 }

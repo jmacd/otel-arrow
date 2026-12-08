@@ -36,6 +36,11 @@ groups:
                       encoding: prometheus-text-0.0.4
                     - media_type: "application/openmetrics-text; version=1.0.0; charset=utf-8"
                       encoding: openmetrics-text-1.0.0
+                - path: /snapshot/forward
+                  source: {instance: edge, temporality: delta, intermediate: true}
+                  max_response_bytes: 131072
+                  offers:
+                    - {media_type: application/x-protobuf, encoding: otlp-bytes}
         nodes:
           counters:
             type: receiver:statsd

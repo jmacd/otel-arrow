@@ -143,8 +143,17 @@ Only after validating the head, its ranges and raw dependencies does
 recovery remove stale staging and unreferenced range inodes. An interrupted
 publication can leave speculative files; their existence never selects a
 cut. A missing, corrupt or substituted referenced range fails recovery.
-Older inline v1/v2 heads remain readable and upgrade on the next successful
-publication. Older binaries cannot reopen the new index.
+The v4 index also records the writer name and publication revision of each
+new cut. The sealed-only rule produces one revision per point per minute,
+so points at the same cut can share a stamp. The writer assigns
+`max(publication_ms * 1000000, previous_revision + 1)` before publishing;
+an unchanged or backward clock cannot reuse a revision. The measurement
+timestamps remain those of the selected interval.
+
+Older inline v1/v2 and indexed v3 cuts remain readable by final readers.
+New cuts get stamps on publication; intermediate reads of older cuts
+report that they predate point identities. No read fabricates a stamp.
+Older binaries cannot reopen a head containing a v4 cut.
 
 The latest head also records the first raw segment still needed (`K`).
 An early cell keeps its source segment. Otherwise, a cutoff partway through

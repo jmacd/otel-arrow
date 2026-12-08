@@ -17,7 +17,9 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
 };
 
 use super::super::counter_pane::{GROUP_KEY, METRIC};
-use super::{CounterCheckpoint, CounterTemporality, FirstCounter, History, JournalError};
+use super::{
+    CounterCheckpoint, CounterTemporality, FirstCounter, History, JournalError, Publication,
+};
 
 /// As-of token for the embedded counter at a particular instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +65,12 @@ impl FirstCounter {
     ) -> Result<Option<CounterSnapshot>, JournalError> {
         select(self.readable_history()?, self.incarnation, at)?
             .map(|s| {
-                CounterSnapshot::project(CounterCommit::of(self.incarnation, s), s, temporality)
+                CounterSnapshot::project(
+                    CounterCommit::of(self.incarnation, s),
+                    s,
+                    temporality,
+                    None,
+                )
             })
             .transpose()
     }
@@ -105,17 +112,22 @@ impl CounterSnapshot {
         commit: CounterCommit,
         s: &CounterCheckpoint,
         temporality: CounterTemporality,
+        publication: Option<&Publication>,
     ) -> Result<Self, JournalError> {
         Ok(Self {
             commit,
             boundary: s.boundary,
-            metrics: s.project_metrics(temporality)?,
+            metrics: s.project_metrics(temporality, publication)?,
         })
     }
 }
 
 impl CounterCheckpoint {
-    fn project_metrics(&self, temporality: CounterTemporality) -> Result<Metrics, JournalError> {
+    fn project_metrics(
+        &self,
+        temporality: CounterTemporality,
+        publication: Option<&Publication>,
+    ) -> Result<Metrics, JournalError> {
         let start = self.start(temporality);
         let mut counts = self.values(temporality).peekable();
         let mut metrics = Metrics::default();
@@ -139,9 +151,12 @@ impl CounterCheckpoint {
         root.append_is_monotonic(Some(true));
 
         let mut points = NumberDataPointsRecordBatchBuilder::new();
-        let mut attrs =
-            StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&[GROUP_KEY]);
-        let [service_key] = KnownKey::slots();
+        let mut attrs = StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&[
+            GROUP_KEY,
+            "__spatial",
+            "__temporal",
+        ]);
+        let [service_key, spatial_key, temporal_key] = KnownKey::slots();
         for (index, (service, value)) in counts.enumerate() {
             let id = u32::try_from(index).expect("fixed counter limits the number of services");
             points.append_id(id);
@@ -154,6 +169,14 @@ impl CounterCheckpoint {
             attrs.append_parent_id(&id);
             attrs.append_known_key(service_key);
             attrs.any_values_builder.append_str(service.as_bytes());
+            if let Some(p) = publication {
+                attrs.append_parent_id(&id);
+                attrs.append_known_key(spatial_key);
+                attrs.any_values_builder.append_str(p.spatial.as_bytes());
+                attrs.append_parent_id(&id);
+                attrs.append_known_key(temporal_key);
+                attrs.any_values_builder.append_int(p.temporal);
+            }
         }
         for (kind, table) in [
             (ArrowPayloadType::UnivariateMetrics, root.finish()),
@@ -201,6 +224,7 @@ mod tests {
             )
             .unwrap(),
             by_service: deltas,
+            publication: None,
             late_points: 3,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(1)),
             replay_from: None,
@@ -220,7 +244,7 @@ mod tests {
                 BTreeMap::from([("api", 7), ("db", large)]),
             ),
         ] {
-            let body = decode_metrics(head.project_metrics(requested).unwrap().into());
+            let body = decode_metrics(head.project_metrics(requested, None).unwrap().into());
             let [resource] = body.resource_metrics.as_slice() else {
                 panic!("expected one output resource")
             };
