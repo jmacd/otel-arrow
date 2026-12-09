@@ -99,6 +99,9 @@ the same deliverables; a chapter may cover several related items.
   projections. The [push walkthrough](metrics-integrator/examples.md#f2-did-retrying-a-minute-count-it-twice)
   connects each edge to the OTAP receiver. The loopback fixture drops an
   exporter ACK before the edge cursor is durable and repeats the point after restart.
+  The [offline reader runbook](metrics-integrator/operations.md#manage-an-edge-push-reader)
+  covers registration at a retained cut, forward resync and retirement.
+  The lifecycle fixture reuses a retired name and rejects its old ACK.
 - [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
   [recording-rule front ends][rfc] and the independent Prometheus ingress
   start-time fix. Negotiate progressive refinement, gauge histograms and

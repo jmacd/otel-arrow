@@ -45,15 +45,17 @@ enum Delivery {
 
 pub(super) struct Push {
     config: PushConfig,
+    generation: NonZeroU64,
     delivery: Delivery,
     attempt: u64,
     warned_nack: bool,
 }
 
 impl Push {
-    pub fn new(config: PushConfig) -> Self {
+    pub fn new(config: PushConfig, generation: NonZeroU64) -> Self {
         Self {
             config,
+            generation,
             delivery: Delivery::Ready,
             attempt: 0,
             warned_nack: false,
@@ -106,7 +108,7 @@ impl Push {
         let Some(metrics) = counter.push_points(seq).map_err(|e| fatal(handler, e))? else {
             // This sealed delta has no points: there is no remote message to acknowledge.
             return counter
-                .advance_push(seq)
+                .advance_push(self.generation, seq)
                 .await
                 .map_err(|e| fatal(handler, e));
         };
@@ -120,7 +122,11 @@ impl Push {
         );
         handler.subscribe_to(
             Interests::ACKS | Interests::NACKS,
-            smallvec::smallvec![seq.get().into(), attempt.into()],
+            smallvec::smallvec![
+                self.generation.get().into(),
+                seq.get().into(),
+                attempt.into()
+            ],
             &mut data,
         );
         match handler.try_admit_message_with_source_node_to(self.config.output.clone(), data)? {
@@ -151,10 +157,13 @@ impl Push {
         else {
             return None;
         };
-        let [seq, id] = calldata.as_slice() else {
+        let [generation, seq, id] = calldata.as_slice() else {
             return None;
         };
-        (u64::from(*seq) == sequence.get() && u64::from(*id) == attempt).then_some(sequence)
+        (u64::from(*generation) == self.generation.get()
+            && u64::from(*seq) == sequence.get()
+            && u64::from(*id) == attempt)
+            .then_some(sequence)
     }
 
     pub async fn ack(
@@ -164,7 +173,7 @@ impl Push {
         handler: &EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
         counter
-            .advance_push(seq)
+            .advance_push(self.generation, seq)
             .await
             .map_err(|e| fatal(handler, e))?;
         self.delivery = Delivery::Ready;

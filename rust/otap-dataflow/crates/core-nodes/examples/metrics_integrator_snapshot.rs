@@ -5,7 +5,8 @@
 
 use otel_arrow_dfe_core_nodes::exporters::http_pull::SnapshotRouteConfig;
 use otel_arrow_dfe_core_nodes::processors::metrics_integrator::{
-    CounterRule, CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
+    CounterCommit, CounterRule, CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
+    PushReaderEdit, PushReaderGuard,
 };
 use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{CounterIngress, Dialect, LineCounts};
 use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
@@ -24,7 +25,121 @@ const MINUTE: u64 = 60_000_000_000;
 const FIXTURE_EPOCH: u64 = MINUTE;
 const RAW_CAPACITY: u64 = 256 << 20;
 const TIMEOUT_MS: NonZeroU32 = NonZeroU32::new(5000).expect("positive example timeout");
-const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS] | provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS | serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml";
+const USAGE: &str = "\
+seed|seed-udp NEW_DIRECTORY INCARNATION
+serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]
+provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS
+serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml
+push-status STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES
+push-register STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD genesis|CUT
+push-resync STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD CUT
+push-retire|push-abandon-unread STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD";
+
+fn parse_guard(token: &str) -> Result<PushReaderGuard, Box<dyn Error>> {
+    let mut fields = token.split(':');
+    let (Some(inc), Some(generation), Some(through), Some(head), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err("use the incarnation:generation:through:head guard from push-status".into());
+    };
+    Ok(PushReaderGuard {
+        incarnation: inc.parse()?,
+        generation: generation.parse()?,
+        through: through.parse()?,
+        head: head.parse()?,
+    })
+}
+
+async fn push_command(
+    mode: &str,
+    directory: &Path,
+    incarnation: u128,
+    args: &[String],
+) -> Result<(), Box<dyn Error>> {
+    let [instance, epoch, capacity, args @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let cut = |s: &str| {
+        Ok::<_, std::num::ParseIntError>(CounterCommit {
+            incarnation,
+            sequence: s.parse()?,
+        })
+    };
+    let edit = match (mode, args) {
+        ("push-status", []) => None,
+        ("push-register", [name, guard, baseline]) => Some((
+            name,
+            parse_guard(guard)?,
+            PushReaderEdit::RegisterAfter(if baseline == "genesis" {
+                None
+            } else {
+                Some(cut(baseline)?)
+            }),
+        )),
+        ("push-resync", [name, guard, baseline]) => Some((
+            name,
+            parse_guard(guard)?,
+            PushReaderEdit::ResyncThrough(cut(baseline)?),
+        )),
+        ("push-retire", [name, guard]) => Some((name, parse_guard(guard)?, PushReaderEdit::Retire)),
+        ("push-abandon-unread", [name, guard]) => {
+            Some((name, parse_guard(guard)?, PushReaderEdit::AbandonUnread))
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let root = StateDirectory::open_existing(directory)?;
+    let mut writer = FirstCounter::resume_in(
+        &root,
+        instance,
+        incarnation,
+        capacity.parse()?,
+        epoch.parse()?,
+    )
+    .await?;
+    if let Some((name, guard, action)) = edit {
+        writer.edit_push_reader(name, guard, action).await?;
+    }
+    let status = writer.push_reader_status()?;
+    let PushReaderGuard {
+        incarnation,
+        generation,
+        through,
+        head,
+    } = status.guard;
+    let state = match (status.output, status.retired_at) {
+        (None, _) => "unregistered",
+        (_, Some(_)) => "retired",
+        _ => "active",
+    };
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "instance={instance} state={state} output={} baseline={} through={through} head={head} guard={incarnation}:{generation}:{through}:{head}",
+        status.output.unwrap_or("-"),
+        status.baseline
+    )?;
+    if let Some(p) = status.retired_at {
+        writeln!(out, "retired_at={p} abandoned_windows={}", p - through)?;
+    }
+    if let Some(floor) = status.earliest {
+        writeln!(out, "earliest={floor}")?;
+        for seq in floor.get()..=head {
+            let c = writer
+                .checkpoint_at(seq.try_into()?)?
+                .ok_or("missing retained checkpoint")?;
+            write!(out, "cut={seq} end_unix_nano={}", c.boundary)?;
+            match c.intermediate_identity() {
+                Some((writer, rev)) => writeln!(out, " __spatial={writer} __temporal={rev}")?,
+                None => writeln!(out, " unstamped")?,
+            }
+        }
+    }
+    Ok(())
+}
 
 fn utc_now() -> Result<u64, Box<dyn Error>> {
     Ok(SystemTime::now()
@@ -157,6 +272,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 FirstCounter::resume_in(&root, instance, incarnation, RAW_CAPACITY, epoch.parse()?)
                     .await?;
             serve(writer, instance, route_file).await?;
+        }
+        (
+            "push-status" | "push-register" | "push-resync" | "push-retire" | "push-abandon-unread",
+            _,
+        ) => {
+            push_command(mode, Path::new(directory), incarnation, rest).await?;
         }
         _ => return Err(USAGE.into()),
     }

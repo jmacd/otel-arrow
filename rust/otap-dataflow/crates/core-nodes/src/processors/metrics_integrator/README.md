@@ -59,11 +59,12 @@ the writer and point revision. Default readers keep their final labels.
 
 With `push_reader: {output: region}`, declare `outputs: ["region"]` and
 connect `record["region"]` to one destination, normally `exporter:otap`.
-The writer sends sealed intermediate **deltas** on that port. The reader
-starts at commit one and resumes at its last durable completion. Keep the
-port name and logical destination stable across restarts. Without this
-option the processor remains terminal. See [push delivery][delivery] for
-backpressure and failure behavior.
+The writer sends sealed intermediate **deltas** on that port. First
+registration starts at commit one unless an operator [registers the reader
+at a retained cut][lifecycle]. Restart resumes at the saved position. Keep
+the port name and logical destination stable; retire the reader before
+removing its configuration. See [push delivery][delivery] for backpressure
+and failure behavior.
 
 ## Examples
 
@@ -109,6 +110,7 @@ wire assignments here.
 [config]: ../../../../../configs/statsd-integrator.yaml
 [region]: ../../../../../configs/otap-regional-integrator.yaml
 [delivery]: ../../../../../docs/metrics-integrator/readers.md#edge-push-delivery
+[lifecycle]: ../../../../../docs/metrics-integrator/operations.md#manage-an-edge-push-reader
 [rule]: ../../../../../docs/metrics-integrator/queries.md
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

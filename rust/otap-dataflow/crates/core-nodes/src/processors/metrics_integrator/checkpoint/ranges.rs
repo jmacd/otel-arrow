@@ -25,7 +25,7 @@ pub(super) type ReadObject<'a> =
 pub(super) struct Store {
     pub files: ReplayCheckpoint,
     pub live: Catalog,
-    pub push: Option<PushCursor>,
+    pub push: Option<Box<PushCursor>>,
 }
 
 impl Store {

@@ -32,6 +32,7 @@ mod ranges;
 mod reader;
 mod snapshot;
 use cursor::PushCursor;
+pub use cursor::{PushReaderEdit, PushReaderGuard, PushReaderStatus};
 use publication::Publication;
 pub(super) use publication::check_spatial_id;
 use ranges::{Catalog, ReadObject, ServiceRange, Store};
@@ -96,6 +97,14 @@ pub struct CounterCheckpoint {
 }
 
 impl CounterCheckpoint {
+    /// Writer and revision carried by intermediate points at this cut, if stamped.
+    #[must_use]
+    pub fn intermediate_identity(&self) -> Option<(&str, i64)> {
+        self.publication
+            .as_ref()
+            .map(|p| (p.spatial.as_str(), p.temporal))
+    }
+
     fn recovery_start(&self) -> Result<RecoveryStart, JournalError> {
         let segment = SegmentSeq::new(self.keep_from);
         if self.keep_from == 0 {
@@ -319,7 +328,7 @@ fn head_bundle(
     retained: &mut Catalog,
 ) -> Result<IndexedCut, JournalError> {
     let publication = result.and_then(|s| s.publication.as_ref());
-    let push = store.push.as_ref().filter(|_| latest);
+    let push = store.push.as_deref().filter(|_| latest);
     let manifest = serde_json::to_string(&Manifest {
         incarnation,
         epoch_start,
@@ -726,7 +735,7 @@ fn publish(
     }
     let files = store.files.publish_with_objects(segment, |reader, read| {
         let (actual, slots, push) = load(rule, reader, incarnation, epoch, read)?;
-        if actual != history || slots != live || push != store.push {
+        if actual != history || slots != live || push.as_ref() != store.push.as_deref() {
             return Err(JournalError::Invalid("checkpoint readback mismatch"));
         }
         Ok(())
@@ -969,7 +978,12 @@ impl FirstCounter {
                         head.last().map(AsRef::as_ref),
                     ))
                 });
-                Ok((start, (Store { files, live, push }, head, admission)))
+                let store = Store {
+                    files,
+                    live,
+                    push: push.map(Box::new),
+                };
+                Ok((start, (store, head, admission)))
             },
             move |(_, head, admission), ordinal, input| {
                 if let Some(admission) = admission {

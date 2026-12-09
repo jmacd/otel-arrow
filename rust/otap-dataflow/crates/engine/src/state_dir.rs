@@ -69,6 +69,12 @@ struct Inner {
 #[derive(Clone, Debug)]
 pub struct StateDirectory(Arc<Inner>);
 
+#[derive(Clone, Copy)]
+enum OpenMode {
+    Provision,
+    Existing,
+}
+
 impl StateDirectory {
     /// Provisions an absolute root at startup (blocking; Linux only).
     ///
@@ -76,6 +82,16 @@ impl StateDirectory {
     /// and syncs all parents and the root, including existing entries.
     /// Leaves partial state on failure. Never call this for live recovery.
     pub fn provision(path: &Path) -> Result<Self, StateDirectoryError> {
+        Self::open(path, OpenMode::Provision)
+    }
+
+    /// Validate and open an existing root under the same trust policy and
+    /// durability barriers as provisioning, without creating missing components.
+    pub fn open_existing(path: &Path) -> Result<Self, StateDirectoryError> {
+        Self::open(path, OpenMode::Existing)
+    }
+
+    fn open(path: &Path, mode: OpenMode) -> Result<Self, StateDirectoryError> {
         otel_arrow_dfe_config::engine::state_dir::validate_state_dir(path).map_err(|reason| {
             StateDirectoryError::InvalidPath {
                 path: path.to_owned(),
@@ -84,10 +100,11 @@ impl StateDirectory {
         })?;
         #[cfg(target_os = "linux")]
         {
-            linux::provision(path, &mut |directory, _| directory.sync_all())
+            linux::open_root(path, mode, &mut |directory, _| directory.sync_all())
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = mode;
             Err(StateDirectoryError::UnsupportedPlatform {
                 path: path.to_owned(),
             })
@@ -178,8 +195,9 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn provision(
+    pub(super) fn open_root(
         path: &Path,
+        mode: OpenMode,
         sync: &mut impl FnMut(&File, &Path) -> std::io::Result<()>,
     ) -> Result<StateDirectory, StateDirectoryError> {
         let uid = geteuid().as_raw();
@@ -213,7 +231,7 @@ mod linux {
             let mut created = false;
             let child = match openat(&parent, name, DIRECTORY_OPEN_FLAGS, Mode::empty()) {
                 Ok(fd) => fd,
-                Err(Errno::ENOENT) => {
+                Err(Errno::ENOENT) if matches!(mode, OpenMode::Provision) => {
                     match mkdirat(&parent, name, Mode::S_IRWXU) {
                         Ok(()) => created = true,
                         Err(Errno::EEXIST) => (),

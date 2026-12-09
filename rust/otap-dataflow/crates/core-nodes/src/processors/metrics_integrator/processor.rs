@@ -54,11 +54,17 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
     clock: C,
     push: Option<PushConfig>,
 ) -> Result<CounterProcessor<C>, JournalError> {
-    if counter.push_output()? != push.as_ref().map(|p| p.output.as_ref()) {
-        return Err(JournalError::Invalid(
-            "processor must bind the stored push reader",
-        ));
-    }
+    let push = match (counter.push_binding()?, push) {
+        (None, None) => None,
+        (Some((name, generation)), Some(config)) if name == config.output => {
+            Some(Push::new(config, generation))
+        }
+        _ => {
+            return Err(JournalError::Invalid(
+                "processor must bind the stored push reader",
+            ));
+        }
+    };
     Ok(CounterProcessor {
         counter,
         clock,
@@ -68,7 +74,7 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
             .map_err(|_| JournalError::Invalid("lateness exceeds the timestamp range"))?,
         revision: None,
         pressured: false,
-        push: push.map(Push::new),
+        push,
     })
 }
 

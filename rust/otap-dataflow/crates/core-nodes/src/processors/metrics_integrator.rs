@@ -16,7 +16,8 @@ mod processor;
 mod regional;
 pub use checkpoint::{
     CounterCheckpoint, CounterCommit, CounterPoint, CounterReadLease, CounterReader,
-    CounterSnapshot, CounterSourceConfig, CounterTemporality, FirstCounter,
+    CounterSnapshot, CounterSourceConfig, CounterTemporality, FirstCounter, PushReaderEdit,
+    PushReaderGuard, PushReaderStatus,
 };
 pub use counter_pane::CounterRule;
 pub use journal::InputJournal;

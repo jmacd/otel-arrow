@@ -9,6 +9,7 @@ use std::num::NonZeroU16;
 
 const EPOCH: u64 = 5 * MINUTE;
 
+mod lifecycle;
 #[cfg(feature = "otap")]
 mod link;
 

@@ -63,10 +63,11 @@ metrics with arbitrary peer addresses, series attributes or commit IDs.
 
 - **A follower is behind.** Compare its durable cursor with the retained
   head and floor. If the suffix is available, restore the link and let it
-  retry. For a capable region compare its durable contiguous writer position
-  to the edge cursor: an ACK may have been lost. Keep the same publication
-  identity. An unaware push destination instead advances on the **exporter
-  pipeline ACK** and is at-least-once. Prefer cumulative output there; if
+  retry. The ordinary edge push reader advances on the **exporter pipeline
+  ACK**; if a regional admission succeeded but the ACK was lost, retry the
+  same stamped points. A contiguous writer position applies only to the
+  optional whole-publication feed. An unaware push destination is at-least-once.
+  Prefer cumulative output there; if
   delta is chosen, count possible duplicate delivery for each retried commit.
   With refinement, withhold and count post-seal corrections to unaware peers;
   do not fold them into later windows.
@@ -88,3 +89,48 @@ metrics with arbitrary peer addresses, series attributes or commit IDs.
   or silently choose a fresh namespace. If durable state is deliberately
   abandoned, fence the old incarnation and agree on non-overlapping coverage
   before resuming [publication](publication.md).
+
+### Manage an edge push reader
+
+Stop the edge pipeline. Use the `metrics_integrator_snapshot` binary from
+the [walkthrough](examples.md#run-the-registered-writer) on Linux with the
+same state root, incarnation, instance, epoch and `raw_capacity_bytes` as the
+writer. Each command reopens the existing store under its exclusive writer
+lock. A mistyped root or instance is an error.
+
+```sh
+edge_push() {
+  action=$1; shift
+  "$snapshot" "$action" "$INTEGRATOR_STATE_DIR" 42 edge \
+    "$INTEGRATOR_EPOCH_NS" 268435456 "$@"
+}
+edge_push push-status
+```
+
+Status prints the output name, state, last agreed `baseline`, consumed
+`through`, published `head`, and each retained cut's end time and point
+identity. `guard` identifies the observed incarnation, reader generation,
+consumed position and head. Copy it from this edge for **one** edit.
+If it is stale or a write reports an uncertain outcome, inspect again
+before deciding whether any action is still necessary.
+
+| Action after `edge_push` | Effect |
+| --- | --- |
+| `push-register OUTPUT GUARD CUT` | Start an unregistered or retired reader **after** the selected retained, stamped cut. Use `genesis` to send from commit one if the complete stamped suffix remains. |
+| `push-resync OUTPUT GUARD CUT` | Advance an active reader to a newer retained, stamped cut after agreeing on coverage with the destination. The next send is `CUT+1`. |
+| `push-retire OUTPUT GUARD` | Retire a caught-up reader. If `through < head`, restore the link and drain it first. |
+| `push-abandon-unread OUTPUT GUARD` | Retire while deliberately giving up the entire inspected interval `(through, head]`. Status preserves `through` and reports the head at retirement. |
+
+For example, suppose an unregistered edge retains cuts 20 and 21 and the
+destination already covers through 20. With the guard printed by
+`push-status`, use `edge_push push-register region "$guard" 20`, configure
+`push_reader.output: region` and start the pipeline. It sends 21 first.
+The baseline records an operator agreement, not a transfer or a remote ACK.
+If the destination still needs expired windows, restore that history or
+explicitly account for the gap before choosing a baseline.
+
+After retirement, remove `push_reader`, its output port and the connection
+before starting a terminal edge. Retirement releases the pending windows
+without changing scrape values. Reusing the name requires explicit
+registration; an old completion cannot acknowledge the new registration.
+Back up the stopped store before a lifecycle edit if you need to downgrade.

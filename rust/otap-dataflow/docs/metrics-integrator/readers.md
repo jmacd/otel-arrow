@@ -118,12 +118,16 @@ closed output or missing completion at the ACK deadline stops the writer
 with its cursor retained. Fix the destination and restart. With two
 unconsumed windows, the edge pauses intake and publication before it can
 evict an owed delta; local scrapes still serve the last published cut.
-UDP delivery during a pause is not guaranteed. Initial registration
-requires history from commit one; an expired position is an error.
-Removing or renaming a saved reader is also an error, not retirement.
+UDP delivery during a pause is not guaranteed. First registration from
+pipeline configuration starts at commit one and requires its history.
+On a mature edge, [register offline at an agreed retained cut][lifecycle]
+to send only the following windows. The same tool can resync or retire
+the named reader. Dropping or changing an active name in configuration
+fails startup; a retired name stays retired until explicitly registered.
 Back up the stopped store before enabling push if you need to downgrade.
 
 [regional]: ../../configs/otap-regional-integrator.yaml
+[lifecycle]: operations.md#manage-an-edge-push-reader
 
 ## Limits, gaps and acknowledgement
 

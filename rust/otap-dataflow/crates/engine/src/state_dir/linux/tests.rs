@@ -30,6 +30,27 @@ fn mode(path: &Path, permissions: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions)).unwrap();
 }
 
+/// Scenario: An offline operator opens a mistyped nested path, a symlink, then an existing private root.
+/// Guarantees: No missing component is created, links are rejected, and a valid open identifies the provisioned directory.
+#[test]
+fn existing_root_never_provisions() {
+    let temp = fixture();
+    let missing = temp.path().join("typo");
+    assert!(matches!(
+        StateDirectory::open_existing(&missing.join("child")),
+        Err(StateDirectoryError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(!missing.exists());
+    let path = temp.path().join("edge");
+    let provisioned = StateDirectory::provision(&path).unwrap();
+    symlink(&path, &missing).unwrap();
+    assert!(StateDirectory::open_existing(&missing).is_err());
+    let opened = StateDirectory::open_existing(&path).unwrap();
+    let before = fstat(provisioned).unwrap();
+    let after = fstat(opened).unwrap();
+    assert_eq!((before.st_dev, before.st_ino), (after.st_dev, after.st_ino));
+}
+
 fn subprocess(case: &str, path: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     let _ = command
@@ -173,7 +194,7 @@ fn interrupted_provisioning_repeats_all_barriers() {
     let temp = fixture();
     let path = temp.path().join("one/two");
     let mut barriers = Vec::new();
-    let _ = provision(&path, &mut |_, p| {
+    let _ = open_root(&path, OpenMode::Provision, &mut |_, p| {
         barriers.push(p.to_owned());
         Ok(())
     })
@@ -192,7 +213,7 @@ fn interrupted_provisioning_repeats_all_barriers() {
             // creation; production provisioning never deletes partial state.
             std::fs::remove_dir_all(temp.path().join("one")).unwrap();
             let mut calls = 0;
-            let error = provision(&path, &mut |_, _| {
+            let error = open_root(&path, OpenMode::Provision, &mut |_, _| {
                 let index = calls;
                 calls += 1;
                 if index == fail_at {
@@ -231,7 +252,7 @@ fn interrupted_provisioning_repeats_all_barriers() {
 fn detects_observed_substitution() {
     let temp = fixture();
     let path = temp.path().join("root");
-    let error = provision(&path, &mut |_, p| {
+    let error = open_root(&path, OpenMode::Provision, &mut |_, p| {
         if p == temp.path() {
             std::fs::rename(&path, temp.path().join("moved"))?;
             std::fs::create_dir(&path)?;
@@ -302,7 +323,7 @@ fn subprocess_entry() {
     let path = PathBuf::from(std::env::var_os("OTAP_STATE_TEST_PATH").unwrap());
     match case.as_str() {
         "interrupt" => {
-            let _ = provision(&path, &mut |_, p| {
+            let _ = open_root(&path, OpenMode::Provision, &mut |_, p| {
                 if Some(p) == path.parent() {
                     std::process::exit(73);
                 }
@@ -342,7 +363,7 @@ fn subprocess_entry() {
                 drop(root);
                 assert_eq!(count(), before);
                 assert!(
-                    provision(&path, &mut |_, directory| {
+                    open_root(&path, OpenMode::Provision, &mut |_, directory| {
                         assert!(count() <= before + 2);
                         if Some(directory) == path.parent() {
                             Err(std::io::Error::from_raw_os_error(5))
@@ -438,7 +459,7 @@ fn rejects_unexpected_traversal_component() {
     let temp = fixture();
     let path = temp.path().join("..");
     assert!(matches!(
-        provision(&path, &mut |_, _| Ok(())),
+        open_root(&path, OpenMode::Provision, &mut |_, _| Ok(())),
         Err(StateDirectoryError::InvalidPath { path: rejected, .. }) if rejected == path
     ));
 }
