@@ -1,11 +1,11 @@
 # Proposed Delta publication mode for the Parquet exporter
 
-[Placement RFC] | [Worklist], B1-B3 and C1-C2
+[Placement RFC] | [Worklist], B1-B3, C1-C2 and H1-H2
 
 **First deliverable:** one integrator output fixture, one exporter, one
-independent reader. Keep plain `exporter:parquet` as the default. Add Delta
-publication as an opt-in mode behind an optional Cargo feature, reusing the
-existing storage configuration. This plan does not assign configuration keys.
+independent reader. Keep plain `exporter:parquet` as the default. Bind the
+optional `parquet_committer` capability to a Delta provider, reusing the
+existing storage configuration. Only the provider needs the Kernel dependency.
 The fixture runs without Dicer, a live integrator, or a cloud account.
 
 ## Boundary with placement
@@ -42,12 +42,21 @@ The fixture runs without Dicer, a live integrator, or a cloud account.
    provisioned schemas. Reuse an object-store client or prove equivalent
    URI roots, conditional writes and credentials in the selected engine.
 4. **Publish and read.** After all required payload commits, append the group
-   to a manifest table with its stable ID, destination, join namespace(s),
-   exact file set and payload table versions. Only the manifest receipt
-   completes the group. Readers pin one manifest version and select those
-   files at the named versions. A payload snapshot alone can contain files
-   from *other* groups still in progress. Retain referenced versions/files
-   for the promised read horizon; coordinate cleanup with in-flight intents.
+   to a manifest table with its stable ID, logical shard, effective placement
+   revision, integrator snapshot, coverage, join namespace(s), exact file set
+   and payload table identities/versions. A seal-only entry needs no payload
+   commit. Only the manifest receipt completes the group. Readers pin one
+   manifest version and use [Kernel time travel] for each payload table.
+   A payload snapshot alone can contain files from *other* groups still in
+   progress. Apply exact row predicates after [Kernel file pruning] and
+   verify physical-to-logical mappings, including partition columns.
+
+Compaction and vacuum must respect retained read tokens and in-flight intents:
+keep the referenced log history and data files for the promised horizon.
+Evaluate carrying a stable publication-group ID on rows so a newer manifest
+can identify the same data in rewritten files. That ID cannot restore an
+expired snapshot. Retain exact nanosecond coordinates independently of Delta's
+microsecond timestamp type.
 
 The [Kernel transaction API] includes `with_transaction_id(app_id, version)`
 to record a Delta `SetTransaction` action. Evaluate it for **one publication
@@ -89,5 +98,7 @@ establish that property.
 [ID generator]: ../../crates/core-nodes/src/exporters/parquet_exporter/idgen.rs
 [writer manager]: ../../crates/core-nodes/src/exporters/parquet_exporter/writer.rs
 [upstream project]: https://github.com/delta-io/delta-kernel-rs
+[Kernel time travel]: https://docs.rs/delta_kernel/0.31.0/delta_kernel/snapshot/struct.SnapshotBuilder.html#method.at_version
+[Kernel file pruning]: https://docs.delta.io/kernel/rust/reading/building_a_scan.html
 [Kernel transaction API]: https://docs.rs/delta_kernel/0.31.0/delta_kernel/transaction/struct.Transaction.html
 [Kernel's commit outcomes]: https://docs.rs/delta_kernel/0.31.0/delta_kernel/transaction/enum.CommitResult.html

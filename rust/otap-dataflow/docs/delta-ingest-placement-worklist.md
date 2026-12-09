@@ -27,6 +27,7 @@ peer reports  -> embedded Assigner -> versioned map -> both routers
 | G1 | Single-ingestor CPU sharding before journal admission | A fixtures, integrator and [RFC 0006] topic transfer/dispatch |
 | G2 | Add independently routed Parquet publication | G1, C receipts and D output routing |
 | G3 | Route input across ingestor peers | G1 and recoverable input ownership |
+| H1-H2 | Pinned single- and multi-shard reads; one recording-rule fixture | B-C publication, shard history and integrator seal metadata |
 
 ### A. Specify the metric and its destination
 
@@ -184,6 +185,25 @@ peer reports  -> embedded Assigner -> versioned map -> both routers
   enabling input reassignment, demonstrate recovery of accepted input and
   integrator state at the new owner with the old owner fenced. A publisher
   move from G2 is not evidence that an input shard can move safely.
+
+### H. Read and record across shards
+
+- [ ] **H1. Read a retained cluster snapshot.** Give the DataFusion reader
+  one manifest token. Look up a single series, then select two metric names
+  across a placement change. Open each referenced payload table at its own
+  version; apply exact predicates and reconstruct OTAP joins within `_part_id`.
+  Report an expired token or missing referenced file as an error. Verify that
+  two points one nanosecond apart remain distinct after the Delta round trip.
+- [ ] **H2. Record an error ratio.** Put `requests` and `errors` on separate
+  shards for `service=api`. Publish 100 requests for the window ending at
+  12:05. Delay the errors seal: the rule must wait or report incomplete
+  coverage. Then publish an explicit empty seal. At that token, ordinary
+  vector matching yields no ratio; a separate observed zero would yield 0.
+  Under a revision-aware policy, publish a late count of 2 errors. The new
+  token yields 0.02, and replaying the old token still yields no sample.
+  Re-evaluating the same rule generation, boundary and input token must
+  not append another logical result. Use recorded publications to exercise
+  this contract before depending on a PromQL front end or a live cluster.
 
 ## Scope decisions
 

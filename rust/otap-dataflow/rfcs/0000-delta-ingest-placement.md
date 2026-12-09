@@ -143,10 +143,10 @@ The proposed engine-defined capability has two operations:
 
 - `prepare(destination, schema)` returns a validated write plan, including
   table schema and partition values, **before** the exporter opens files.
-- `publish(publication_id, closed_files)` publishes the complete OTAP group
-  described by its file metadata and returns a durable receipt. A retry of
-  the same publication returns its original receipt; different contents
-  under the same ID are an error.
+- `publish(publication, closed_files)` publishes the complete OTAP group and
+  returns a durable receipt. The publication carries its stable ID, source
+  snapshot and coverage. A seal can have an empty file set. A retry returns
+  the original receipt; different contents under the same ID are an error.
 
 The exporter retains its per-core Arrow batches, buffering and Parquet writer.
 Only the Delta provider needs the Kernel dependency. Neither operation selects
@@ -172,6 +172,33 @@ the original window. A publication ID answers whether *this export* committed.
 It is neither the point's identity nor a claim that blind Parquet appends
 enforce row uniqueness. Readers aggregating integrator output must preserve
 these distinctions.
+
+### One read token for a standing query
+
+Use the manifest table identity and version as the cluster read token. For
+the requested names and event-time range, that snapshot identifies the
+expected shards on either side of a placement change, their published
+integrator cuts (writer, incarnation and commit), and the exact payloads to
+scan. Pin it once for the whole evaluation, whether it selects one metric or
+joins several. Shards publish independently; the reader consults retained
+placement history at that cut, not the current Clerk or each table's latest
+version.
+
+A repeatable snapshot can still be incomplete for 12:05. A sealed recording
+rule waits for published coverage through its boundary from every required
+shard, or reports the gap. A shard can explicitly seal a window with no
+points. Silence is not a seal, and an empty series is not a measured zero.
+Publish a seal only once all output it covers is visible at the same or an
+earlier manifest version.
+
+For example, the [query-rule design] could lower a supported PromQL
+expression for error ratio by service into a typed DataFusion plan. Scan
+`errors` and `requests` at the same token, resolve revisions and counter
+changes per contributor, sum each branch by service and window, then join
+and divide. Record the lower-cardinality result with the rule generation
+and input token as provenance, not metric labels. An accepted late correction
+produces a later view; the original token still reproduces the old result
+within retention. This is a proposed reader, not general PromQL support.
 
 ### Acknowledgement and recovery
 
@@ -273,6 +300,7 @@ local data would each add a different correctness contract.
 [implementation worklist]: ../docs/delta-ingest-placement-worklist.md
 [Parquet publication plan]: ../docs/delta-ingest-placement/parquet-publication.md
 [metrics integrator]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
+[query-rule design]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-query-defined-metric-rules.md
 [durable buffer]: ../crates/core-nodes/src/processors/durable_buffer_processor/README.md
 [Quiver]: ../crates/quiver/README.md
 [Parquet exporter]: ../crates/core-nodes/src/exporters/parquet_exporter/README.md
