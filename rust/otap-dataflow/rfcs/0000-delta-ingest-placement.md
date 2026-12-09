@@ -9,19 +9,18 @@ Tracking Issue: Pending
 
 ## Summary
 
-Run one StatefulSet of peers. Each peer can run a [metrics integrator], route
-its published OTAP points, write them locally or for another peer, and propose
-placement changes. Integrators determine what points mean; placement groups
-output into large Parquet files; Delta Lake publishes those files in shared
-storage for independent readers. Operators deploy neither an external Assigner
-nor a broker. The [implementation worklist] and [Parquet publication plan]
-describe proposed work, not shipped capabilities.
+Start with one ingestor. Route incoming metric names to CPU-local journals,
+where each [metrics integrator] evaluates the observations it accepts.
+Routing delivers points intact; the integrator owns identity, temporality,
+aggregation and revisions. The first scaling milestone needs neither a
+cluster nor Delta. Later, the same tenant-scoped metric name selects an
+ingestor peer and then a core within it.
 
-First deliver a single publisher with an optional Delta committer. Then
-integrate Dicer at the **output** of the metrics integrator. The input to
-placement is aligned temporal OTAP data; how the integrator schedules or
-exposes that output belongs to the integrator RFC. Choosing how to embed
-the Scala assignment algorithm is a separate research decision.
+Output placement is independent: route already evaluated OTAP points to a
+preferred Parquet publisher and use Delta to make complete output visible.
+Peers in one StatefulSet operate the Assigner themselves. The
+[implementation worklist] and [Parquet publication plan] describe proposed
+work, not shipped capabilities.
 
 ## Motivation
 
@@ -32,12 +31,21 @@ self-hosted service needs a way to combine these capabilities across machines:
 accept traffic at any healthy endpoint, form reasonably sized files even when
 ingress is spread across agents, and add query capacity without moving data.
 
-An exclusive writer per shard would make failover harder than this use case
-requires. If two writers publish distinct batches for the same shard, both
+An exclusive Parquet publisher per shard would make failover harder than
+necessary. If two writers publish distinct batches for the same shard, both
 belong in the query result. The initial contract is at-least-once ingestion
 into an unordered collection, not a broker with ordered partition offsets.
 
 ## Guide-level explanation
+
+Suppose one receiver accepts `requests` and `errors` in the same OTAP batch.
+Partition the batch by metric `name` before any integrator journals it. A
+pod-wide assignment maps `(verified tenant, requests)` to core 0 and
+`(verified tenant, errors)` to core 1. Each fragment keeps its resource,
+scope, points, attributes and children. All attribute sets of `requests` go
+to core 0 initially; the router need not understand how to combine them.
+In durable mode the receiver reports success after **both** owner journals
+accept their fragments. Enqueueing to an in-process topic is not admission.
 
 An integrator is a **metric writer**. Its `__spatial` identifies the writer;
 `__temporal` distinguishes revisions of a point in the same event-time window.
@@ -64,16 +72,27 @@ attributes, start/end timestamps, writer, revision, value and flags.
 
 A one-agent deployment exercises the entire export contract without a network
 hop. It is the baseline against which to measure any benefit of placement.
-Adding peers lets independent integrator instances contribute to the same
-dataset. Distributing raw observations that need a shared writer baseline is
-a separate aggregation decision; this map places already evaluated output.
+Adding a preferred publisher changes where output files are written. Adding
+an ingestor changes where input can be evaluated; it needs the stronger
+ownership contract below.
 
 ## Reference-level explanation
+
+### Input affinity before the journal
+
+Start with a fixed map from logical name shards to core slots. All ingress
+workers use that map, including on retry or restart. If a slot is unavailable,
+apply backpressure or return a retryable failure rather than send a cumulative
+reading to a fresh baseline. A future cluster map adds a peer lookup before
+local dispatch. Before reassigning a live input shard, fence the former owner
+and make its accepted journal tail and integrator checkpoint recoverable at
+the successor. A new output window alone does not establish that handoff.
 
 ### Storage is the coordination protocol
 
 | State | Where it lives | Who uses it |
 | --- | --- | --- |
+| Input name shards | Fixed local assignment for the first milestone | All ingress workers dispatch to the same core and journal for a name. |
 | Pending bundles, WAL, local replay progress | Quiver on the writer's disk | The writer and its local recovery path |
 | Membership and load | Small control records in shared storage | Each agent publishes its endpoint, incarnation, readiness, and load, including an idle heartbeat |
 | Preferred publishers | A versioned map with effective window boundaries in a control table | Peers propose conditional updates; routers cache committed maps |
@@ -156,11 +175,11 @@ these distinctions.
 
 ### Acknowledgement and recovery
 
-The existing durable buffer acknowledges upstream after the local WAL write.
-That remains useful for local durability, but placing it before a Delta
-exporter does **not** make that acknowledgement remote-durable. This service
-must preserve the association between the ingress request and its pending
-bundles until the remote publication receipt arrives.
+Input and output have different acknowledgment boundaries. On input, wait
+for durable admission at every selected integrator. On output, retain the
+association between a snapshot delivery and its fragments until their Delta
+publication receipts arrive. A local WAL acknowledgment on the output path
+does not establish remote publication.
 
 | Event | Required outcome |
 | --- | --- |
@@ -189,7 +208,7 @@ Advisory routing also allows short periods of fragmented writes during a move.
 - **Run the Dicer Assigner.** Its Scala service and Rust clients already
   distribute assignments. That is attractive for an existing Dicer deployment;
   it adds a service and a control RPC to a storage-backed installation.
-- **Require an exclusive writer.** Ordered offsets or noncommutative updates
+- **Require an exclusive publisher.** Ordered offsets or noncommutative updates
   would justify fencing. Checking a separate placement table before a blind
   data append leaves a race: the data commit itself must reject a superseded
   writer. This proposal avoids that requirement for unordered telemetry.
@@ -232,8 +251,9 @@ neither backend is a prerequisite for the Parquet committer.
 
 ## Unresolved questions
 
-- Which tenant-scoped key and bucket count group typical ingest traffic
-  well enough to beat always-local writes?
+- When would one hot metric justify subdividing its input shard by selected
+  point attributes? That would require splitting points within a metric row
+  and preserving their child rows. Name-only routing is the starting case.
 - Which OTAP table layout and publication ID let the Delta exporter recover
   an ambiguous commit and expose complete batches most economically?
 - Which control-table operation provides the required revision check on
@@ -247,7 +267,7 @@ neither backend is a prerequisite for the Parquet committer.
 Measured load could justify a more sophisticated placement algorithm without
 changing the ingest or query protocol. Manual or OpAMP-triggered moves would
 use the same conditional map change as automatic moves. Durable consumer
-offsets, exclusive ordered writers, and serving queries over uncommitted
+offsets, exclusive ordered publishers, and serving queries over uncommitted
 local data would each add a different correctness contract.
 
 [implementation worklist]: ../docs/delta-ingest-placement-worklist.md
