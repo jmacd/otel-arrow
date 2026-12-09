@@ -872,8 +872,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let unconnected = config.remove_unconnected_nodes_with_terminals(|urn| {
             self.get_processor_factory_map()
                 .get(urn.as_str())
-                .is_some_and(|factory| factory.wiring_contract.is_terminal())
+                .is_some_and(|factory| factory.wiring_contract.permits_sink())
         });
+        if !unconnected.is_empty() {
+            // Pruning a dead-end destination cannot turn a required output into a sink.
+            self.validate_connection_wiring_contracts(&config)?;
+        }
         for (node_id, node_kind) in &unconnected {
             let kind: Cow<'static, str> = (*node_kind).into();
             otel_info!(
@@ -1364,7 +1368,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         &self,
         config: &PipelineConfig,
     ) -> Result<(), Error> {
-        let mut destinations_by_source_output: HashMap<(NodeName, PortName), HashSet<NodeName>> =
+        let mut outputs_by_source: HashMap<NodeName, HashMap<PortName, HashSet<NodeName>>> =
             HashMap::new();
         for connection in config.connection_iter() {
             let mut destinations: Vec<NodeName> = connection
@@ -1381,17 +1385,17 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             for source in connection.from_sources() {
                 let source_name: NodeName = source.node_id().as_ref().to_string().into();
                 let source_port = source.resolved_output_port();
-                let entry = destinations_by_source_output
-                    .entry((source_name, source_port))
+                let entry = outputs_by_source
+                    .entry(source_name)
+                    .or_default()
+                    .entry(source_port)
                     .or_default();
                 entry.extend(destinations.iter().cloned());
             }
         }
 
-        for ((source, output), destination_set) in destinations_by_source_output {
-            let Some(node) = config.nodes().get(source.as_ref()) else {
-                return Err(Error::UnknownNode { node: source });
-            };
+        for (id, node) in config.node_iter() {
+            let outputs = outputs_by_source.remove(id.as_ref()).unwrap_or_default();
             // Factory availability is checked separately for nodes that participate.
             let urn = node.r#type.as_str();
             let contract = match node.kind() {
@@ -1409,11 +1413,24 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     .map(|f| f.wiring_contract),
             };
             let Some(contract) = contract else { continue };
-            let mut destinations: Vec<NodeName> = destination_set.into_iter().collect();
-            destinations.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
-            contract.validate_output_destinations(&source, &output, &destinations)?;
+            if let Some(port) = contract.required_output(&node.config)
+                && !outputs.contains_key(port)
+            {
+                return Err(Error::ConfigError(Box::new(
+                    otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                        error: format!("node {id} requires a connected output named {port:?}"),
+                    },
+                )));
+            }
+            for (output, destination_set) in outputs {
+                let mut destinations: Vec<NodeName> = destination_set.into_iter().collect();
+                destinations.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+                contract.validate_output_destinations(id, &output, &destinations, &node.config)?;
+            }
         }
-
+        if let Some(node) = outputs_by_source.into_keys().next() {
+            return Err(Error::UnknownNode { node });
+        }
         Ok(())
     }
 

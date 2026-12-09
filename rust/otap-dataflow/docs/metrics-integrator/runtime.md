@@ -175,7 +175,7 @@ processor. Its one scheduler slot is initially due without pdata, then
 re-arms after each turn using a fresh UTC horizon. It publishes at most one
 minute per turn and ignores stale revisions.
 
-The adapter consumes metrics and sends no downstream pdata. It uses the
+The default adapter consumes metrics without forwarding inputs. It uses the
 pipeline codec for encoded input and validates up to 4096 selected counter
 cells per batch, including future cells, before admission. Rules spanning
 multiple batches are still checked at evaluation. Malformed batches receive
@@ -187,8 +187,10 @@ processor without sending an ACK or claiming rejection.
 The [registered processor][node] uses the same adapter. Its YAML declaration
 names a provisioned instance under `engine.state_dir`. Recovery has a
 configurable timeout and completes before any receiver starts. Static config
-validation checks the declaration and rejects outgoing data edges without
-opening the store. A running writer holds the exclusive lock; stop it before
+validation checks the declaration and its connections without opening the
+store. With an [edge push reader](readers.md#edge-push-delivery), only the
+named output may be connected; otherwise outgoing edges are rejected.
+A running writer holds the exclusive lock; stop it before
 starting its replacement. The [example](examples.md#run-the-registered-writer)
 includes an offline read after shutdown.
 

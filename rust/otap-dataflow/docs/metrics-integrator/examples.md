@@ -183,14 +183,14 @@ each edge: receiver:statsd -> processor:metrics_integrator -> cumulative pull
                                       |
                                 OTAP point export
                                       v
-west exporter:otap --+-> receiver:otap -> regional integrator -> cumulative pull
+west exporter:otap --+-> receiver:otap -> regional integrator -> GET /snapshot/delta
 east exporter:otap --+
 ```
 
 Each edge reads its committed snapshot and sends metric points through
 [`exporter:otap`][otap]. The region has its own Quiver journal and runs the
 same integrator on a five-minute grid. It reconciles points by writer and
-revision before grouping by `service`. This topology is a delivery target.
+revision before grouping by `service`.
 
 The [regional receiver pipeline](../../configs/otap-regional-integrator.yaml)
 accepts OTAP/gRPC on loopback port `4327` and serves sealed five-minute
@@ -199,20 +199,44 @@ on its grid and reuse that epoch on restart:
 
 ```sh
 cargo build --locked --bin df_engine --no-default-features \
-  --features otap,metrics-integrator,http-pull,crypto-ring
+  --features statsd,otap,metrics-integrator,http-pull,crypto-ring
 cargo build --locked -p otel-arrow-dfe-core-nodes --example metrics_integrator_snapshot \
   --no-default-features --features durable-buffer
 export INTEGRATOR_STATE_DIR="$HOME/regional-counter-state"
 export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 300 * 300000000000 ))
 ./target/debug/examples/metrics_integrator_snapshot provision-region \
   "$INTEGRATOR_STATE_DIR" 43 region "$INTEGRATOR_EPOCH_NS"
+echo "Use epoch $INTEGRATOR_EPOCH_NS on both edges"
 ./target/debug/df_engine --config configs/otap-regional-integrator.yaml
 ```
 
-Send the edge reader's delta points, not cumulative snapshots. The example
-waits for downstream admission before responding to an OTAP batch. A GET
-on `/snapshot/delta` reads the last **sealed** window; it does not publish
-an open window. Automatic forwarding from the edge remains separate.
+In two separate shells, set `INTEGRATOR_EPOCH_NS` to the printed epoch.
+Run the following for west, then for east with `EDGE_ID=east`, UDP port
+`8126` and scrape port `9466`. Provision each fresh store once; omit the
+provision command on restart.
+
+```sh
+export EDGE_ID=west EDGE_STATSD_ADDR=127.0.0.1:8125 EDGE_SCRAPE_ADDR=127.0.0.1:9464
+export INTEGRATOR_STATE_DIR="$HOME/$EDGE_ID-counter-state"
+./target/debug/examples/metrics_integrator_snapshot provision \
+  "$INTEGRATOR_STATE_DIR" 42 edge "$INTEGRATOR_EPOCH_NS"
+./target/debug/df_engine --config configs/statsd-edge-push.yaml
+```
+
+The [edge pipeline](../../configs/statsd-edge-push.yaml) pushes its
+one-minute deltas without a scrape. From another shell, send west seven
+and east five in the same five-minute window:
+
+```sh
+python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b"requests:3:4|c|#service:api",("127.0.0.1",8125)); s.sendto(b"requests:5|c|#service:api",("127.0.0.1",8126))'
+```
+
+The region waits for durable admission before responding on the OTAP
+stream. After both points arrive and the window seals, decode a GET on
+`http://127.0.0.1:9465/snapshot/delta` as in F1: expect `12` for `api`.
+The edge `/metrics` scrapes remain cumulative and independent. If the
+link is down, two unconsumed edge windows stop further publication and
+backpressure input; a later regional cutoff still enforces its lateness policy.
 
 Use [region-retry](fixtures.md#region-retry) over `(300s,600s]`. East's
 `5` arrives first. West's `7` for minute one arrives late but within the

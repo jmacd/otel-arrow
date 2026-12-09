@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::counter_pane::{GROUP_KEY, METRIC, MINUTE};
-use super::processor::{CounterProcessor, REQUIREMENTS, with_clock};
+use super::processor::{CounterProcessor, PushConfig, REQUIREMENTS, with_clock};
 use super::{CounterRule, JournalError, journal::check_instance};
 use async_trait::async_trait;
 use linkme::distributed_slice;
@@ -18,7 +18,7 @@ use otel_arrow_dfe_engine::runtime_services::{
     PipelineRuntimeServices, snapshot::SnapshotRegistration,
 };
 use otel_arrow_dfe_engine::state_dir::StateDirectory;
-use otel_arrow_dfe_engine::wiring_contract::WiringContract;
+use otel_arrow_dfe_engine::wiring_contract::{OutputFanoutRule, WiringContract};
 use otel_arrow_dfe_otap::{OTAP_PROCESSOR_FACTORIES, pdata::OtapPdata};
 use otel_arrow_dfe_query_engine_languages::opl::parser::recording::RecordingSum;
 use otel_arrow_dfe_quiver::{DiskBudget, QuiverConfig, RetentionPolicy};
@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, SystemTime};
 
-/// Durable, fixed-rule, terminal metrics integrator.
+/// Durable service-counter integrator with an optional edge push reader.
 pub const METRICS_INTEGRATOR_URN: &str = "urn:otel:processor:metrics_integrator";
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = METRICS_INTEGRATOR_URN,
@@ -40,6 +40,7 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 struct Config {
     instance: String,
     spatial_id: Option<String>,
+    push_reader: Option<PushConfig>,
     #[serde(deserialize_with = "incarnation")]
     incarnation: u128,
     epoch_start_unix_nano: u64,
@@ -121,6 +122,14 @@ impl Config {
             super::checkpoint::check_spatial_id(id)?;
         }
         self.rule.check_epoch(self.epoch_start_unix_nano)?;
+        if let Some(push) = &self.push_reader {
+            check_instance(&push.output)?;
+            if self.rule != CounterRule::RequestsByService {
+                return Err(JournalError::Invalid(
+                    "push reader requires the one-minute edge rule",
+                ));
+            }
+        }
         if self.raw_capacity_bytes == u64::MAX {
             return Err(JournalError::Invalid("raw capacity must be finite"));
         }
@@ -150,6 +159,9 @@ struct PublicationMetrics {
     /// Expected writer/service minutes with no point in the latest regional window.
     #[metric(unit = "{interval}")]
     missing_edge_minutes: Gauge<u64>,
+    /// Last edge commit consumed by the push reader, including locally skipped empty deltas.
+    #[metric(unit = "{commit}")]
+    push_reader_sequence: Gauge<u64>,
 }
 
 struct Registered {
@@ -193,7 +205,9 @@ pub static METRICS_INTEGRATOR_FACTORY: ProcessorFactory<OtapPdata> =
             Ok(ProcessorWrapper::local(processor, node, user, runtime))
         },
         context_declarations: None,
-        wiring_contract: WiringContract::TERMINAL,
+        wiring_contract: WiringContract {
+            output_fanout: OutputFanoutRule::OptionalNamedOutput("/push_reader/output"),
+        },
         validate_config: |value| Config::parse(value).map(drop),
     };
 
@@ -236,10 +250,15 @@ impl Processor<OtapPdata> for Registered {
                 if let Some(id) = &config.spatial_id {
                     counter.set_spatial_id(id).map_err(failed)?;
                 }
+                counter
+                    .configure_push(config.push_reader.as_ref().map(|p| p.output.as_ref()))
+                    .await
+                    .map_err(failed)?;
                 let mut processor = with_clock(
                     counter,
                     config.lateness,
                     SystemTime::now as fn() -> SystemTime,
+                    config.push_reader.clone(),
                 )
                 .map_err(failed)?;
                 if let Some(limit) = config.max_snapshot_leases {
@@ -295,6 +314,18 @@ impl Processor<OtapPdata> for Registered {
             mut metrics_reporter,
         }) = msg
         {
+            if let Some(through) = p
+                .counter
+                .push_progress()
+                .map_err(|e| Error::ProcessorError {
+                    processor: self.node.clone(),
+                    kind: ProcessorErrorKind::Other,
+                    error: e.to_string(),
+                    source_detail: format_error_sources(&e),
+                })?
+            {
+                self.metrics.push_reader_sequence.set(through);
+            }
             // Unresolved publication must not advance reported progress.
             if let Some(head) = p.counter.checkpoint().map_err(|e| Error::ProcessorError {
                 processor: self.node.clone(),
@@ -364,6 +395,55 @@ mod tests {
     fn declaration() -> Value {
         json!({"instance": "edge", "incarnation": u128::MAX.to_string(),
                 "epoch_start_unix_nano": MINUTE, "raw_capacity_bytes": 256 << 20, "lateness": "2s"})
+    }
+
+    /// Scenario: A configured edge push reader is wired to one exporter, left disconnected, fanned out, or removed while its edge is still present.
+    /// Guarantees: Only the named single destination is valid with push enabled; the same processor remains a sink without the reader.
+    #[test]
+    fn push_output_must_match_the_graph() {
+        use otel_arrow_dfe_config::pipeline::PipelineConfig;
+        use otel_arrow_dfe_engine::PipelineFactory;
+        let doc: Value =
+            serde_yaml::from_str(include_str!("../../../../../configs/statsd-edge-push.yaml"))
+                .unwrap();
+        let mut p = doc["groups"]["default"]["pipelines"]["main"].clone();
+        p["nodes"]["record"]["config"]["epoch_start_unix_nano"] = json!(MINUTE);
+        p["nodes"]["record"]["config"]["spatial_id"] = json!("west");
+        let declared = Config::parse(&p["nodes"]["record"]["config"]).unwrap();
+        assert_eq!(declared.push_reader.unwrap().output, "region");
+        let factory = PipelineFactory::new(&[], &OTAP_PROCESSOR_FACTORIES, &[], &[]);
+        let validate = |v: &Value| {
+            let cfg = PipelineConfig::from_yaml(
+                "g".into(),
+                "p".into(),
+                &serde_yaml::to_string(v).unwrap(),
+            )
+            .unwrap();
+            factory.validate_connection_wiring_contracts(&cfg)
+        };
+        validate(&p).unwrap();
+        let mut fan = p.clone();
+        fan["nodes"]["other"] = fan["nodes"]["forward"].clone();
+        fan["connections"][1]["to"] = json!(["forward", "other"]);
+        assert!(validate(&fan).is_err());
+        let mut extra = p.clone();
+        extra["nodes"]["other"] = extra["nodes"]["forward"].clone();
+        extra["nodes"]["record"]["outputs"] = json!(["region", "spare"]);
+        extra["connections"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"from":"record[spare]","to":"other"}));
+        assert!(validate(&extra).is_err());
+        let mut missing = p.clone();
+        let _ = missing["connections"].as_array_mut().unwrap().pop();
+        assert!(validate(&missing).is_err());
+        let _ = p["nodes"]["record"]["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("push_reader");
+        assert!(validate(&p).is_err());
+        let _ = p["connections"].as_array_mut().unwrap().pop();
+        validate(&p).unwrap();
     }
 
     /// Scenario: A declaration selects a full-width incarnation, or supplies an invalid writer identity, grid, budget or deadline.

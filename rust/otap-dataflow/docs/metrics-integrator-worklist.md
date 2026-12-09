@@ -96,8 +96,9 @@ the same deliverables; a chapter may cover several related items.
   including a lost ACK, a late revision and a gap versus an explicit series end.
   The [regional fixture](metrics-integrator/fixtures.md#region-retry) covers
   the registered five-minute rule's storage and fold using real edge reader
-  projections. Next, connect an edge push reader to the regional OTAP
-  receiver and exercise interrupted delivery across that link.
+  projections. The [push walkthrough](metrics-integrator/examples.md#f2-did-retrying-a-minute-count-it-twice)
+  connects each edge to the OTAP receiver. The loopback fixture drops an
+  exporter ACK before the edge cursor is durable and repeats the point after restart.
 - [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
   [recording-rule front ends][rfc] and the independent Prometheus ingress
   start-time fix. Negotiate progressive refinement, gauge histograms and

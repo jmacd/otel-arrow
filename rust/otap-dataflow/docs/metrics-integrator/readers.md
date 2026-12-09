@@ -96,6 +96,35 @@ after** its position (and the bases it depends on), not the raw segment at
 is a [Quiver subscriber][registry]: activation enrolls available segments,
 not commits after an as-of cut; delivery bitmaps cannot ACK a whole commit.
 
+## Edge push delivery
+
+The one-minute edge rule supports one named push port. At publication or
+restart it selects the oldest unread sealed delta and emits ordinary OTAP
+points. The port sends at most one batch at a time. Its correlation data
+is local to the pipeline; the region sees the original point timestamps,
+`__spatial` and `__temporal`. A GET can pin either retained cut without
+affecting delivery or waiting for the exporter.
+
+The edge records the reader name and consumed position in the same atomic
+head as the retained cuts. A channel send leaves the position unchanged.
+An exporter ACK advances it; a sealed delta with no points advances
+locally without emitting a zero. The [regional configuration][regional]
+uses `wait_for_result: true` so an OTAP success follows raw admission.
+On a lost ACK, reopen the same edge: repeating the point has no second
+numeric effect at the region.
+
+A full output or transient NACK schedules a retry. A permanent NACK,
+closed output or missing completion at the ACK deadline stops the writer
+with its cursor retained. Fix the destination and restart. With two
+unconsumed windows, the edge pauses intake and publication before it can
+evict an owed delta; local scrapes still serve the last published cut.
+UDP delivery during a pause is not guaranteed. Initial registration
+requires history from commit one; an expired position is an error.
+Removing or renaming a saved reader is also an error, not retirement.
+Back up the stopped store before enabling push if you need to downgrade.
+
+[regional]: ../../configs/otap-regional-integrator.yaml
+
 ## Limits, gaps and acknowledgement
 
 Keep the configured recent commit history plus pinned public objects. Bound

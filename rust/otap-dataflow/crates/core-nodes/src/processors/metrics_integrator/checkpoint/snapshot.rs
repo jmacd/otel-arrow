@@ -120,7 +120,7 @@ impl CounterSnapshot {
 }
 
 impl CounterCheckpoint {
-    fn project_metrics(
+    pub(super) fn project_metrics(
         &self,
         temporality: CounterTemporality,
         publication: Option<&Publication>,

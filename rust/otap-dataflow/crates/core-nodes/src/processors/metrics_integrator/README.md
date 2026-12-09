@@ -8,7 +8,7 @@
 
 ## Overview
 
-On one Linux pipeline core, this terminal processor records `requests` by
+On one Linux pipeline core, this processor records `requests` by
 `service`. The edge rule rolls ten-second StatsD cells into UTC minutes.
 The regional rule rolls versioned one-minute edge deltas into five minutes.
 An input ACK confirms durable admission. The timer publishes at a cutoff
@@ -26,6 +26,7 @@ even after the last packet.
 | `lateness` | Duration after each minute boundary before the writer may seal it. |
 | `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
 | `max_snapshot_leases` | Optional limit from 1 to 65535 on concurrently pinned snapshots across all live routes. Omit to keep the reader private. |
+| `push_reader` | Optional on the edge rule only. `output` names one connected port and its durable reader. `retry_delay_ms` and `ack_timeout_ms` are positive milliseconds (defaults `1000` and `30000`). |
 | `opl_query` | Optional recording rule, at most 4096 bytes. Omission selects the one-minute edge counter. |
 
 ```yaml
@@ -56,6 +57,14 @@ it is omitted. After that, omitting the option reuses the saved name;
 changing it fails startup. A route with `source.intermediate: true` emits
 the writer and point revision. Default readers keep their final labels.
 
+With `push_reader: {output: region}`, declare `outputs: ["region"]` and
+connect `record["region"]` to one destination, normally `exporter:otap`.
+The writer sends sealed intermediate **deltas** on that port. The reader
+starts at commit one and resumes at its last durable completion. Keep the
+port name and logical destination stable across restarts. Without this
+option the processor remains terminal. See [push delivery][delivery] for
+backpressure and failure behavior.
+
 ## Examples
 
 The [one-core configuration][config] receives packed DogStatsD counters on
@@ -71,6 +80,8 @@ and serves the latest sealed delta at `127.0.0.1:9465/snapshot/delta`.
 `sealed.unix.nano` for the latest confirmed commit. Both are zero at genesis.
 `missing.edge.minutes` counts expected writer/service minutes with no point
 in the latest regional cut; it does not count an observed zero as a gap.
+For a push reader, `push.reader.sequence` is the consumed-through commit.
+Compare it with `published.sequence` for the number of unconsumed windows.
 
 ## Limits
 
@@ -97,6 +108,7 @@ wire assignments here.
 
 [config]: ../../../../../configs/statsd-integrator.yaml
 [region]: ../../../../../configs/otap-regional-integrator.yaml
+[delivery]: ../../../../../docs/metrics-integrator/readers.md#edge-push-delivery
 [rule]: ../../../../../docs/metrics-integrator/queries.md
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

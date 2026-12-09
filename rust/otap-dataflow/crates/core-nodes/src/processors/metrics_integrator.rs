@@ -148,6 +148,9 @@ pub enum JournalError {
     /// A checkpoint replacement has not been confirmed. Resume after an ambiguous failure.
     #[error("checkpoint publication is unresolved")]
     PublicationUnresolved,
+    /// Publishing another window would evict a delta still owed to the push reader.
+    #[error("push reader is at the retained window limit")]
+    PushReaderLag,
     /// The writer that supplied this reader handle has closed.
     #[error("snapshot reader is closed; bind to the open instance")]
     ReaderClosed,

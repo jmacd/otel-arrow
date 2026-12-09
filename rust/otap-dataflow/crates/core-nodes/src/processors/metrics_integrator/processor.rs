@@ -16,6 +16,10 @@ use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod push;
+use push::Push;
+pub(super) use push::PushConfig;
+
 const CUTOFF: WakeupSlot = WakeupSlot(0);
 
 pub(super) const REQUIREMENTS: ProcessorRuntimeRequirements = ProcessorRuntimeRequirements {
@@ -29,6 +33,7 @@ pub(super) struct CounterProcessor<C> {
     lag_ns: u64,
     revision: Option<WakeupRevision>,
     pressured: bool,
+    push: Option<Push>,
 }
 
 impl FirstCounter {
@@ -39,7 +44,7 @@ impl FirstCounter {
         self,
         lateness: Duration,
     ) -> Result<impl Processor<OtapPdata>, JournalError> {
-        with_clock(self, lateness, SystemTime::now)
+        with_clock(self, lateness, SystemTime::now, None)
     }
 }
 
@@ -47,7 +52,13 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
     counter: FirstCounter,
     lateness: Duration,
     clock: C,
+    push: Option<PushConfig>,
 ) -> Result<CounterProcessor<C>, JournalError> {
+    if counter.push_output()? != push.as_ref().map(|p| p.output.as_ref()) {
+        return Err(JournalError::Invalid(
+            "processor must bind the stored push reader",
+        ));
+    }
     Ok(CounterProcessor {
         counter,
         clock,
@@ -57,6 +68,7 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
             .map_err(|_| JournalError::Invalid("lateness exceeds the timestamp range"))?,
         revision: None,
         pressured: false,
+        push: push.map(Push::new),
     })
 }
 
@@ -79,24 +91,54 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
         Ok(now.saturating_sub(self.lag_ns))
     }
 
-    async fn wake(&mut self, handler: &EffectHandler<OtapPdata>) -> Result<(), Error> {
+    async fn wake(
+        &mut self,
+        handler: &EffectHandler<OtapPdata>,
+        due: Instant,
+    ) -> Result<(), Error> {
         let horizon = self.horizon().map_err(|e| fatal(handler, e))?;
-        if self
-            .counter
-            .on_wakeup(horizon)
-            .await
-            .map_err(|e| fatal(handler, e))?
-            .is_some()
+        if !self.counter.push_at_limit()
+            && self
+                .counter
+                .on_wakeup(horizon)
+                .await
+                .map_err(|e| fatal(handler, e))?
+                .is_some()
         {
             self.pressured = false;
         }
+        if let Some(push) = &mut self.push {
+            push.tick(&mut self.counter, handler, Instant::now().max(due))
+                .await?;
+        }
+        self.arm(handler)
+    }
+
+    fn arm(&mut self, handler: &EffectHandler<OtapPdata>) -> Result<(), Error> {
         // Disk work or a wall-clock adjustment may have changed the horizon.
         // Recheck at least once per minute even after a backward clock step.
-        let delay = self
-            .horizon()
-            .and_then(|now| self.counter.wakeup_delay(now))
-            .map_err(|e| fatal(handler, e))?;
-        let when = Instant::now() + delay.min(Duration::from_secs(60));
+        let now = Instant::now();
+        let cutoff = if self.counter.push_at_limit() {
+            None
+        } else {
+            let delay = self
+                .horizon()
+                .and_then(|now| self.counter.wakeup_delay(now))
+                .map_err(|e| fatal(handler, e))?;
+            Some(now + delay.min(Duration::from_secs(60)))
+        };
+        let delivery = self
+            .push
+            .as_ref()
+            .map(|p| p.deadline(&self.counter, now))
+            .transpose()
+            .map_err(|e| fatal(handler, e))?
+            .flatten();
+        let when = cutoff
+            .into_iter()
+            .chain(delivery)
+            .min()
+            .expect("a bound reader or the cutoff can make progress");
         match handler.set_wakeup(CUTOFF, when) {
             Ok(set) => self.revision = Some(set.revision()),
             Err(WakeupError::ShuttingDown) => {}
@@ -159,6 +201,11 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                     .notify_nack(NackMsg::new(e.to_string(), delivery.into_pdata()))
                     .await
             }
+            Err(e @ JournalError::PushReaderLag) => {
+                handler
+                    .notify_nack(NackMsg::new(e.to_string(), delivery.into_pdata()))
+                    .await
+            }
             Err(e @ JournalError::RejectedRegionalInput(_)) => {
                 handler
                     .notify_nack(NackMsg::new_permanent(e.to_string(), delivery.into_pdata()))
@@ -178,7 +225,7 @@ impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
     }
 
     fn accept_pdata(&self) -> bool {
-        !self.pressured
+        !self.pressured && !self.counter.push_at_limit()
     }
 
     async fn process(
@@ -191,8 +238,28 @@ impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
             Message::Control(NodeControlMsg::Wakeup {
                 slot: CUTOFF,
                 revision,
-                ..
-            }) if self.revision.is_none_or(|armed| armed == revision) => self.wake(handler).await,
+                when,
+            }) if self.revision.is_none_or(|armed| armed == revision) => {
+                self.wake(handler, when).await
+            }
+            Message::Control(NodeControlMsg::Ack(ack)) => {
+                if let Some(push) = &mut self.push
+                    && let Some(seq) = push.matches(&ack.unwind.route.calldata)
+                {
+                    push.ack(&mut self.counter, seq, handler).await?;
+                    self.arm(handler)?;
+                }
+                Ok(())
+            }
+            Message::Control(NodeControlMsg::Nack(nack)) => {
+                if let Some(push) = &mut self.push
+                    && let Some(seq) = push.matches(&nack.unwind.route.calldata)
+                {
+                    push.nack(seq, nack.permanent, &nack.reason, handler)?;
+                    self.arm(handler)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

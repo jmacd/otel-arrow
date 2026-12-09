@@ -15,6 +15,9 @@ pub enum OutputFanoutRule {
     Unrestricted,
     /// The number of destinations per output must be <= this limit.
     AtMostPerOutput(usize),
+    /// A string at this JSON pointer names the sole output, with one destination.
+    /// When absent the processor is a sink.
+    OptionalNamedOutput(&'static str),
 }
 
 /// Contract describing wiring constraints for a node type.
@@ -33,6 +36,17 @@ impl WiringContract {
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(self.output_fanout, OutputFanoutRule::AtMostPerOutput(0))
+    }
+
+    pub(crate) const fn permits_sink(&self) -> bool {
+        self.is_terminal() || matches!(self.output_fanout, OutputFanoutRule::OptionalNamedOutput(_))
+    }
+
+    pub(crate) fn required_output<'a>(&self, config: &'a serde_json::Value) -> Option<&'a str> {
+        match self.output_fanout {
+            OutputFanoutRule::OptionalNamedOutput(pointer) => config.pointer(pointer)?.as_str(),
+            _ => None,
+        }
     }
 
     /// Unrestricted wiring contract (no per-output destination limit).
@@ -60,16 +74,24 @@ impl WiringContract {
         node: &NodeName,
         output: &PortName,
         destinations: &[NodeName],
+        config: &serde_json::Value,
     ) -> Result<(), Error> {
-        match self.output_fanout {
-            OutputFanoutRule::Unrestricted => Ok(()),
-            OutputFanoutRule::AtMostPerOutput(max) if destinations.len() <= max => Ok(()),
-            OutputFanoutRule::AtMostPerOutput(max) => Err(Error::InvalidNodeWiring {
+        let max = match self.output_fanout {
+            OutputFanoutRule::Unrestricted => return Ok(()),
+            OutputFanoutRule::OptionalNamedOutput(_) => {
+                usize::from(self.required_output(config) == Some(output.as_ref()))
+            }
+            OutputFanoutRule::AtMostPerOutput(max) => max,
+        };
+        if destinations.len() > max {
+            Err(Error::InvalidNodeWiring {
                 node: node.clone(),
                 output: output.clone(),
                 max_destinations: max,
                 actual_destinations: destinations.to_vec(),
-            }),
+            })
+        } else {
+            Ok(())
         }
     }
 }

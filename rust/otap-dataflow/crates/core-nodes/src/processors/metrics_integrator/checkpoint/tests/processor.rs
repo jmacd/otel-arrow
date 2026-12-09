@@ -11,10 +11,10 @@ use otel_arrow_dfe_engine::control::{
     NodeControlMsg, PipelineCompletionMsg, PipelineCompletionMsgReceiver,
     pipeline_completion_msg_channel,
 };
-use otel_arrow_dfe_engine::local::message::LocalReceiver;
+use otel_arrow_dfe_engine::local::message::{LocalReceiver, LocalSender};
 use otel_arrow_dfe_engine::local::processor::Processor;
-use otel_arrow_dfe_engine::message::{Message, Receiver};
-use otel_arrow_dfe_engine::node::NodeWithPDataReceiver;
+use otel_arrow_dfe_engine::message::{Message, Receiver, Sender};
+use otel_arrow_dfe_engine::node::{NodeWithPDataReceiver, NodeWithPDataSender};
 use otel_arrow_dfe_engine::processor::ProcessorWrapper;
 use otel_arrow_dfe_engine::testing::{
     processor::TestContext, test_node, test_pipeline_runtime_services,
@@ -24,6 +24,8 @@ use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use std::cell::Cell;
 use std::rc::Rc;
+
+mod push;
 
 fn input(batch: Metrics) -> Message<OtapPdata> {
     subscribed(OtapPdata::new(
@@ -56,6 +58,16 @@ async fn context(
     TestContext<OtapPdata>,
     PipelineCompletionMsgReceiver<OtapPdata>,
 ) {
+    context_with_output(processor, None).await
+}
+
+async fn context_with_output(
+    processor: impl Processor<OtapPdata> + 'static,
+    output: Option<otel_arrow_dfe_channel::mpsc::Sender<OtapPdata>>,
+) -> (
+    TestContext<OtapPdata>,
+    PipelineCompletionMsgReceiver<OtapPdata>,
+) {
     let node = test_node("counter");
     let mut wrapper = ProcessorWrapper::local(
         processor,
@@ -64,6 +76,15 @@ async fn context(
         &ProcessorConfig::new("counter"),
     );
     let (_tx, rx) = Channel::new(1);
+    if let Some(tx) = output {
+        wrapper
+            .set_pdata_sender(
+                node.clone(),
+                "region".into(),
+                Sender::Local(LocalSender::mpsc(tx)),
+            )
+            .unwrap();
+    }
     wrapper
         .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpsc(rx)))
         .expect("install test input");
@@ -99,9 +120,12 @@ async fn routes_durable_completions_and_keeps_idle_control_live() {
     let budget = counter.journal.engine.budget().clone();
     let utc = Rc::new(Cell::new(MINUTE));
     let clock = utc.clone();
-    let processor = with_clock(counter, Duration::from_nanos(1), move || {
-        UNIX_EPOCH + Duration::from_nanos(clock.get())
-    })
+    let processor = with_clock(
+        counter,
+        Duration::from_nanos(1),
+        move || UNIX_EPOCH + Duration::from_nanos(clock.get()),
+        None,
+    )
     .unwrap();
     let (mut ctx, mut rx) = context(processor).await;
     let initial = wakeup(&mut ctx);

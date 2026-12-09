@@ -26,10 +26,12 @@ use serde::{Deserialize, Serialize};
 use super::journal::{JournalLocation, RecoveryStart, visit_segment};
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput};
 
+mod cursor;
 mod publication;
 mod ranges;
 mod reader;
 mod snapshot;
+use cursor::PushCursor;
 use publication::Publication;
 pub(super) use publication::check_spatial_id;
 use ranges::{Catalog, ReadObject, ServiceRange, Store};
@@ -46,6 +48,7 @@ const MAX_HEAD_BYTES: NonZeroU64 = NonZeroU64::new(1 << 20).expect("positive che
 const RESULT: SlotId = SlotId::new(0);
 const LEDGER: SlotId = SlotId::new(1);
 const REGIONAL_INDEX: &str = "metrics_integrator.regional_requests_5m.v1";
+const PUSH_INDEX: &str = "metrics_integrator.requests_minute.push.v1";
 
 /// Reader-selected temporality for a sealed service counter.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -212,6 +215,8 @@ struct Manifest {
     commit: Commit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication: Option<Publication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push: Option<PushCursor>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -309,14 +314,17 @@ fn head_bundle(
     incarnation: u128,
     epoch_start: u64,
     result: Option<&CounterCheckpoint>,
+    latest: bool,
     store: &mut Store,
     retained: &mut Catalog,
 ) -> Result<IndexedCut, JournalError> {
     let publication = result.and_then(|s| s.publication.as_ref());
+    let push = store.push.as_ref().filter(|_| latest);
     let manifest = serde_json::to_string(&Manifest {
         incarnation,
         epoch_start,
         publication: publication.cloned(),
+        push: push.cloned(),
         commit: result.map_or(Commit::Genesis, |s| Commit::Sealed {
             sequence: s.sequence,
             cutoff: SourceRef::new(s.processed_through, s.marker),
@@ -327,7 +335,9 @@ fn head_bundle(
     })?;
     let regional = rule == CounterRule::RegionalRequestsByService;
     let index = ranges::index_bundle(
-        if regional {
+        if push.is_some() {
+            PUSH_INDEX
+        } else if regional {
             REGIONAL_INDEX
         } else if publication.is_some() {
             ranges::INDEX
@@ -410,9 +420,10 @@ fn decode(
     epoch: u64,
     read: &ReadObject<'_>,
     cache: &mut BTreeMap<u8, ServiceRange>,
-) -> Result<Option<CounterCheckpoint>, JournalError> {
+) -> Result<(Option<CounterCheckpoint>, Option<PushCursor>), JournalError> {
     let schema = batch.schema_ref();
     let is_region = schema.metadata().contains_key(REGIONAL_INDEX);
+    let push_index = schema.metadata().contains_key(PUSH_INDEX);
     if is_region != (rule == CounterRule::RegionalRequestsByService)
         || regional.is_some() != is_region
     {
@@ -420,7 +431,10 @@ fn decode(
     }
     let legacy = schema.metadata().contains_key(LEGACY_PROFILE);
     let stamped = schema.metadata().contains_key(ranges::INDEX);
-    let indexed = is_region || stamped || schema.metadata().contains_key(ranges::UNSTAMPED_INDEX);
+    let indexed = push_index
+        || is_region
+        || stamped
+        || schema.metadata().contains_key(ranges::UNSTAMPED_INDEX);
     let fields = if legacy { &*LEGACY_FIELDS } else { &*FIELDS };
     if (indexed && schema.metadata().len() != 1)
         || (!indexed && schema.fields() != fields)
@@ -430,7 +444,9 @@ fn decode(
     }
     let header = schema
         .metadata()
-        .get(if is_region {
+        .get(if push_index {
+            PUSH_INDEX
+        } else if is_region {
             REGIONAL_INDEX
         } else if stamped {
             ranges::INDEX
@@ -441,13 +457,23 @@ fn decode(
         } else {
             PROFILE
         })
-        .filter(|s| s.len() <= if stamped || is_region { 768 } else { 512 })
+        .filter(|s| {
+            s.len()
+                <= if push_index {
+                    1024
+                } else if stamped || is_region {
+                    768
+                } else {
+                    512
+                }
+        })
         .ok_or(JournalError::Invalid(
             "unknown checkpoint profile or oversized manifest",
         ))?;
     let manifest: Manifest = serde_json::from_str(header)?;
-    if (stamped || (is_region && !matches!(manifest.commit, Commit::Genesis)))
-        != manifest.publication.is_some()
+    if push_index != manifest.push.is_some()
+        || (stamped || ((is_region || push_index) && !matches!(manifest.commit, Commit::Genesis)))
+            != manifest.publication.is_some()
     {
         return Err(JournalError::Invalid(
             "checkpoint publication metadata mismatch",
@@ -477,7 +503,7 @@ fn decode(
             if indexed {
                 let _ = ranges::resolve(batch, read, cache)?;
             }
-            return Ok(None);
+            return Ok((None, manifest.push));
         }
         Commit::First(cutoff) if legacy => {
             // A v1 head left early cells in the pinned prefix without an index.
@@ -553,7 +579,7 @@ fn decode(
         keep_from,
     };
     let _ = snapshot.recovery_start()?;
-    Ok(Some(snapshot))
+    Ok((Some(snapshot), manifest.push))
 }
 
 fn legacy_ranges(batch: &RecordBatch, legacy: bool) -> Result<Vec<ServiceRange>, JournalError> {
@@ -597,13 +623,14 @@ fn load(
     incarnation: u128,
     epoch: u64,
     read: &ReadObject<'_>,
-) -> Result<(History, Catalog), JournalError> {
+) -> Result<(History, Catalog, Option<PushCursor>), JournalError> {
     if !(1..=RETAINED).contains(&reader.bundle_count()) {
         return Err(JournalError::Invalid("invalid retained checkpoint count"));
     }
     let mut history: History = Vec::with_capacity(reader.bundle_count());
     let mut cache = BTreeMap::new();
-    for entry in reader.manifest() {
+    let mut push = None;
+    for (i, entry) in reader.manifest().iter().enumerate() {
         let record = reader.read_bundle(entry)?;
         let ledger = record
             .payload(LEDGER)
@@ -615,9 +642,16 @@ fn load(
             .ok_or(JournalError::Invalid(
                 "expected one result table per commit",
             ))?;
-        let Some(s) = decode(rule, ledger, batch, incarnation, epoch, read, &mut cache)? else {
+        let (snapshot, saved) = decode(rule, ledger, batch, incarnation, epoch, read, &mut cache)?;
+        if let Some(cursor) = saved {
+            if i + 1 != reader.bundle_count() {
+                return Err(JournalError::Invalid("push cursor outside latest head"));
+            }
+            push = Some(cursor);
+        }
+        let Some(s) = snapshot else {
             if reader.bundle_count() == 1 {
-                return Ok((history, Catalog::new()));
+                break;
             }
             return Err(JournalError::Invalid("genesis mixed with sealed commits"));
         };
@@ -652,7 +686,10 @@ fn load(
     if history.len() == 1 && history[0].sequence != 1 {
         return Err(JournalError::Invalid("missing checkpoint predecessor"));
     }
-    Ok((history, ranges::catalog(cache)?))
+    if let Some(cursor) = &push {
+        cursor.validate(rule, &history)?;
+    }
+    Ok((history, ranges::catalog(cache)?, push))
 }
 
 fn publish(
@@ -670,29 +707,38 @@ fn publish(
             incarnation,
             epoch,
             None,
+            true,
             &mut store,
             &mut live,
         )?)?;
     } else {
-        for snapshot in &history {
+        for (i, snapshot) in history.iter().enumerate() {
             let _ = segment.append(&head_bundle(
                 rule,
                 incarnation,
                 epoch,
                 Some(snapshot),
+                i + 1 == history.len(),
                 &mut store,
                 &mut live,
             )?)?;
         }
     }
     let files = store.files.publish_with_objects(segment, |reader, read| {
-        let (actual, slots) = load(rule, reader, incarnation, epoch, read)?;
-        if actual != history || slots != live {
+        let (actual, slots, push) = load(rule, reader, incarnation, epoch, read)?;
+        if actual != history || slots != live || push != store.push {
             return Err(JournalError::Invalid("checkpoint readback mismatch"));
         }
         Ok(())
     })?;
-    Ok((Store { files, live }, history))
+    Ok((
+        Store {
+            files,
+            live,
+            push: store.push,
+        },
+        history,
+    ))
 }
 
 /// Embedded, single-writer service counter, retaining the current and preceding windows.
@@ -839,6 +885,7 @@ impl FirstCounter {
                 Store {
                     files,
                     live: Catalog::new(),
+                    push: None,
                 },
                 incarnation,
                 epoch,
@@ -903,7 +950,7 @@ impl FirstCounter {
                 let end = recovery.segments().end;
                 let files =
                     Store::arena(recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?)?;
-                let (head, live) = load(rule, files.read()?, incarnation, epoch, &|slot| {
+                let (head, live, push) = load(rule, files.read()?, incarnation, epoch, &|slot| {
                     files.read_object(slot)
                 })?;
                 let start = if let Some(s) = head.last() {
@@ -922,7 +969,7 @@ impl FirstCounter {
                         head.last().map(AsRef::as_ref),
                     ))
                 });
-                Ok((start, (Store { files, live }, head, admission)))
+                Ok((start, (Store { files, live, push }, head, admission)))
             },
             move |(_, head, admission), ordinal, input| {
                 if let Some(admission) = admission {
@@ -994,6 +1041,7 @@ impl FirstCounter {
             let store = Store {
                 files: files.files.finish_recovery()?,
                 live: files.live,
+                push: files.push,
             };
             Ok((store.prune()?, head))
         })
@@ -1020,6 +1068,10 @@ impl FirstCounter {
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         self.check_ready()?;
+        if self.push_at_limit() {
+            let _ = self.journal.accepted_through()?;
+            return Err(JournalError::PushReaderLag);
+        }
         let update = if let Some(admission) = &self.regional_admission {
             if inputs.len() > otel_arrow_dfe_quiver::QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
                 return Err(JournalError::Invalid("oversized regional input group"));
@@ -1147,6 +1199,9 @@ impl FirstCounter {
     /// not been admitted. Keep both snapshots visible together after sync.
     pub async fn evaluate_next(&mut self) -> Result<Option<&CounterCheckpoint>, JournalError> {
         self.check_ready()?;
+        if self.push_at_limit() {
+            return Err(JournalError::PushReaderLag);
+        }
         let previous = self.head.last().map(AsRef::as_ref);
         let Some(next) = self.next_candidate(previous).await? else {
             return Ok(None);

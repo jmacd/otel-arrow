@@ -362,6 +362,10 @@ impl<'a> PendingPublication<'a> {
             binding.0.state.lock().view = view;
         }
     }
+
+    pub(super) fn confirm_unchanged(mut self) {
+        let _ = self.0.take();
+    }
 }
 
 impl Drop for PendingPublication<'_> {
