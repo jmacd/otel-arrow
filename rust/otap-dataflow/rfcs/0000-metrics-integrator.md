@@ -47,21 +47,25 @@ metrics data model. We expect:
 
 ## Spatial and temporal slices
 
-In rows A and B, each cell counts one writer's requests during a 10-second
-event-time window. The row label (`__spatial`) distinguishes the writers.
-Read across to get one writer's minute, or down to get both writers'
-contributions to the same 10 seconds. Either path to the bottom-right cell
-accounts for the same nine requests.
+Each colored block is a counter history. Height shows requests per second.
+Observed time runs horizontally; depth shows what had arrived by a given
+time. A late observation can change the rate for an earlier window.
 
-![Request deltas by writer and event-time window][slices]
+Within a region, the integrator sums across pods and keeps `service` and
+`route`. The 36 pod histories become six regional histories, one for each
+service and route pair.
 
-[slices]: images/metrics-integrator-slices.svg
+![Regional integrator: 36 pod histories become six service-route histories][regional-rollup]
 
-Moving right in the grid changes the event-time window. A new `__temporal`
-revision changes what we know about the **same** window. Here the counter
-opens at `100`. When B's last two requests arrive late, the minute's published
-epoch total goes from `107` to `109`. A reader that already saw `107` needs
-only the correction of `2`.
+[regional-rollup]: images/metrics-integrator-pod-rollup.svg
+
+West, Central, and East each publish those six histories. The global
+integrator sums across regions at the same observed time and arrival cutoff.
+Its state still has six histories, with the same service and route keys.
+
+![Global integrator: three regions contribute to six service-route histories][global-rollup]
+
+[global-rollup]: images/metrics-integrator-global-rollup.svg
 
 The test for a staged aggregation is whether it gives the same answer as
 aggregating the same observations directly. For a mean, the edge must retain
@@ -159,16 +163,10 @@ Nodes with final aggregation responsibility and push-based outputs
 will delay data until the close of the acceptance window, since they
 cannot produce temporal slices.
 
-![Two edge writers feed a gateway with push and pull readers][readers]
-
-[readers]: images/metrics-integrator-readers.svg
-
-In this example, each edge pushes 10-second points with its own `__spatial`
-identity and a `__temporal` revision for each point. Both edges retain
-service and route. The gateway combines their contributions in one snapshot.
-Its final push reader sums across routes and sends a delta for each minute
-after the acceptance window closes. A scraper can independently request
-cumulative totals that keep the route dimension.
+For example, a final push reader can sum across routes and send a delta
+per service for each minute after the acceptance window closes. A scraper
+can independently request cumulative totals by service and route from the
+same snapshot.
 
 ### Reader contracts
 
@@ -207,12 +205,8 @@ integrator. Each point's `__spatial` key identifies its cluster writer.
 For the same writer, service, and minute, `__temporal` orders revisions of
 that point. The point's event timestamps place it in the 5-minute fleet window.
 
-![Cluster-local reads and a partial global window during a WAN outage][wan]
-
-[wan]: images/metrics-integrator-clusters.svg
-
-The arrows show metric data. While B is disconnected, both local dashboards
-keep reading their own snapshots and A continues to reach the global site.
+Suppose cluster B loses its WAN connection. Clusters A and B continue serving
+their local dashboards, and A continues to reach the global site.
 For the checkout minute ending at 12:02, the global stage has accepted four
 requests from A and three from B. B now counts five locally, but its revised
 point has yet to reach the global stage.
@@ -243,20 +237,14 @@ metric data memory-mapped from Quiver. This state covers closed
 windows from before its acceptance window and open windows still
 accepting new points.
 
-![Ingest queue, snapshot publication, and replay bookmark][checkpoint]
-
-[checkpoint]: images/metrics-integrator-checkpoint.svg
-
-The cutoff and the bookmark answer different questions. The cutoff in
-segment `42` marks the end of the input for this evaluation. The new snapshot
-contains the 12:00 minute's seven requests, but still needs segment `41` for the
-three requests that arrived early for 12:01. Publishing the snapshot lets
-the queue release `40` while preserving `41` and everything after it.
+The cutoff marks how far the evaluator read; the bookmark marks the first
+segment it still needs. For example, a cutoff in segment `42` can leave the
+bookmark at `41` if that segment holds early input for the next minute.
 
 On restart, the [published head][publication-order] determines which work
 remains. If the old head survives, the queue still holds the input to
 rebuild the minute. If the new head survives with the old bookmark, recovery
-can advance the bookmark without counting the seven requests again.
+can advance the bookmark without counting the published minute again.
 
 [publication-order]: ../docs/metrics-integrator/commits.md#publication-order
 
@@ -322,14 +310,10 @@ older series up to that start and prune its remaining fragments. Warn with
 the writer, both starts, and the handoff time. A late packet from the older
 epoch cannot move the handoff. Distinct writers still contribute independently.
 
-![One window gets 3 requests from P before the handoff and 14 from Q after][handoff]
-
-[handoff]: images/counter-notation/03-overlap.svg
-
-The handoff can fall between old observations. In the example it falls at
-13 s: interpolate on P up to 13 s, then count changes from Q's own baseline.
-Never difference a value from P against a value from Q. A conflicting pair
-with identical starts has no younger member; report that ambiguity separately.
+If the handoff falls between observations, interpolate on the older series
+up to the handoff, then count changes from the younger series' own baseline.
+A conflicting pair with identical starts has no younger member; report that
+ambiguity separately.
 
 The `__spatial` attribute is set to a string, could be host name or
 instance name. The spatial attribute setting should be unique within
@@ -497,21 +481,11 @@ point and receipt time to determine when it is available. If the target
 supplies no timestamp, use the receiver's timestamp convention; the exact
 sampling instant within the scrape is unknown.
 
-![Two early pulls bracket the boundary; only a counter is interpolated][pull]
+For example, suppose samples arrive with event times of 9 s and 21 s. At
+the 20 s boundary, a gauge uses the 9 s reading if it is within lookback.
+A counter can use both readings to estimate its value at 20 s.
 
-[pull]: images/counter-notation/05-pull-timing.svg
-
-At 20 s the last eligible gauge reading is the one at 9 s (age 11 s,
-assuming it is within lookback). The reading at 21 s belongs after the
-boundary. For the counter, once both readings arrive, they bracket 20 s
-and allow an estimate there. A reading closer to the boundary can reduce
-the need for estimation; a scheduled scrape is not a measurement.
-
-![Counter readings and their cumulative and delta outputs][interpolation]
-
-[interpolation]: images/metrics-integrator-counter-interpolation.svg
-
-The first `requests` point reads `900` with
+Suppose the first `requests` point reads `900` with
 `start_time_unix_nano == time_unix_nano`. This marks an unknown start: `900`
 establishes the baseline and contributes **zero requests**. The next readings
 in the same epoch are `906` at 15 seconds and `918` at 30 seconds.
