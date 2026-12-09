@@ -67,6 +67,16 @@ Its state still has six histories, with the same service and route keys.
 
 [global-rollup]: images/metrics-integrator-global-rollup.svg
 
+Follow `orders /read` for the one-second window ending at 12:00:10 UTC.
+Two late requests raise West's rate from 3 to 5 requests/s at 12:00:19.
+When the correction reaches the global integrator at 12:00:24, its rate for
+that same second rises from 7 to 9 requests/s. Each stage adds a layer to
+that history when the correction arrives there.
+
+![West gains a second layer and global gains a third for the same window][late]
+
+[late]: images/metrics-integrator-local-global-arrivals.svg
+
 The test for a staged aggregation is whether it gives the same answer as
 aggregating the same observations directly. For a mean, the edge must retain
 both the sum and the population at the evaluation boundary. If west observes
