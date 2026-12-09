@@ -155,6 +155,17 @@ New cuts get stamps on publication; intermediate reads of older cuts
 report that they predate point identities. No read fabricates a stamp.
 Older binaries cannot reopen a head containing a v4 cut.
 
+The regional profile also stores a private Arrow table in each cut. A row
+identifies an active `(writer, service)`, the first expected minute, and
+the minute, revision and nullable delta of each accepted observation.
+Idle windows carry the known series forward; gaps do not erase counts.
+Recovery checks this evidence against the service totals, then rebuilds
+the admission index from deferred input and the accepted WAL tail before
+intake. Embedded readers can iterate `lease.regional_gaps()` at the pinned
+cut. A read lease holds shared public ranges and gap masks, not the
+private revision table. Ordinary OTLP outputs contain the numeric
+observations; this profile does not assign a wire bit to inferred uncertainty.
+
 The latest head also records the first raw segment still needed (`K`).
 An early cell keeps its source segment. Otherwise, a cutoff partway through
 a segment keeps the segment for the following bundles; a cutoff at the end

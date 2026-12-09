@@ -210,6 +210,7 @@ impl InputJournal {
             incarnation,
             raw_capacity,
             |_| Ok((RecoveryStart::GENESIS, ())),
+            |_, _, _| Ok(()),
         )
         .await
         .map(|(journal, ())| journal)
@@ -222,8 +223,12 @@ impl InputJournal {
         load: impl FnOnce(ReplayRecovery<'_>) -> Result<(RecoveryStart, T), JournalError>
         + Send
         + 'static,
+        replay: impl Fn(&mut T, InputOrdinal, LocalInput) -> Result<(), JournalError>
+        + Copy
+        + Send
+        + 'static,
     ) -> Result<(Self, T), JournalError> {
-        let (engine, (start, state)) = storage(location, raw_capacity, incarnation, false)
+        let (engine, (start, mut state)) = storage(location, raw_capacity, incarnation, false)
             .await?
             .build_with_replay_owner(move |recovery| {
                 let pinned = recovery.segments();
@@ -248,7 +253,7 @@ impl InputJournal {
         let end = engine.replay_finalized_end().expect("bookmarked store");
         for raw in start.segment.raw()..end.raw() {
             let store = Arc::clone(engine.segment_store());
-            frontier = tokio::task::spawn_blocking(move || {
+            (frontier, state) = tokio::task::spawn_blocking(move || {
                 let _ = visit_segment(
                     &store,
                     SegmentSeq::new(raw),
@@ -258,10 +263,11 @@ impl InputJournal {
                         if matches!(input, LocalInput::Cutoff { .. }) {
                             frontier.last_cutoff = Some(ordinal);
                         }
+                        replay(&mut state, ordinal, input)?;
                         Ok(ControlFlow::<()>::Continue(()))
                     },
                 )?;
-                Ok::<_, JournalError>(frontier)
+                Ok::<_, JournalError>((frontier, state))
             })
             .await??;
         }

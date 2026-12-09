@@ -8,11 +8,11 @@
 
 ## Overview
 
-On one Linux pipeline core, this terminal processor accepts ten-second
-`requests` counter cells from `receiver:statsd` and seals UTC minutes by
-`service`. An input ACK confirms durable admission. Publication is separate:
-the local timer seals a minute even after the last packet. Connect the
-receiver to the processor and leave the processor without outgoing edges.
+On one Linux pipeline core, this terminal processor records `requests` by
+`service`. The edge rule rolls ten-second StatsD cells into UTC minutes.
+The regional rule rolls versioned one-minute edge deltas into five minutes.
+An input ACK confirms durable admission. The timer publishes at a cutoff
+even after the last packet.
 
 ## Configuration
 
@@ -21,12 +21,12 @@ receiver to the processor and leave the processor without outgoing edges.
 | `instance` | Stable name: 1-64 ASCII letters, digits, hyphens or underscores. |
 | `spatial_id` | Optional writer name for intermediate readers: 1-64 ASCII letters, digits, dots, hyphens or underscores. Choose a name unique among the downstream inputs. |
 | `incarnation` | Quoted decimal unsigned 128-bit writer incarnation. |
-| `epoch_start_unix_nano` | Positive UTC minute boundary used when provisioning the instance. |
+| `epoch_start_unix_nano` | Positive UTC boundary on the provisioned rule's grid. |
 | `raw_capacity_bytes` | Finite raw-store budget large enough for the WAL and segments; the example uses 256 MiB. |
 | `lateness` | Duration after each minute boundary before the writer may seal it. |
 | `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
 | `max_snapshot_leases` | Optional limit from 1 to 65535 on concurrently pinned snapshots across all live routes. Omit to keep the reader private. |
-| `opl_query` | Optional OPL spelling of the fixed rule. The complete query must fit in 4096 bytes. |
+| `opl_query` | Optional recording rule, at most 4096 bytes. Omission selects the one-minute edge counter. |
 
 ```yaml
 opl_query: |
@@ -35,9 +35,11 @@ opl_query: |
   | aggregate every 1m by point.attributes["service"]
 ```
 
-Omitting `opl_query` selects the identical plan. Either spelling can resume
-the other's checkpoint. A different metric, period or grouping key fails
-configuration; see the [supported recording rule][rule].
+Use `aggregate every 5m` instead for the regional rule. It accepts unit `1`
+monotonic integer delta sums in the `metrics_integrator` scope, with only
+`service`, `__spatial` and `__temporal` point attributes. A new revision
+contributes its delta; an identical retry adds nothing. The two rules use
+different checkpoint profiles. See the [supported recording rules][rule].
 
 Set `engine.state_dir` to a trusted absolute directory. Provision the named
 instance once and use the same root, name, incarnation and epoch on restart.
@@ -60,11 +62,15 @@ The [one-core configuration][config] receives packed DogStatsD counters on
 loopback UDP and serves committed counts at `/metrics` (Prometheus or
 OpenMetrics) and `/snapshot/metrics` (cumulative OTLP) on `127.0.0.1:9464`.
 See the [walkthrough][run] to provision, scrape and restart the writer.
+The [regional configuration][region] accepts OTAP on `127.0.0.1:4327`
+and serves the latest sealed delta at `127.0.0.1:9465/snapshot/delta`.
 
 ## Telemetry
 
 `processor.metrics_integrator` reports `published.sequence` and
 `sealed.unix.nano` for the latest confirmed commit. Both are zero at genesis.
+`missing.edge.minutes` counts expected writer/service minutes with no point
+in the latest regional cut; it does not count an observed zero as a gap.
 
 ## Limits
 
@@ -74,12 +80,23 @@ cumulative values retain the original epoch. Raw-store pressure pauses
 intake while reserved cutoffs can still advance. UDP itself provides no
 delivery guarantee.
 
+The regional instance permits 256 writer/service identities per epoch,
+4,096 distinct point revisions per five-minute window, and input for the
+current and next unpublished windows. Conflicting copies within retained
+evidence, overflow and excess state are refused before the batch is
+acknowledged. After cutoff, an unseen older point is counted as late rather
+than added to a later window. Exact retry recognition covers the two retained
+cuts. The current wire profile accepts ordinary values and
+`NO_RECORDED_VALUE`; the RFC's proposed end and uncertainty flags have no
+wire assignments here.
+
 ## Related Docs
 
 - [Admission, recovery and sealing](../../../../../docs/metrics-integrator/runtime.md)
 - [Snapshot reader semantics](../../../../../docs/metrics-integrator/readers.md)
 
 [config]: ../../../../../configs/statsd-integrator.yaml
+[region]: ../../../../../configs/otap-regional-integrator.yaml
 [rule]: ../../../../../docs/metrics-integrator/queries.md
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer

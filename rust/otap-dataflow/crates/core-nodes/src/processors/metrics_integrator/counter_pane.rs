@@ -23,16 +23,38 @@ pub(super) const METRIC: &str = "requests";
 pub(super) const GROUP_KEY: &str = "service";
 pub(super) const MAX_SERVICES: usize = 256;
 pub(super) const MAX_LABEL: usize = 128;
-const MAX_SOURCE_CELLS: usize = 4096;
+pub(super) const MAX_SOURCE_CELLS: usize = 4096;
 const MAX_BATCH_ROWS: usize = 65_536;
 
-pub(super) fn check_epoch(start: u64) -> Result<(), JournalError> {
-    if start == 0 || !start.is_multiple_of(MINUTE) || start > i64::MAX as u64 - MINUTE {
-        return Err(JournalError::Invalid(
-            "expected a positive, UTC minute-aligned epoch in the timestamp range",
-        ));
+/// Fixed service-counter plans. The default consumes StatsD ten-second cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CounterRule {
+    /// Aggregate StatsD sender cells into a minute.
+    #[default]
+    RequestsByService,
+    /// Aggregate versioned one-minute edge deltas into five minutes.
+    RegionalRequestsByService,
+}
+
+impl CounterRule {
+    pub(super) const fn period(self) -> u64 {
+        match self {
+            Self::RequestsByService => MINUTE,
+            Self::RegionalRequestsByService => super::regional::PERIOD,
+        }
     }
-    Ok(())
+
+    pub(super) fn check_epoch(self, start: u64) -> Result<(), JournalError> {
+        if start == 0
+            || !start.is_multiple_of(self.period())
+            || start > i64::MAX as u64 - self.period()
+        {
+            return Err(JournalError::Invalid(
+                "expected a positive UTC epoch aligned to the counter period in the timestamp range",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn label(
@@ -161,12 +183,7 @@ pub(super) fn validate_input(metrics: &Metrics, epoch: u64) -> Result<(), Journa
     )
 }
 
-fn visit_cells(
-    metrics: Metrics,
-    epoch: u64,
-    mut include: impl FnMut(u64) -> bool,
-    mut visit: impl FnMut(&str, String, u64, i64) -> Result<(), JournalError>,
-) -> Result<(), JournalError> {
+pub(super) fn metric_records(metrics: Metrics) -> Result<OtapArrowRecords, JournalError> {
     let rows = Metrics::allowed_payload_types()
         .iter()
         .filter_map(|&p| metrics.get(p))
@@ -183,6 +200,16 @@ fn visit_cells(
     }
     let mut records: OtapArrowRecords = metrics.into();
     records.decode_transport_optimized_ids()?;
+    Ok(records)
+}
+
+fn visit_cells(
+    metrics: Metrics,
+    epoch: u64,
+    mut include: impl FnMut(u64) -> bool,
+    mut visit: impl FnMut(&str, String, u64, i64) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
+    let records = metric_records(metrics)?;
     let view = OtapMetricsView::try_from(&records)?;
     for resource in view.resources() {
         let mut writer = None;

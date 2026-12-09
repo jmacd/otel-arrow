@@ -1,9 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::counter_pane::{GROUP_KEY, METRIC, MINUTE, check_epoch};
+use super::counter_pane::{GROUP_KEY, METRIC, MINUTE};
 use super::processor::{CounterProcessor, REQUIREMENTS, with_clock};
-use super::{FirstCounter, JournalError, journal::check_instance};
+use super::{CounterRule, JournalError, journal::check_instance};
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{error::Error as ConfigError, validation::deserialize_typed_config};
@@ -54,23 +54,24 @@ struct Config {
         rename = "opl_query",
         deserialize_with = "bind_recording_query"
     )]
-    rule: RulePlan,
+    rule: CounterRule,
 }
 
-// Only this plan can resume the existing fixed-counter checkpoint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RulePlan {
-    #[default]
-    RequestsByService,
-}
-
-fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<RulePlan, D::Error> {
+fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<CounterRule, D::Error> {
     let query = String::deserialize(d)?;
     let plan = RecordingSum::parse(&query).map_err(D::Error::custom)?;
     let unsupported = if plan.metric.value != METRIC {
         Some((plan.metric.span, "expected the requests sum"))
-    } else if plan.period.value != Duration::from_nanos(MINUTE) {
-        Some((plan.period.span, "expected a one-minute tumbling window"))
+    } else if ![
+        Duration::from_nanos(MINUTE),
+        Duration::from_nanos(super::regional::PERIOD),
+    ]
+    .contains(&plan.period.value)
+    {
+        Some((
+            plan.period.span,
+            "expected a one-minute edge or five-minute regional window",
+        ))
     } else if plan.point_attribute.value != GROUP_KEY {
         Some((
             plan.point_attribute.span,
@@ -83,7 +84,11 @@ fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<RulePlan, D::
         let (line, col) = span.start_pos().line_col();
         return Err(D::Error::custom(format!("at {line}:{col}: {message}")));
     }
-    Ok(RulePlan::RequestsByService)
+    Ok(if plan.period.value == Duration::from_nanos(MINUTE) {
+        CounterRule::RequestsByService
+    } else {
+        CounterRule::RegionalRequestsByService
+    })
 }
 
 fn incarnation<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
@@ -115,7 +120,7 @@ impl Config {
         if let Some(id) = &self.spatial_id {
             super::checkpoint::check_spatial_id(id)?;
         }
-        check_epoch(self.epoch_start_unix_nano)?;
+        self.rule.check_epoch(self.epoch_start_unix_nano)?;
         if self.raw_capacity_bytes == u64::MAX {
             return Err(JournalError::Invalid("raw capacity must be finite"));
         }
@@ -139,9 +144,12 @@ struct PublicationMetrics {
     /// Latest confirmed commit in the current incarnation, or zero at genesis.
     #[metric(unit = "{commit}")]
     published_sequence: Gauge<u64>,
-    /// UTC end of the latest confirmed minute, or zero at genesis.
+    /// UTC end of the latest confirmed window, or zero at genesis.
     #[metric(unit = "ns")]
     sealed_unix_nano: Gauge<u64>,
+    /// Expected writer/service minutes with no point in the latest regional window.
+    #[metric(unit = "{interval}")]
+    missing_edge_minutes: Gauge<u64>,
 }
 
 struct Registered {
@@ -159,7 +167,7 @@ enum State {
 /// Linked factory. Construction validates declarations; only runtime startup
 /// takes the store lock. Starting a pipeline can resume, never provision.
 #[allow(unsafe_code)]
-#[otel_arrow_dfe_engine::component_inventory(category = Processor, description = "Records fixed minute counters in private engine state", attributes(filesystem_access = "READ_WRITE", feature_flag = "metrics-integrator"))]
+#[otel_arrow_dfe_engine::component_inventory(category = Processor, description = "Records edge or regional service counters in private engine state", attributes(filesystem_access = "READ_WRITE", feature_flag = "metrics-integrator"))]
 #[distributed_slice(OTAP_PROCESSOR_FACTORIES)]
 pub static METRICS_INTEGRATOR_FACTORY: ProcessorFactory<OtapPdata> =
     ProcessorFactory {
@@ -214,8 +222,9 @@ impl Processor<OtapPdata> for Registered {
                     ),
                     source_detail: format_error_sources(&e),
                 };
-                let mut counter = match config.rule {
-                    RulePlan::RequestsByService => FirstCounter::resume_in(
+                let mut counter = config
+                    .rule
+                    .resume_in(
                         root,
                         &config.instance,
                         config.incarnation,
@@ -223,8 +232,7 @@ impl Processor<OtapPdata> for Registered {
                         config.epoch_start_unix_nano,
                     )
                     .await
-                    .map_err(failed)?,
-                };
+                    .map_err(failed)?;
                 if let Some(id) = &config.spatial_id {
                     counter.set_spatial_id(id).map_err(failed)?;
                 }
@@ -254,7 +262,7 @@ impl Processor<OtapPdata> for Registered {
                     plan = ?config.rule,
                     metric = METRIC,
                     group_by_point_attribute = GROUP_KEY,
-                    period_ns = MINUTE
+                    period_ns = config.rule.period()
                 );
                 self.state = State::Running(Box::new(processor));
                 Ok(())
@@ -296,6 +304,9 @@ impl Processor<OtapPdata> for Registered {
             })? {
                 self.metrics.published_sequence.set(head.sequence);
                 self.metrics.sealed_unix_nano.set(head.boundary);
+                self.metrics
+                    .missing_edge_minutes
+                    .set(head.regional_gaps().count() as u64);
             }
             if let Err(e) = metrics_reporter.report(&mut self.metrics) {
                 otel_warn!("metrics_integrator.telemetry_failed", error = %e);
@@ -379,7 +390,7 @@ mod tests {
         }
     }
 
-    /// Scenario: The sample OPL rule or an alternate spelling is configured in place of the fixed rule; other selectors, grids and operators are requested.
+    /// Scenario: The edge and regional examples and alternate spellings select a rule; other selectors, grids and operators are requested.
     /// Guarantees: Only equivalent plans bind. An unsupported operand points back to its source, and no trailing operator or unsupported syntax is ignored.
     #[test]
     fn binds_only_the_supported_recording_plan() {
@@ -391,6 +402,22 @@ mod tests {
         };
         let query = example_query();
         assert_eq!(parse(&query).unwrap(), fixed.rule);
+        let doc: Value = serde_yaml::from_str(include_str!(
+            "../../../../../configs/otap-regional-integrator.yaml"
+        ))
+        .unwrap();
+        let mut regional =
+            doc["groups"]["default"]["pipelines"]["main"]["nodes"]["record"]["config"].clone();
+        regional["epoch_start_unix_nano"] = json!(5 * MINUTE);
+        assert_eq!(
+            Config::parse(&regional).unwrap().rule,
+            CounterRule::RegionalRequestsByService
+        );
+        regional["epoch_start_unix_nano"] = json!(MINUTE);
+        assert!(
+            Config::parse(&regional).is_err(),
+            "epoch must lie on the five-minute grid"
+        );
         assert_eq!(
             parse("sums | where /* select */ name == 'requests' | aggregate every 60s by point.attributes['service']").unwrap(),
             fixed.rule
@@ -429,6 +456,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     async fn recovered_counter(first: Option<&str>, restart: Option<&str>) -> Vec<u8> {
+        use super::super::FirstCounter;
         use super::super::LocalInput;
         use crate::exporters::http_pull::{SnapshotHttpError, SnapshotRouteConfig};
         use crate::processors::metrics_integrator::CounterSourceConfig;

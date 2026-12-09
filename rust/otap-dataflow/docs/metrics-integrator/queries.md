@@ -33,11 +33,16 @@ Emit      requests: monotonic Sum, inherited unit
 Set `opl_query` on `processor:metrics_integrator`, or omit it for the fixed
 rule. The `metrics_integrator.rule.ready` startup event identifies the bound
 plan (`RequestsByService`), metric, point key and period in nanoseconds.
-`60s` and `1m` bind identically. Other selectors, periods, grouping keys or
-stages fail configuration before the store opens. The input contract stays
+`60s` and `1m` bind identically. The edge input contract stays
 the same: `statsd` scope, unit `1`, nonnegative integer monotonic delta Sum
 and aligned ten-second cells. Switching spellings preserves the checkpoint
 and epoch; reader temporality is independent of the query.
+
+Changing the period to `5m` (or `300s`) selects `RegionalRequestsByService`
+on a separately provisioned regional store. It folds ordinary one-minute
+intermediate reader deltas by point identity before grouping by service.
+Other selectors, periods, keys and stages fail configuration. See the
+[regional example](examples.md#f2-did-retrying-a-minute-count-it-twice).
 
 At the commit sealing that minute the `service=api` cell contains 7, not 2
 packed values or 1 packet. Two separate `|c` lines contributing 3 and 4 in

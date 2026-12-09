@@ -1,0 +1,48 @@
+version: otel_dataflow/v1
+engine:
+  state_dir: "${env:INTEGRATOR_STATE_DIR}"
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          edge_points:
+            type: receiver:otap
+            config:
+              listening_addr: "127.0.0.1:4327"
+              response_stream_channel_size: 128
+              wait_for_result: true
+          record:
+            type: processor:metrics_integrator
+            config:
+              instance: region
+              incarnation: "43"
+              epoch_start_unix_nano: ${env:INTEGRATOR_EPOCH_NS}
+              raw_capacity_bytes: 268435456
+              lateness: 5s
+              max_snapshot_leases: 4
+              opl_query: |
+                sums
+                | where name == "requests"
+                | aggregate every 5m by point.attributes["service"]
+        connections:
+          - from: edge_points
+            to: record
+        extensions:
+          snapshot:
+            type: extension:http_pull
+            config:
+              listening_addr: "127.0.0.1:9465"
+              max_connections: 4
+              connection_timeout_ms: 5000
+              routes:
+                - path: /snapshot/delta
+                  source: {instance: region, temporality: delta}
+                  max_response_bytes: 131072
+                  offers:
+                    - {media_type: application/x-protobuf, encoding: otlp-bytes}

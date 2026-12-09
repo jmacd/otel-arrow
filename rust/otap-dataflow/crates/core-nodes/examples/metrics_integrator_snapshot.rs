@@ -5,7 +5,7 @@
 
 use otel_arrow_dfe_core_nodes::exporters::http_pull::SnapshotRouteConfig;
 use otel_arrow_dfe_core_nodes::processors::metrics_integrator::{
-    CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
+    CounterRule, CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
 };
 use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{CounterIngress, Dialect, LineCounts};
 use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
@@ -24,7 +24,7 @@ const MINUTE: u64 = 60_000_000_000;
 const FIXTURE_EPOCH: u64 = MINUTE;
 const RAW_CAPACITY: u64 = 256 << 20;
 const TIMEOUT_MS: NonZeroU32 = NonZeroU32::new(5000).expect("positive example timeout");
-const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS] | provision STATE_ROOT INCARNATION INSTANCE EPOCH_NS | serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml";
+const USAGE: &str = "expected: seed|seed-udp NEW_DIRECTORY INCARNATION | serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS] | provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS | serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml";
 
 fn utc_now() -> Result<u64, Box<dyn Error>> {
     Ok(SystemTime::now()
@@ -136,11 +136,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let writer = FirstCounter::resume(config, incarnation, RAW_CAPACITY, epoch).await?;
             serve(writer, "edge", route_file).await?;
         }
-        ("provision", [instance, epoch]) => {
+        ("provision" | "provision-region", [instance, epoch]) => {
             let root = StateDirectory::provision(Path::new(directory))?;
-            let _writer =
-                FirstCounter::create_in(&root, instance, incarnation, RAW_CAPACITY, epoch.parse()?)
-                    .await?;
+            let rule = if mode == "provision-region" {
+                CounterRule::RegionalRequestsByService
+            } else {
+                CounterRule::RequestsByService
+            };
+            let _writer = rule
+                .create_in(&root, instance, incarnation, RAW_CAPACITY, epoch.parse()?)
+                .await?;
             writeln!(
                 io::stdout().lock(),
                 "Provisioned {instance} at genesis (epoch_ns={epoch})"

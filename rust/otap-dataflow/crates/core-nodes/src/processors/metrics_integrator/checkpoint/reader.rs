@@ -16,8 +16,8 @@ use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use serde::Deserialize;
 
 use super::{
-    CounterCheckpoint, CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History,
-    JournalError, snapshot,
+    CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History, JournalError,
+    Publication, ServiceRange, regional, snapshot,
 };
 
 /// Read-only handle to the public snapshots of one live writer. Clones
@@ -39,14 +39,73 @@ struct ReadState {
 
 impl SnapshotReader for CounterReader {}
 
+// Leases keep the public ranges and gap masks, never the private revision ledger.
+struct ReadCut {
+    commit: CounterCommit,
+    boundary: u64,
+    epoch: u64,
+    delta_start: u64,
+    ranges: Arc<[ServiceRange]>,
+    publication: Option<Publication>,
+    gaps: Vec<(String, String, u8)>,
+}
+
+impl ReadCut {
+    fn project(
+        &self,
+        temporality: CounterTemporality,
+        publication: Option<&Publication>,
+    ) -> Result<CounterSnapshot, JournalError> {
+        let start = match temporality {
+            CounterTemporality::Delta => self.delta_start,
+            CounterTemporality::Cumulative => self.epoch,
+        };
+        Ok(CounterSnapshot {
+            commit: self.commit,
+            boundary: self.boundary,
+            metrics: snapshot::project_metrics(
+                temporality,
+                start,
+                self.boundary,
+                self.ranges.iter().flat_map(|r| r.values(temporality)),
+                publication,
+            )?,
+        })
+    }
+}
+
 enum View {
-    Published(History),
+    Published(Vec<Arc<ReadCut>>),
     Unresolved,
     Closed,
 }
 
 impl View {
-    fn history(&self) -> Result<&History, JournalError> {
+    fn published(incarnation: u128, history: &History) -> Self {
+        Self::Published(
+            history
+                .iter()
+                .map(|s| {
+                    Arc::new(ReadCut {
+                        commit: CounterCommit::of(incarnation, s),
+                        boundary: s.boundary,
+                        epoch: s.epoch_start,
+                        delta_start: s.start(CounterTemporality::Delta),
+                        ranges: s.ranges.clone(),
+                        publication: s.publication.clone(),
+                        gaps: s
+                            .regional
+                            .iter()
+                            .flat_map(regional::RegionalState::gap_masks)
+                            .map(|(w, k, m)| (w.to_owned(), k.to_owned(), m))
+                            .collect(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn history(&self) -> Result<&[Arc<ReadCut>], JournalError> {
         match self {
             Self::Published(history) => Ok(history),
             Self::Unresolved => Err(JournalError::PublicationUnresolved),
@@ -129,7 +188,7 @@ impl SnapshotRouteConfig<CounterSourceConfig> {
 /// response; dropping it on completion, cancellation or error frees the slot.
 pub struct CounterReadLease {
     commit: CounterCommit,
-    checkpoint: Arc<CounterCheckpoint>,
+    checkpoint: Arc<ReadCut>,
     // Rust drops fields in order: release the checkpoint before reusing its slot.
     _slot: ReadSlot,
 }
@@ -147,7 +206,18 @@ impl CounterReadLease {
     /// or looking up the current head. Cloned batches own their Arrow buffers.
     #[must_use]
     pub fn service_ranges(&self) -> impl ExactSizeIterator<Item = &arrow::array::RecordBatch> {
-        self.checkpoint.service_ranges()
+        self.checkpoint.ranges.iter().map(|r| &r.batch)
+    }
+
+    /// Missing expected edge minutes at this immutable cut, in writer/service order.
+    pub fn regional_gaps(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        regional::gaps(
+            self.checkpoint.delta_start,
+            self.checkpoint
+                .gaps
+                .iter()
+                .map(|(w, s, m)| (w.as_str(), s.as_str(), *m)),
+        )
     }
 
     /// Project the selected commit without consulting the writer or catalog.
@@ -155,7 +225,7 @@ impl CounterReadLease {
         &self,
         temporality: CounterTemporality,
     ) -> Result<CounterSnapshot, JournalError> {
-        CounterSnapshot::project(self.commit, &self.checkpoint, temporality, None)
+        self.checkpoint.project(temporality, None)
     }
 
     /// Project points for a downstream integrator with the persisted writer and
@@ -171,7 +241,7 @@ impl CounterReadLease {
             .ok_or(JournalError::Invalid(
                 "checkpoint predates intermediate point identities",
             ))?;
-        CounterSnapshot::project(self.commit, &self.checkpoint, temporality, Some(stamp))
+        self.checkpoint.project(temporality, Some(stamp))
     }
 }
 
@@ -203,7 +273,9 @@ impl CounterReader {
     ) -> Result<Option<CounterReadLease>, JournalError> {
         let mut state = self.state.lock();
         let history = state.view.history()?;
-        let Some(checkpoint) = snapshot::select(history, self.incarnation, at)? else {
+        let Some(checkpoint) =
+            snapshot::select(history, self.incarnation, at, |s| s.commit.sequence.get())?
+        else {
             return Ok(None);
         };
         if state.in_use == self.limit.get() {
@@ -214,7 +286,7 @@ impl CounterReader {
         let checkpoint = Arc::clone(checkpoint);
         state.in_use += 1;
         Ok(Some(CounterReadLease {
-            commit: CounterCommit::of(self.incarnation, &checkpoint),
+            commit: checkpoint.commit,
             checkpoint,
             _slot: ReadSlot(Arc::clone(&self.state)),
         }))
@@ -262,7 +334,7 @@ impl ReaderBinding {
             incarnation,
             limit,
             state: Arc::new(Mutex::new(ReadState {
-                view: View::Published(history.clone()),
+                view: View::published(incarnation, history),
                 in_use: 0,
             })),
         })
@@ -286,7 +358,8 @@ impl<'a> PendingPublication<'a> {
 
     pub(super) fn confirm(mut self, history: &History) {
         if let Some(binding) = self.0.take() {
-            binding.0.state.lock().view = View::Published(history.clone());
+            let view = View::published(binding.0.incarnation, history);
+            binding.0.state.lock().view = view;
         }
     }
 }
@@ -319,7 +392,7 @@ impl FirstCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::processors::metrics_integrator::InputOrdinal;
+    use crate::processors::metrics_integrator::{CounterCheckpoint, InputOrdinal};
     use otel_arrow_dfe_quiver::{BundleIndex, BundleRef, segment::SegmentSeq};
 
     /// Scenario: A pipeline exposes a live genesis reader and another reader under a different name whose writer becomes unavailable.
@@ -365,6 +438,7 @@ mod tests {
             boundary: 2 * minute,
             by_service: Default::default(),
             publication: None,
+            regional: None,
             ranges: Default::default(),
             late_points: 0,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(0)),

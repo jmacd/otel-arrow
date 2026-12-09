@@ -9,7 +9,8 @@ use std::ops::{ControlFlow, RangeInclusive};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::counter_pane::{CounterPane, MAX_LABEL, MAX_SERVICES, MINUTE, check_epoch};
+use super::counter_pane::{CounterPane, CounterRule, MAX_LABEL, MAX_SERVICES, MINUTE};
+use super::regional::{self, RegionalState};
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema};
 use otel_arrow_dfe_engine::state_dir::StateDirectory;
@@ -43,6 +44,8 @@ const LEGACY_PROFILE: &str = "metrics_integrator.first_requests_minute.v1";
 const PROFILE: &str = "metrics_integrator.requests_minute.v2";
 const MAX_HEAD_BYTES: NonZeroU64 = NonZeroU64::new(1 << 20).expect("positive checkpoint limit");
 const RESULT: SlotId = SlotId::new(0);
+const LEDGER: SlotId = SlotId::new(1);
+const REGIONAL_INDEX: &str = "metrics_integrator.regional_requests_5m.v1";
 
 /// Reader-selected temporality for a sealed service counter.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -65,7 +68,7 @@ pub struct CounterPoint {
     pub value: i64,
 }
 
-/// Published result of one recorded minute in this instance's commit sequence.
+/// Published result of one recorded window in this instance's commit sequence.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CounterCheckpoint {
     /// One-based commit sequence, independent of the input ordinal.
@@ -74,15 +77,16 @@ pub struct CounterCheckpoint {
     pub processed_through: InputOrdinal,
     /// Start of the output epoch in Unix nanoseconds.
     pub epoch_start: u64,
-    /// End of the sealed minute in Unix nanoseconds.
+    /// End of the sealed window in Unix nanoseconds.
     pub boundary: u64,
-    /// Counts observed in this minute; absence is distinct from an observed zero.
+    /// Counts observed in this window; absence is distinct from an observed zero.
     pub by_service: BTreeMap<String, i64>,
     /// Points admitted behind the previous seal and excluded from both projections.
     pub late_points: u64,
     // Absent on retained cuts published before intermediate readers existed.
     publication: Option<Publication>,
-    ranges: Vec<ServiceRange>,
+    pub(super) regional: Option<RegionalState>,
+    ranges: Arc<[ServiceRange]>,
     marker: BundleRef,
     replay_from: Option<SourceRef>,
     keep_from: u64,
@@ -130,12 +134,19 @@ impl CounterCheckpoint {
 
     fn start(&self, temporality: CounterTemporality) -> u64 {
         match temporality {
-            CounterTemporality::Delta => self.boundary - MINUTE,
+            CounterTemporality::Delta => {
+                self.boundary
+                    - if self.regional.is_some() {
+                        regional::PERIOD
+                    } else {
+                        MINUTE
+                    }
+            }
             CounterTemporality::Cumulative => self.epoch_start,
         }
     }
 
-    fn values(&self, t: CounterTemporality) -> impl Iterator<Item = (&str, i64)> {
+    pub(super) fn values(&self, t: CounterTemporality) -> impl Iterator<Item = (&str, i64)> {
         self.ranges.iter().flat_map(move |r| r.values(t))
     }
 
@@ -144,6 +155,15 @@ impl CounterCheckpoint {
     #[must_use]
     pub fn service_ranges(&self) -> impl ExactSizeIterator<Item = &RecordBatch> {
         self.ranges.iter().map(|r| &r.batch)
+    }
+
+    /// Missing expected edge minutes as (spatial writer, service, inclusive end
+    /// in Unix nanoseconds). A gap does not remove previously observed counts.
+    pub fn regional_gaps(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        regional::gaps(
+            self.start(CounterTemporality::Delta),
+            self.regional.iter().flat_map(RegionalState::gap_masks),
+        )
     }
 }
 
@@ -252,13 +272,46 @@ impl RecordBundle for HeadBundle {
     }
 }
 
+static REGION_DESCRIPTOR: LazyLock<BundleDescriptor> = LazyLock::new(|| {
+    BundleDescriptor::new(vec![
+        SlotDescriptor::new(RESULT, "CounterMinute"),
+        SlotDescriptor::new(LEDGER, "RegionalRevisions"),
+    ])
+});
+static LEDGER_FINGERPRINT: LazyLock<[u8; 32]> =
+    LazyLock::new(|| *blake3::hash(REGIONAL_INDEX.as_bytes()).as_bytes());
+struct IndexedCut(HeadBundle, Option<RecordBatch>);
+impl RecordBundle for IndexedCut {
+    fn descriptor(&self) -> &BundleDescriptor {
+        if self.1.is_some() {
+            &REGION_DESCRIPTOR
+        } else {
+            self.0.descriptor()
+        }
+    }
+    fn ingestion_time(&self) -> SystemTime {
+        UNIX_EPOCH
+    }
+    fn payload(&self, slot: SlotId) -> Option<PayloadRef<'_>> {
+        if slot == LEDGER {
+            self.1.as_ref().map(|batch| PayloadRef {
+                schema_fingerprint: *LEDGER_FINGERPRINT,
+                batch,
+            })
+        } else {
+            self.0.payload(slot)
+        }
+    }
+}
+
 fn head_bundle(
+    rule: CounterRule,
     incarnation: u128,
     epoch_start: u64,
     result: Option<&CounterCheckpoint>,
     store: &mut Store,
     retained: &mut Catalog,
-) -> Result<HeadBundle, JournalError> {
+) -> Result<IndexedCut, JournalError> {
     let publication = result.and_then(|s| s.publication.as_ref());
     let manifest = serde_json::to_string(&Manifest {
         incarnation,
@@ -272,22 +325,38 @@ fn head_bundle(
             keep_from: s.keep_from,
         }),
     })?;
-    ranges::index_bundle(
-        if publication.is_some() {
+    let regional = rule == CounterRule::RegionalRequestsByService;
+    let index = ranges::index_bundle(
+        if regional {
+            REGIONAL_INDEX
+        } else if publication.is_some() {
             ranges::INDEX
         } else {
             ranges::UNSTAMPED_INDEX
         },
         manifest,
-        result.map_or(&[], |s| s.ranges.as_slice()),
+        result.map_or(&[], |s| s.ranges.as_ref()),
         store,
         retained,
-    )
+    )?;
+    let ledger = if regional {
+        Some(match result {
+            None => RegionalState::default().to_batch(),
+            Some(s) => s
+                .regional
+                .as_ref()
+                .ok_or(JournalError::Invalid("missing regional ledger"))?
+                .to_batch(),
+        })
+    } else {
+        None
+    };
+    Ok(IndexedCut(index, ledger))
 }
 
-fn boundary(epoch: u64, sequence: u64) -> Result<u64, JournalError> {
+fn boundary(rule: CounterRule, epoch: u64, sequence: u64) -> Result<u64, JournalError> {
     sequence
-        .checked_mul(MINUTE)
+        .checked_mul(rule.period())
         .and_then(|n| epoch.checked_add(n))
         .filter(|&end| sequence != 0 && end <= i64::MAX as u64)
         .ok_or(JournalError::Invalid(
@@ -295,7 +364,8 @@ fn boundary(epoch: u64, sequence: u64) -> Result<u64, JournalError> {
         ))
 }
 
-fn next_minute(
+fn next_window(
+    rule: CounterRule,
     epoch: u64,
     previous: Option<&CounterCheckpoint>,
 ) -> Result<(u64, u64), JournalError> {
@@ -303,7 +373,7 @@ fn next_minute(
         .map_or(0, |s| s.sequence)
         .checked_add(1)
         .ok_or(JournalError::Invalid("counter commit sequence exhausted"))?;
-    Ok((sequence, boundary(epoch, sequence)?))
+    Ok((sequence, boundary(rule, epoch, sequence)?))
 }
 
 fn cumulative_counts(
@@ -333,6 +403,8 @@ fn cumulative_counts(
 }
 
 fn decode(
+    rule: CounterRule,
+    regional: Option<RegionalState>,
     batch: &RecordBatch,
     incarnation: u128,
     epoch: u64,
@@ -340,9 +412,15 @@ fn decode(
     cache: &mut BTreeMap<u8, ServiceRange>,
 ) -> Result<Option<CounterCheckpoint>, JournalError> {
     let schema = batch.schema_ref();
+    let is_region = schema.metadata().contains_key(REGIONAL_INDEX);
+    if is_region != (rule == CounterRule::RegionalRequestsByService)
+        || regional.is_some() != is_region
+    {
+        return Err(JournalError::Invalid("checkpoint counter rule mismatch"));
+    }
     let legacy = schema.metadata().contains_key(LEGACY_PROFILE);
     let stamped = schema.metadata().contains_key(ranges::INDEX);
-    let indexed = stamped || schema.metadata().contains_key(ranges::UNSTAMPED_INDEX);
+    let indexed = is_region || stamped || schema.metadata().contains_key(ranges::UNSTAMPED_INDEX);
     let fields = if legacy { &*LEGACY_FIELDS } else { &*FIELDS };
     if (indexed && schema.metadata().len() != 1)
         || (!indexed && schema.fields() != fields)
@@ -352,7 +430,9 @@ fn decode(
     }
     let header = schema
         .metadata()
-        .get(if stamped {
+        .get(if is_region {
+            REGIONAL_INDEX
+        } else if stamped {
             ranges::INDEX
         } else if indexed {
             ranges::UNSTAMPED_INDEX
@@ -361,12 +441,14 @@ fn decode(
         } else {
             PROFILE
         })
-        .filter(|s| s.len() <= if stamped { 768 } else { 512 })
+        .filter(|s| s.len() <= if stamped || is_region { 768 } else { 512 })
         .ok_or(JournalError::Invalid(
             "unknown checkpoint profile or oversized manifest",
         ))?;
     let manifest: Manifest = serde_json::from_str(header)?;
-    if stamped != manifest.publication.is_some() {
+    if (stamped || (is_region && !matches!(manifest.commit, Commit::Genesis)))
+        != manifest.publication.is_some()
+    {
         return Err(JournalError::Invalid(
             "checkpoint publication metadata mismatch",
         ));
@@ -384,6 +466,14 @@ fn decode(
     }
     let (sequence, cutoff, replay_from, late_points, keep_from) = match manifest.commit {
         Commit::Genesis if !stamped && batch.num_rows() == 0 => {
+            if regional
+                .as_ref()
+                .is_some_and(|r| *r != RegionalState::default())
+            {
+                return Err(JournalError::Invalid(
+                    "regional genesis has revision evidence",
+                ));
+            }
             if indexed {
                 let _ = ranges::resolve(batch, read, cache)?;
             }
@@ -411,7 +501,7 @@ fn decode(
             ));
         }
     };
-    let end = boundary(epoch, sequence)?;
+    let end = boundary(rule, epoch, sequence)?;
     let _ = cutoff.before_segment()?;
     if let Some(from) = replay_from {
         let _ = from.before_segment()?;
@@ -441,6 +531,13 @@ fn decode(
             return Err(JournalError::Invalid("inconsistent first minute totals"));
         }
     }
+    if let Some(state) = &regional
+        && state.totals()? != by_service
+    {
+        return Err(JournalError::Invalid(
+            "regional ledger disagrees with public counts",
+        ));
+    }
     let snapshot = CounterCheckpoint {
         sequence,
         processed_through: InputOrdinal(cutoff.ordinal),
@@ -448,7 +545,8 @@ fn decode(
         boundary: end,
         by_service,
         publication: manifest.publication,
-        ranges,
+        regional,
+        ranges: ranges.into(),
         marker: cutoff.location(),
         replay_from,
         late_points,
@@ -494,6 +592,7 @@ fn legacy_ranges(batch: &RecordBatch, legacy: bool) -> Result<Vec<ServiceRange>,
 }
 
 fn load(
+    rule: CounterRule,
     reader: SegmentReader,
     incarnation: u128,
     epoch: u64,
@@ -506,18 +605,27 @@ fn load(
     let mut cache = BTreeMap::new();
     for entry in reader.manifest() {
         let record = reader.read_bundle(entry)?;
+        let ledger = record
+            .payload(LEDGER)
+            .map(RegionalState::from_batch)
+            .transpose()?;
         let batch = record
             .payload(RESULT)
-            .filter(|_| record.slot_count() == 1)
+            .filter(|_| record.slot_count() == if ledger.is_some() { 2 } else { 1 })
             .ok_or(JournalError::Invalid(
                 "expected one result table per commit",
             ))?;
-        let Some(s) = decode(batch, incarnation, epoch, read, &mut cache)? else {
+        let Some(s) = decode(rule, ledger, batch, incarnation, epoch, read, &mut cache)? else {
             if reader.bundle_count() == 1 {
                 return Ok((history, Catalog::new()));
             }
             return Err(JournalError::Invalid("genesis mixed with sealed commits"));
         };
+        if let Some(regional) = &s.regional
+            && (s.sequence == 1 || !history.is_empty())
+        {
+            regional.check_carry(history.last().and_then(|p| p.regional.as_ref()))?;
+        }
         if let Some(old) = history.last().and_then(|s| s.publication.as_ref())
             && s.publication
                 .as_ref()
@@ -548,6 +656,7 @@ fn load(
 }
 
 fn publish(
+    rule: CounterRule,
     mut store: Store,
     incarnation: u128,
     epoch: u64,
@@ -557,6 +666,7 @@ fn publish(
     let mut live = Catalog::new();
     if history.is_empty() {
         let _ = segment.append(&head_bundle(
+            rule,
             incarnation,
             epoch,
             None,
@@ -566,6 +676,7 @@ fn publish(
     } else {
         for snapshot in &history {
             let _ = segment.append(&head_bundle(
+                rule,
                 incarnation,
                 epoch,
                 Some(snapshot),
@@ -575,7 +686,7 @@ fn publish(
         }
     }
     let files = store.files.publish_with_objects(segment, |reader, read| {
-        let (actual, slots) = load(reader, incarnation, epoch, read)?;
+        let (actual, slots) = load(rule, reader, incarnation, epoch, read)?;
         if actual != history || slots != live {
             return Err(JournalError::Invalid("checkpoint readback mismatch"));
         }
@@ -584,8 +695,10 @@ fn publish(
     Ok((Store { files, live }, history))
 }
 
-/// Embedded, single-writer fixed counter, retaining the current and preceding minute commits.
+/// Embedded, single-writer service counter, retaining the current and preceding windows.
 pub struct FirstCounter {
+    rule: CounterRule,
+    regional_admission: Option<Box<regional::Admission>>,
     configured_spatial: Option<String>,
     reader_binding: Option<reader::ReaderBinding>,
     journal: InputJournal,
@@ -608,6 +721,79 @@ enum NextCutoff {
     AwaitBoundary(u64),
 }
 
+impl CounterRule {
+    /// Provision a standalone counter with this input contract and output grid.
+    pub async fn create(
+        self,
+        config: QuiverConfig,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<FirstCounter, JournalError> {
+        FirstCounter::create_at(
+            self,
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+    /// Reopen a standalone store, verifying its rule before raw retention runs.
+    pub async fn resume(
+        self,
+        config: QuiverConfig,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<FirstCounter, JournalError> {
+        FirstCounter::resume_at(
+            self,
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+    /// Provision a named instance for this rule under the engine's state directory.
+    pub async fn create_in(
+        self,
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<FirstCounter, JournalError> {
+        FirstCounter::create_at(
+            self,
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+    /// Resume the named instance for this rule; a different rule is incompatible.
+    pub async fn resume_in(
+        self,
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        raw_capacity: u64,
+        epoch: u64,
+    ) -> Result<FirstCounter, JournalError> {
+        FirstCounter::resume_at(
+            self,
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            raw_capacity,
+            epoch,
+        )
+        .await
+    }
+}
+
 impl FirstCounter {
     /// Provision a fresh Quiver namespace and its checked genesis head.
     pub async fn create(
@@ -616,13 +802,9 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        Self::create_at(
-            JournalLocation::Standalone(config),
-            incarnation,
-            raw_capacity,
-            epoch,
-        )
-        .await
+        CounterRule::RequestsByService
+            .create(config, incarnation, raw_capacity, epoch)
+            .await
     }
 
     /// Provision a fresh named instance under the engine's validated Linux
@@ -634,28 +816,26 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        Self::create_at(
-            JournalLocation::Instance(root, instance),
-            incarnation,
-            raw_capacity,
-            epoch,
-        )
-        .await
+        CounterRule::RequestsByService
+            .create_in(root, instance, incarnation, raw_capacity, epoch)
+            .await
     }
 
     async fn create_at(
+        rule: CounterRule,
         location: JournalLocation<'_>,
         incarnation: u128,
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        check_epoch(epoch)?;
+        rule.check_epoch(epoch)?;
         let journal = InputJournal::create_at(location, incarnation, raw_capacity).await?;
         let engine = Arc::clone(&journal.engine);
         let (checkpoint_files, head) = tokio::task::spawn_blocking(move || {
             let files =
                 Store::arena(engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?)?;
             publish(
+                rule,
                 Store {
                     files,
                     live: Catalog::new(),
@@ -667,6 +847,9 @@ impl FirstCounter {
         })
         .await??;
         Ok(Self {
+            rule,
+            regional_admission: (rule == CounterRule::RegionalRequestsByService)
+                .then(|| Box::new(regional::Admission::from_head(epoch, None))),
             configured_spatial: None,
             reader_binding: None,
             journal,
@@ -684,13 +867,9 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        Self::resume_at(
-            JournalLocation::Standalone(config),
-            incarnation,
-            raw_capacity,
-            epoch,
-        )
-        .await
+        CounterRule::RequestsByService
+            .resume(config, incarnation, raw_capacity, epoch)
+            .await
     }
 
     /// Resume the original instance, incarnation and epoch beneath this state
@@ -703,23 +882,20 @@ impl FirstCounter {
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        Self::resume_at(
-            JournalLocation::Instance(root, instance),
-            incarnation,
-            raw_capacity,
-            epoch,
-        )
-        .await
+        CounterRule::RequestsByService
+            .resume_in(root, instance, incarnation, raw_capacity, epoch)
+            .await
     }
 
     async fn resume_at(
+        rule: CounterRule,
         location: JournalLocation<'_>,
         incarnation: u128,
         raw_capacity: u64,
         epoch: u64,
     ) -> Result<Self, JournalError> {
-        check_epoch(epoch)?;
-        let (journal, (files, head)) = InputJournal::resume_with_checkpoint(
+        rule.check_epoch(epoch)?;
+        let (journal, (files, head, regional_admission)) = InputJournal::resume_with_checkpoint(
             location,
             incarnation,
             raw_capacity,
@@ -727,7 +903,7 @@ impl FirstCounter {
                 let end = recovery.segments().end;
                 let files =
                     Store::arena(recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?)?;
-                let (head, live) = load(files.read()?, incarnation, epoch, &|slot| {
+                let (head, live) = load(rule, files.read()?, incarnation, epoch, &|slot| {
                     files.read_object(slot)
                 })?;
                 let start = if let Some(s) = head.last() {
@@ -740,7 +916,30 @@ impl FirstCounter {
                 } else {
                     RecoveryStart::GENESIS
                 };
-                Ok((start, (Store { files, live }, head)))
+                let admission = (rule == CounterRule::RegionalRequestsByService).then(|| {
+                    Box::new(regional::Admission::from_head(
+                        epoch,
+                        head.last().map(AsRef::as_ref),
+                    ))
+                });
+                Ok((start, (Store { files, live }, head, admission)))
+            },
+            move |(_, head, admission), ordinal, input| {
+                if let Some(admission) = admission {
+                    let deferred = head.last().is_some_and(|s| ordinal <= s.processed_through);
+                    if deferred
+                        && head
+                            .last()
+                            .and_then(|s| s.replay_from)
+                            .is_none_or(|from| ordinal.0 < from.ordinal)
+                    {
+                        return Ok(());
+                    }
+                    let update =
+                        admission.stage(std::slice::from_ref(&input), epoch, head, deferred)?;
+                    admission.confirm(update);
+                }
+                Ok(())
             },
         )
         .await?;
@@ -803,6 +1002,8 @@ impl FirstCounter {
             Self::release_prefix(&journal, s).await?;
         }
         Ok(Self {
+            rule,
+            regional_admission,
             configured_spatial: None,
             reader_binding: None,
             journal,
@@ -819,14 +1020,39 @@ impl FirstCounter {
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         self.check_ready()?;
-        self.journal.admit(inputs).await
+        let update = if let Some(admission) = &self.regional_admission {
+            if inputs.len() > otel_arrow_dfe_quiver::QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
+                return Err(JournalError::Invalid("oversized regional input group"));
+            }
+            // A cancelled or ambiguous WAL admission fences even a subsequent
+            // malformed request: do not claim a definite rejection in that state.
+            let _ = self.journal.accepted_through()?;
+            Some(
+                admission
+                    .stage(&inputs, self.epoch, &self.head, false)
+                    .map_err(|e| JournalError::RejectedRegionalInput(Box::new(e)))?,
+            )
+        } else {
+            None
+        };
+        let accepted = self.journal.admit(inputs).await?;
+        if let (Some(admission), Some(update)) = (&mut self.regional_admission, update) {
+            admission.confirm(update);
+        }
+        Ok(accepted)
     }
 
     pub(super) fn validate_metrics(
         &self,
         metrics: &otel_arrow_dfe_pdata::otap::Metrics,
     ) -> Result<(), JournalError> {
-        super::counter_pane::validate_input(metrics, self.epoch)
+        match self.rule {
+            CounterRule::RequestsByService => {
+                super::counter_pane::validate_input(metrics, self.epoch)
+            }
+            // Cross-bundle validation is atomic with the whole group in admit.
+            CounterRule::RegionalRequestsByService => Ok(()),
+        }
     }
 
     fn check_ready(&self) -> Result<(), JournalError> {
@@ -857,7 +1083,10 @@ impl FirstCounter {
         &self,
         sequence: NonZeroU64,
     ) -> Result<Option<&CounterCheckpoint>, JournalError> {
-        Ok(snapshot::select_at(self.readable_history()?, sequence)?.map(AsRef::as_ref))
+        Ok(
+            snapshot::select_at(self.readable_history()?, sequence, |s| s.sequence)?
+                .map(AsRef::as_ref),
+        )
     }
 
     /// Publish at the first recorded cutoff, or return `None` if it has not
@@ -878,7 +1107,7 @@ impl FirstCounter {
         {
             return Ok(NextCutoff::Recorded);
         }
-        let (_, end) = next_minute(self.epoch, previous)?;
+        let (_, end) = next_window(self.rule, self.epoch, previous)?;
         Ok(NextCutoff::AwaitBoundary(end))
     }
 
@@ -928,11 +1157,14 @@ impl FirstCounter {
             unreachable!("check_ready requires the publishing handle");
         };
         let notify = reader::PendingPublication::new(self.reader_binding.as_ref());
-        let (incarnation, epoch) = (self.incarnation, self.epoch);
+        let (rule, incarnation, epoch) = (self.rule, self.incarnation, self.epoch);
         let (files, head) =
-            tokio::task::spawn_blocking(move || publish(files, incarnation, epoch, history))
+            tokio::task::spawn_blocking(move || publish(rule, files, incarnation, epoch, history))
                 .await??;
         self.head = head;
+        if let Some(admission) = &mut self.regional_admission {
+            admission.published(self.head.last().expect("published window").boundary);
+        }
         notify.confirm(&self.head);
         self.phase = Phase::Reconciling;
         let sequence = self.head.last().expect("published a cutoff").sequence;
@@ -977,8 +1209,8 @@ impl FirstCounter {
         }
         self.journal.engine.flush().await?;
         let epoch = self.epoch;
-        let (sequence, end) = next_minute(epoch, previous)?;
-        let start = end - MINUTE;
+        let (sequence, end) = next_window(self.rule, epoch, previous)?;
+        let start = end - self.rule.period();
         // An early bundle can contain cells for several panes. Revisit it
         // until none of its cells are in the future; otherwise start after C.
         let (first, mut through) = match previous {
@@ -1000,6 +1232,8 @@ impl FirstCounter {
             ),
         };
         let mut pane = CounterPane::default();
+        let mut region = (self.rule == CounterRule::RegionalRequestsByService)
+            .then(|| RegionalState::next(previous.and_then(|s| s.regional.as_ref())));
         let mut deferred = None;
         let finalized_end = self
             .journal
@@ -1008,7 +1242,11 @@ impl FirstCounter {
             .expect("bookmarked store");
         for seq in first.segment_seq.raw()..finalized_end.raw() {
             let store = Arc::clone(self.journal.engine.segment_store());
-            let (next, folded, earliest, stop) = tokio::task::spawn_blocking(move || {
+            let history = region
+                .as_ref()
+                .map(|_| self.head.clone())
+                .unwrap_or_default();
+            let (next, folded, regional, earliest, stop) = tokio::task::spawn_blocking(move || {
                 let stop = visit_segment(
                     &store,
                     SegmentSeq::new(seq),
@@ -1022,9 +1260,19 @@ impl FirstCounter {
                         let newly_admitted = Some(ordinal) > previous_cut;
                         match input {
                             LocalInput::Metrics(metrics) => {
-                                if pane.observe(metrics, epoch, start, newly_admitted)?
-                                    && deferred.is_none()
-                                {
+                                let future = if let Some(r) = &mut region {
+                                    r.observe(
+                                        metrics,
+                                        epoch,
+                                        start,
+                                        newly_admitted,
+                                        &history,
+                                        &mut pane.late_points,
+                                    )?
+                                } else {
+                                    pane.observe(metrics, epoch, start, newly_admitted)?
+                                };
+                                if future && deferred.is_none() {
                                     deferred = Some(SourceRef::new(ordinal, at));
                                 }
                             }
@@ -1036,18 +1284,19 @@ impl FirstCounter {
                             }
                             LocalInput::Cutoff { .. } => {
                                 return Err(JournalError::Invalid(
-                                    "cutoff must advance by exactly one UTC minute",
+                                    "cutoff must advance by exactly one counter period",
                                 ));
                             }
                         }
                         Ok(ControlFlow::Continue(()))
                     },
                 )?;
-                Ok::<_, JournalError>((through, pane, deferred, stop))
+                Ok::<_, JournalError>((through, pane, region, deferred, stop))
             })
             .await??;
             through = next;
             pane = folded;
+            region = regional;
             deferred = earliest;
             if let ControlFlow::Break((marker, ordinal)) = stop {
                 let keep_from = if let Some(from) = deferred {
@@ -1064,8 +1313,12 @@ impl FirstCounter {
                 } else {
                     marker.segment_seq.raw()
                 };
+                if let Some(r) = &region {
+                    pane.totals = r.totals()?;
+                }
                 return Ok(Some(CounterCheckpoint {
                     sequence,
+                    regional: region,
                     publication: Some(Publication::next(
                         previous.and_then(|p| p.publication.as_ref()),
                         self.configured_spatial.as_deref(),
@@ -1077,8 +1330,9 @@ impl FirstCounter {
                     ranges: ranges::build(
                         &cumulative_counts(previous, &pane.totals)?,
                         &pane.totals,
-                        previous.map_or(&[], |s| s.ranges.as_slice()),
-                    )?,
+                        previous.map_or(&[], |s| s.ranges.as_ref()),
+                    )?
+                    .into(),
                     by_service: pane.totals,
                     late_points: pane.late_points,
                     marker,

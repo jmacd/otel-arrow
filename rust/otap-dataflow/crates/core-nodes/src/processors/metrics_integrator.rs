@@ -13,10 +13,12 @@ mod factory;
 pub use factory::{METRICS_INTEGRATOR_FACTORY, METRICS_INTEGRATOR_URN};
 mod journal;
 mod processor;
+mod regional;
 pub use checkpoint::{
     CounterCheckpoint, CounterCommit, CounterPoint, CounterReadLease, CounterReader,
     CounterSnapshot, CounterSourceConfig, CounterTemporality, FirstCounter,
 };
+pub use counter_pane::CounterRule;
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
@@ -70,6 +72,10 @@ pub enum JournalError {
     /// The record shape or version is unsupported.
     #[error("invalid integrator input: {0}")]
     Invalid(&'static str),
+    /// A regional group conflicted with accepted points or exceeded the rule's
+    /// limits. No part of it was submitted to Quiver.
+    #[error("regional input refused: {0}")]
+    RejectedRegionalInput(#[source] Box<JournalError>),
     /// Missing, repeated or reordered logical input.
     #[error("expected integrator input ordinal {expected:?}, found {found}")]
     Ordinal {

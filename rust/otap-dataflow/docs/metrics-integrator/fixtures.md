@@ -278,9 +278,11 @@ intermediate reader snapshots from two real edge stores. Each edge reopens
 and rereads its first cut behind a newer seal; both point attributes must
 match the original publication. After regional recovery, a rebatched
 retry still gives 12. A new delta revision of `+2` for west's original
-interval gives 14, including on replay of the region's local cutoff.
-This tests the point contract and storage together, ahead of a registered
-regional rule or a network pipeline.
+interval gives 14 if accepted before the region's cutoff. Both cuts use
+the production five-minute counter. The fixture reopens a WAL-only tail,
+rejects a conflicting batch atomically, and distinguishes a future observed
+zero from an explicit no-value report. Retained revision evidence and
+per-writer gaps survive restart.
 
 [region]: ../../crates/core-nodes/tests/region_retry/mod.rs
 [region-wal]: ../../crates/core-nodes/tests/region_retry/wal.rs

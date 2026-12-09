@@ -4,7 +4,9 @@
 use super::super::{CounterOracle, Observation, Point, Temporality};
 use super::*;
 use otel_arrow_dfe_core_nodes::{
-    processors::metrics_integrator::{CounterTemporality, FirstCounter, InputOrdinal, LocalInput},
+    processors::metrics_integrator::{
+        CounterRule, CounterTemporality, FirstCounter, JournalError, LocalInput,
+    },
     receivers::statsd_receiver::{CounterIngress, Dialect},
 };
 use otel_arrow_dfe_pdata::{
@@ -18,16 +20,8 @@ use otel_arrow_dfe_pdata::{
     },
     testing::round_trip::{decode_metrics, encode_metrics},
 };
-use otel_arrow_dfe_quiver::{
-    BundleIndex, BundleRef, QuiverConfig, QuiverEngine, SegmentConfig, SegmentProvider,
-    segment::SegmentSeq,
-};
-use std::{
-    error::Error,
-    num::{NonZeroU16, NonZeroU64},
-    path::Path,
-    time::Duration,
-};
+use otel_arrow_dfe_quiver::{QuiverConfig, SegmentConfig};
+use std::{error::Error, num::NonZeroU16, path::Path, time::Duration};
 
 const NS: u64 = 1_000_000_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -184,16 +178,16 @@ fn report(p: &NumberDataPoint) -> Result<Report<'_>> {
     })
 }
 
-fn apply(region: &mut Region, input: LocalInput) -> Result<()> {
+fn apply(region: &mut Region, input: &LocalInput) -> Result<()> {
     let metrics = match input {
         LocalInput::Metrics(metrics) => metrics,
         LocalInput::Cutoff { boundary_unix_nano } => {
-            assert_eq!(boundary_unix_nano, END * NS);
+            assert_eq!(*boundary_unix_nano, END * NS);
             region.sealed = true;
             return Ok(());
         }
     };
-    for resource in decode_metrics(metrics.into()).resource_metrics {
+    for resource in decode_metrics(metrics.clone().into()).resource_metrics {
         for scope in resource.scope_metrics {
             assert_eq!(
                 scope.scope.as_ref().map(|s| s.name.as_str()),
@@ -220,35 +214,10 @@ fn apply(region: &mut Region, input: LocalInput) -> Result<()> {
     Ok(())
 }
 
-fn ordinal(n: u64) -> InputOrdinal {
-    InputOrdinal(NonZeroU64::new(n).expect("fixture ordinals start at one"))
-}
-
-async fn append(engine: &QuiverEngine, n: u64, input: LocalInput) -> Result<()> {
-    let _ = engine
-        .ingest_group(&[input.into_bundle(ordinal(n))?])
-        .await?;
+async fn append(region: &mut FirstCounter, oracle: &mut Region, input: LocalInput) -> Result<()> {
+    apply(oracle, &input)?;
+    let _ = region.admit(vec![input]).await?;
     Ok(())
-}
-
-async fn replay(engine: &QuiverEngine) -> Result<(Region, u64)> {
-    engine.flush().await?;
-    let store = engine.segment_store();
-    let mut region = Region::default();
-    let mut n = 0;
-    for seq in 0..engine
-        .replay_finalized_end()
-        .ok_or("expected replay bookmark")?
-        .raw()
-    {
-        let seq = SegmentSeq::new(seq);
-        for i in 0..store.bundle_count(seq)? {
-            n += 1;
-            let bundle = store.read_bundle(BundleRef::new(seq, BundleIndex::new(i)))?;
-            apply(&mut region, LocalInput::replay(bundle, ordinal(n))?)?;
-        }
-    }
-    Ok((region, n))
 }
 
 /// Scenario: The region admits two real edge observations to its WAL, loses west's ACK, and receives both a rebatched retry and a new correction after restart.
@@ -271,19 +240,6 @@ async fn recover_then_retry_ordinary_otap_points() -> Result<()> {
         b"requests:3:4|c|#service:api",
     )
     .await?;
-    let config = store(&dir.path().join("region"))?;
-    let open = || QuiverEngine::builder(config.clone());
-    let engine = open().create_replay_bookmark("region", 1).build().await?;
-    append(&engine, 1, batch(&east)).await?;
-    assert_eq!(replay(&engine).await?.0.read("api", END).value, Some(5));
-    append(&engine, 2, batch(&west)).await?;
-    drop(engine); // West was durable but received no ACK.
-    let engine = open().resume_replay_bookmark("region", 1).build().await?;
-    let (region, n) = replay(&engine).await?;
-    assert_eq!(n, 2);
-    let expected = region.read("api", END);
-    assert_eq!(expected.value, Some(12));
-    assert!(expected.gaps.contains(&("west".into(), END)));
     let mut direct = CounterOracle::new(START);
     for (writer, start, value) in [("west", START, 3 + 4), ("east", START + 2 * MINUTE, 5)] {
         direct.observe(Observation {
@@ -300,34 +256,158 @@ async fn recover_then_retry_ordinary_otap_points() -> Result<()> {
     }
     assert_eq!(
         direct.seal(END)?.read("api", Temporality::Cumulative),
-        expected.value.map(|n| Point(START, END, n))
+        Some(Point(START, END, 12))
     );
-
-    let mut retry = west.clone();
-    retry.resource_metrics.extend(east.resource_metrics);
-    append(&engine, 3, batch(&retry)).await?;
-    assert_eq!(replay(&engine).await?.0.read("api", END), expected);
-
-    append(&engine, 4, correction(&west, 1, 2)?).await?;
-    append(
-        &engine,
-        5,
-        LocalInput::Cutoff {
-            boundary_unix_nano: END * NS,
-        },
-    )
-    .await?;
-    append(&engine, 6, correction(&west, 2, 1)?).await?;
-    drop(engine);
-    let engine = open().resume_replay_bookmark("region", 1).build().await?;
-    let (region, n) = replay(&engine).await?;
-    assert_eq!((n, region.late), (6, 1));
-    assert_eq!(
-        region.read("api", END),
-        ResultAtCut {
-            value: Some(14),
-            gaps: expected.gaps
+    let rule = CounterRule::RegionalRequestsByService;
+    for corrected in [false, true] {
+        let config = store(
+            &dir.path()
+                .join(if corrected { "corrected" } else { "region" }),
+        )?;
+        let mut region = rule
+            .create(config.clone(), 1, 256 << 20, START * NS)
+            .await?;
+        let mut oracle = Region::default();
+        append(&mut region, &mut oracle, batch(&east)).await?;
+        assert_eq!(oracle.read("api", END).value, Some(5));
+        append(&mut region, &mut oracle, batch(&west)).await?;
+        drop(region); // West's raw input reached the WAL; its response was lost.
+        assert!(
+            FirstCounter::resume(config.clone(), 1, 256 << 20, START * NS)
+                .await
+                .is_err()
+        );
+        let mut region = rule
+            .resume(config.clone(), 1, 256 << 20, START * NS)
+            .await?;
+        let mut final_reader = west.clone();
+        single_point(&mut final_reader)?
+            .attributes
+            .retain(|kv| kv.key == "service");
+        assert!(matches!(
+            region.admit(vec![batch(&final_reader)]).await,
+            Err(JournalError::RejectedRegionalInput(_))
+        ));
+        assert!(matches!(
+            region.admit(vec![correction(&west, 1, i64::MAX)?]).await,
+            Err(JournalError::RejectedRegionalInput(_))
+        ));
+        assert!(matches!(
+            region
+                .admit(vec![correction(&west, 1, 99)?, correction(&west, 0, 8)?])
+                .await,
+            Err(JournalError::RejectedRegionalInput(_))
+        ));
+        let mut retry = west.clone();
+        retry.resource_metrics.extend(east.resource_metrics.clone());
+        append(&mut region, &mut oracle, batch(&retry)).await?;
+        if corrected {
+            append(&mut region, &mut oracle, correction(&west, 1, 2)?).await?;
         }
-    );
+        let expected = oracle.read("api", END);
+        assert_eq!(expected.value, Some(if corrected { 14 } else { 12 }));
+        let mut early = west.clone();
+        let p = single_point(&mut early)?;
+        p.start_time_unix_nano += (END - START) * NS;
+        p.time_unix_nano += (END - START) * NS;
+        if corrected {
+            p.flags = DataPointFlags::NoRecordedValueMask as u32;
+            p.value = Some(number_data_point::Value::AsInt(999)); // Absent, regardless of placeholder.
+        } else {
+            p.value = Some(number_data_point::Value::AsInt(0));
+        }
+        let mut too_early = early.clone();
+        let future = single_point(&mut too_early)?;
+        future.start_time_unix_nano += (END - START) * NS;
+        future.time_unix_nano += (END - START) * NS;
+        assert!(matches!(
+            region.admit(vec![batch(&too_early)]).await,
+            Err(JournalError::RejectedRegionalInput(_))
+        ));
+        let _ = region
+            .admit(vec![
+                batch(&early),
+                LocalInput::Cutoff {
+                    boundary_unix_nano: END * NS,
+                },
+            ])
+            .await?;
+        let head = region
+            .evaluate_next()
+            .await?
+            .ok_or("missing first regional cut")?;
+        assert_eq!(
+            head.regional_gaps()
+                .filter(|(_, svc, _)| *svc == "api")
+                .map(|(w, _, end)| (w.to_owned(), end / NS))
+                .collect::<BTreeSet<_>>(),
+            expected.gaps
+        );
+        let point = head
+            .point("api", CounterTemporality::Delta)
+            .ok_or("missing regional delta")?;
+        assert_eq!(
+            (point.start, point.end, Some(point.value)),
+            (START * NS, END * NS, expected.value)
+        );
+        let lease = region
+            .bind_reader(NonZeroU16::MIN)?
+            .try_pin(None)?
+            .ok_or("missing regional lease")?;
+        let mut decoded = decode_metrics(lease.snapshot(CounterTemporality::Delta)?.metrics.into());
+        let p = single_point(&mut decoded)?;
+        assert_eq!(
+            (p.start_time_unix_nano, p.time_unix_nano),
+            (START * NS, END * NS)
+        );
+        assert_eq!(p.value, expected.value.map(number_data_point::Value::AsInt));
+        drop(region);
+        let mut region = rule
+            .resume(config.clone(), 1, 256 << 20, START * NS)
+            .await?;
+        let _ = region
+            .admit(vec![batch(&west), batch(&early), correction(&west, 2, 1)?])
+            .await?;
+        let next = region
+            .on_wakeup((END + 5 * MINUTE) * NS)
+            .await?
+            .ok_or("missing second window")?;
+        assert_eq!(
+            next.late_points, 1,
+            "only the new post-cutoff revision was late"
+        );
+        assert_eq!(
+            next.point("api", CounterTemporality::Delta)
+                .map(|p| p.value),
+            (!corrected).then_some(0)
+        );
+        assert_eq!(
+            next.point("api", CounterTemporality::Cumulative)
+                .map(|p| p.value),
+            expected.value
+        );
+        assert_eq!(
+            next.regional_gaps().count(),
+            9,
+            "east missed five minutes; west explicitly reported in one"
+        );
+        drop(region);
+        let region = rule.resume(config, 1, 256 << 20, START * NS).await?;
+        assert_eq!(
+            lease
+                .regional_gaps()
+                .map(|(w, _, end)| (w.to_owned(), end / NS))
+                .collect::<BTreeSet<_>>(),
+            expected.gaps
+        );
+        assert_eq!(
+            region
+                .checkpoint()?
+                .ok_or("missing recovered window")?
+                .regional_gaps()
+                .count(),
+            9
+        );
+    }
     Ok(())
 }

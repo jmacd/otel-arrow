@@ -192,6 +192,28 @@ Each edge reads its committed snapshot and sends metric points through
 same integrator on a five-minute grid. It reconciles points by writer and
 revision before grouping by `service`. This topology is a delivery target.
 
+The [regional receiver pipeline](../../configs/otap-regional-integrator.yaml)
+accepts OTAP/gRPC on loopback port `4327` and serves sealed five-minute
+deltas on port `9465`. From the Rust workspace, provision a separate store
+on its grid and reuse that epoch on restart:
+
+```sh
+cargo build --locked --bin df_engine --no-default-features \
+  --features otap,metrics-integrator,http-pull,crypto-ring
+cargo build --locked -p otel-arrow-dfe-core-nodes --example metrics_integrator_snapshot \
+  --no-default-features --features durable-buffer
+export INTEGRATOR_STATE_DIR="$HOME/regional-counter-state"
+export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 300 * 300000000000 ))
+./target/debug/examples/metrics_integrator_snapshot provision-region \
+  "$INTEGRATOR_STATE_DIR" 43 region "$INTEGRATOR_EPOCH_NS"
+./target/debug/df_engine --config configs/otap-regional-integrator.yaml
+```
+
+Send the edge reader's delta points, not cumulative snapshots. The example
+waits for downstream admission before responding to an OTAP batch. A GET
+on `/snapshot/delta` reads the last **sealed** window; it does not publish
+an open window. Automatic forwarding from the edge remains separate.
+
 Use [region-retry](fixtures.md#region-retry) over `(300s,600s]`. East's
 `5` arrives first. West's `7` for minute one arrives late but within the
 acceptance window: the result revises from `5` to `12`. Lose the ACK and

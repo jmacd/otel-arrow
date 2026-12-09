@@ -17,9 +17,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
 };
 
 use super::super::counter_pane::{GROUP_KEY, METRIC};
-use super::{
-    CounterCheckpoint, CounterTemporality, FirstCounter, History, JournalError, Publication,
-};
+use super::{CounterCheckpoint, CounterTemporality, FirstCounter, JournalError, Publication};
 
 /// As-of token for the embedded counter at a particular instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +38,7 @@ impl CounterCommit {
     }
 }
 
-/// Owned public projection of one sealed minute, ready for a pipeline codec.
+/// Owned public projection of one sealed window, ready for a pipeline codec.
 #[derive(Debug)]
 pub struct CounterSnapshot {
     /// Identifies the selected commit even when the projection has no points.
@@ -63,46 +61,45 @@ impl FirstCounter {
         at: Option<CounterCommit>,
         temporality: CounterTemporality,
     ) -> Result<Option<CounterSnapshot>, JournalError> {
-        select(self.readable_history()?, self.incarnation, at)?
-            .map(|s| {
-                CounterSnapshot::project(
-                    CounterCommit::of(self.incarnation, s),
-                    s,
-                    temporality,
-                    None,
-                )
-            })
-            .transpose()
+        select(self.readable_history()?, self.incarnation, at, |s| {
+            s.sequence
+        })?
+        .map(|s| {
+            CounterSnapshot::project(CounterCommit::of(self.incarnation, s), s, temporality, None)
+        })
+        .transpose()
     }
 }
 
-pub(super) fn select_at(
-    history: &History,
+pub(super) fn select_at<T>(
+    history: &[Arc<T>],
     sequence: NonZeroU64,
-) -> Result<Option<&Arc<CounterCheckpoint>>, JournalError> {
+    seq: impl Fn(&T) -> u64,
+) -> Result<Option<&Arc<T>>, JournalError> {
     let requested = sequence.get();
     if let Some(first) = history.first()
-        && requested < first.sequence
+        && requested < seq(first)
     {
         return Err(JournalError::HistoryExpired {
             requested,
-            earliest: first.sequence,
+            earliest: seq(first),
         });
     }
-    Ok(history.iter().find(|s| s.sequence == requested))
+    Ok(history.iter().find(|s| seq(s) == requested))
 }
 
-pub(super) fn select(
-    history: &History,
+pub(super) fn select<T>(
+    history: &[Arc<T>],
     incarnation: u128,
     at: Option<CounterCommit>,
-) -> Result<Option<&Arc<CounterCheckpoint>>, JournalError> {
+    seq: impl Fn(&T) -> u64,
+) -> Result<Option<&Arc<T>>, JournalError> {
     match at {
         Some(id) if id.incarnation != incarnation => Err(JournalError::SnapshotIncarnation {
             requested: id.incarnation,
             current: incarnation,
         }),
-        Some(id) => select_at(history, id.sequence),
+        Some(id) => select_at(history, id.sequence, seq),
         None => Ok(history.last()),
     }
 }
@@ -128,69 +125,82 @@ impl CounterCheckpoint {
         temporality: CounterTemporality,
         publication: Option<&Publication>,
     ) -> Result<Metrics, JournalError> {
-        let start = self.start(temporality);
-        let mut counts = self.values(temporality).peekable();
-        let mut metrics = Metrics::default();
-        if counts.peek().is_none() {
-            return Ok(metrics);
-        }
-
-        let mut root = MetricsRecordBatchBuilder::new();
-        root.resource.append_id(Some(0));
-        root.scope.append_id(Some(0));
-        root.scope.append_name(Some(b"metrics_integrator"));
-        root.append_id(0);
-        root.append_name(METRIC.as_bytes());
-        root.append_unit(b"1");
-        root.append_metric_type(MetricType::Sum as u8);
-        let aggregation = match temporality {
-            CounterTemporality::Delta => AggregationTemporality::Delta,
-            CounterTemporality::Cumulative => AggregationTemporality::Cumulative,
-        };
-        root.append_aggregation_temporality(Some(aggregation as i32));
-        root.append_is_monotonic(Some(true));
-
-        let mut points = NumberDataPointsRecordBatchBuilder::new();
-        let mut attrs = StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&[
-            GROUP_KEY,
-            "__spatial",
-            "__temporal",
-        ]);
-        let [service_key, spatial_key, temporal_key] = KnownKey::slots();
-        for (index, (service, value)) in counts.enumerate() {
-            let id = u32::try_from(index).expect("fixed counter limits the number of services");
-            points.append_id(id);
-            points.append_parent_id(0);
-            points.append_start_time_unix_nano(Some(start as i64));
-            points.append_time_unix_nano(self.boundary as i64);
-            points.append_int_value(Some(value));
-            points.append_double_value(None);
-            points.append_flags(0);
-            attrs.append_parent_id(&id);
-            attrs.append_known_key(service_key);
-            attrs.any_values_builder.append_str(service.as_bytes());
-            if let Some(p) = publication {
-                attrs.append_parent_id(&id);
-                attrs.append_known_key(spatial_key);
-                attrs.any_values_builder.append_str(p.spatial.as_bytes());
-                attrs.append_parent_id(&id);
-                attrs.append_known_key(temporal_key);
-                attrs.any_values_builder.append_int(p.temporal);
-            }
-        }
-        for (kind, table) in [
-            (ArrowPayloadType::UnivariateMetrics, root.finish()),
-            (ArrowPayloadType::NumberDataPoints, points.finish()),
-            (ArrowPayloadType::NumberDpAttrs, attrs.finish()),
-        ] {
-            let table =
-                table.map_err(
-                    |source| otel_arrow_dfe_pdata::error::Error::WriteRecordBatch { source },
-                )?;
-            metrics.set(kind, table)?;
-        }
-        Ok(metrics)
+        project_metrics(
+            temporality,
+            self.start(temporality),
+            self.boundary,
+            self.values(temporality),
+            publication,
+        )
     }
+}
+
+pub(super) fn project_metrics<'a>(
+    temporality: CounterTemporality,
+    start: u64,
+    boundary: u64,
+    counts: impl Iterator<Item = (&'a str, i64)>,
+    publication: Option<&Publication>,
+) -> Result<Metrics, JournalError> {
+    let mut counts = counts.peekable();
+    let mut metrics = Metrics::default();
+    if counts.peek().is_none() {
+        return Ok(metrics);
+    }
+
+    let mut root = MetricsRecordBatchBuilder::new();
+    root.resource.append_id(Some(0));
+    root.scope.append_id(Some(0));
+    root.scope.append_name(Some(b"metrics_integrator"));
+    root.append_id(0);
+    root.append_name(METRIC.as_bytes());
+    root.append_unit(b"1");
+    root.append_metric_type(MetricType::Sum as u8);
+    let aggregation = match temporality {
+        CounterTemporality::Delta => AggregationTemporality::Delta,
+        CounterTemporality::Cumulative => AggregationTemporality::Cumulative,
+    };
+    root.append_aggregation_temporality(Some(aggregation as i32));
+    root.append_is_monotonic(Some(true));
+
+    let mut points = NumberDataPointsRecordBatchBuilder::new();
+    let mut attrs = StrKeysAttributesRecordBatchBuilder::<u32, _>::new_with_known_keys(&[
+        GROUP_KEY,
+        "__spatial",
+        "__temporal",
+    ]);
+    let [service_key, spatial_key, temporal_key] = KnownKey::slots();
+    for (index, (service, value)) in counts.enumerate() {
+        let id = u32::try_from(index).expect("fixed counter limits the number of services");
+        points.append_id(id);
+        points.append_parent_id(0);
+        points.append_start_time_unix_nano(Some(start as i64));
+        points.append_time_unix_nano(boundary as i64);
+        points.append_int_value(Some(value));
+        points.append_double_value(None);
+        points.append_flags(0);
+        attrs.append_parent_id(&id);
+        attrs.append_known_key(service_key);
+        attrs.any_values_builder.append_str(service.as_bytes());
+        if let Some(p) = publication {
+            attrs.append_parent_id(&id);
+            attrs.append_known_key(spatial_key);
+            attrs.any_values_builder.append_str(p.spatial.as_bytes());
+            attrs.append_parent_id(&id);
+            attrs.append_known_key(temporal_key);
+            attrs.any_values_builder.append_int(p.temporal);
+        }
+    }
+    for (kind, table) in [
+        (ArrowPayloadType::UnivariateMetrics, root.finish()),
+        (ArrowPayloadType::NumberDataPoints, points.finish()),
+        (ArrowPayloadType::NumberDpAttrs, attrs.finish()),
+    ] {
+        let table = table
+            .map_err(|source| otel_arrow_dfe_pdata::error::Error::WriteRecordBatch { source })?;
+        metrics.set(kind, table)?;
+    }
+    Ok(metrics)
 }
 
 #[cfg(test)]
@@ -222,9 +232,11 @@ mod tests {
                 &deltas,
                 &[],
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             by_service: deltas,
             publication: None,
+            regional: None,
             late_points: 3,
             marker: BundleRef::new(SegmentSeq::new(0), BundleIndex::new(1)),
             replay_from: None,

@@ -159,6 +159,11 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                     .notify_nack(NackMsg::new(e.to_string(), delivery.into_pdata()))
                     .await
             }
+            Err(e @ JournalError::RejectedRegionalInput(_)) => {
+                handler
+                    .notify_nack(NackMsg::new_permanent(e.to_string(), delivery.into_pdata()))
+                    .await
+            }
             // In particular, do not claim rejection (or success) after an
             // ambiguous acceptance update. Stop the writer for recovery.
             Err(e) => Err(fatal(handler, e)),
