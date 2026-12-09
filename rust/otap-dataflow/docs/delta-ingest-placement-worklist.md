@@ -16,18 +16,23 @@ peer reports  -> embedded Assigner -> versioned map -> both routers
 
 ## Contracts and dependencies
 
-| Work | Deliverable | Depends on |
+Each linked chapter specifies its component's inputs, outputs, failure
+behavior and acceptance criteria. The checkboxes below track implementation;
+the presence of a design does not mean that component is available.
+
+| Work | Component design and required outcome | Depends on |
 | --- | --- | --- |
-| A1-A2 | Reference inputs, input name shards and output window destinations | Integrator contract |
+| A1-A2 | [Ingress affinity]: intact metric families reach the right journal before ACK | Integrator contract |
 | B1-B3 | Optional Delta mode in the [Parquet publication plan] | A fixtures; no cluster |
-| C1-C2 | Remote receipt, ambiguous commit recovery, reader | B publication boundary |
-| D1-D2 | One-hop routing and peer-operated Assigner | A destinations; C receipts |
-| E1-E2 | Window-aligned moves, failover and restart | C and D |
-| F1-F2 | Operator inspection and adoption criteria | Measurements from B-E |
-| G1 | Single-ingestor CPU sharding before journal admission | A fixtures, integrator and [RFC 0006] topic transfer/dispatch |
-| G2 | Add independently routed Parquet publication | G1, C receipts and D output routing |
-| G3 | Route input across ingestor peers | G1 and recoverable input ownership |
-| H1-H2 | Pinned single- and multi-shard reads; one recording-rule fixture | B-C publication, shard history and integrator seal metadata |
+| C1-C2 | [Receipts and replay]: retain output until every required fragment has committed | B publication boundary |
+| D1 | [Routing and handoff]: local or one-hop delivery to a logical destination | A destinations; C receipts; a static map suffices |
+| D2 | [Peer Assigner]: one winning placement revision from peer proposals | Membership reports and a proven conditional storage operation |
+| E1-E2 | [Routing and handoff]: window-aligned moves, failover and restart | C and D |
+| F1-F2 | [Operations]: explain delays locally and compare placement with always-local export | Measurements from B-E |
+| G1 | [Multi-core pipeline]: CPU sharding before journal admission | A fixtures, integrator and [RFC 0006] topic transfer/dispatch |
+| G2 | [Multi-core pipeline]: attach independently routed Parquet publication | G1, C receipts and D output routing |
+| G3 | [Multi-core pipeline]: route input across ingestor peers | G1 and recoverable input ownership |
+| H1-H2 | [Snapshot queries]: pinned single- and multi-shard reads; one recording-rule fixture | B-C publication, shard history and integrator seal metadata |
 
 ### A. Specify the metric and its destination
 
@@ -217,7 +222,14 @@ Live input-state migration and an ordered feed of every integrator commit
 (including empty ones) are outside the first CPU-sharding example.
 
 [placement RFC]: ../rfcs/0000-delta-ingest-placement.md
+[Ingress affinity]: delta-ingest-placement/ingress-affinity.md
 [Parquet publication plan]: delta-ingest-placement/parquet-publication.md
+[Receipts and replay]: delta-ingest-placement/receipts-and-replay.md
+[Peer Assigner]: delta-ingest-placement/peer-assigner.md
+[Routing and handoff]: delta-ingest-placement/routing-and-handoff.md
+[Operations]: delta-ingest-placement/operations.md
+[Multi-core pipeline]: delta-ingest-placement/multi-core-pipeline.md
+[Snapshot queries]: delta-ingest-placement/snapshot-queries.md
 [metrics integrators]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
 [RFC 0006]: https://github.com/open-telemetry/otel-arrow/pull/4421
 [topic examples]: ../configs/engine-conf/topic_multitenant_isolation.yaml

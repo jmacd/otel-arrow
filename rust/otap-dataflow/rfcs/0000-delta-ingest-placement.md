@@ -19,8 +19,9 @@ ingestor peer and then a core within it.
 Output placement is independent: route already evaluated OTAP points to a
 preferred Parquet publisher and use Delta to make complete output visible.
 Peers in one StatefulSet operate the Assigner themselves. The
-[implementation worklist] and [Parquet publication plan] describe proposed
-work, not shipped capabilities.
+[implementation worklist] links the [component designs], including the
+[Parquet publication plan]. These are proposed contracts, not shipped
+capabilities.
 
 ## Motivation
 
@@ -298,6 +299,7 @@ offsets, exclusive ordered publishers, and serving queries over uncommitted
 local data would each add a different correctness contract.
 
 [implementation worklist]: ../docs/delta-ingest-placement-worklist.md
+[component designs]: ../docs/delta-ingest-placement-worklist.md#contracts-and-dependencies
 [Parquet publication plan]: ../docs/delta-ingest-placement/parquet-publication.md
 [metrics integrator]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
 [query-rule design]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-query-defined-metric-rules.md

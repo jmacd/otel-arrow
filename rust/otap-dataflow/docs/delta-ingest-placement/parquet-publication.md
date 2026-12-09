@@ -1,12 +1,35 @@
 # Proposed Delta publication mode for the Parquet exporter
 
-[Placement RFC] | [Worklist], B1-B3, C1-C2 and H1-H2
+[Placement RFC] | [Worklist] B1-B3 | [Receipts and replay] | [Snapshot queries]
 
 **First deliverable:** one integrator output fixture, one exporter, one
 independent reader. Keep plain `exporter:parquet` as the default. Bind the
 optional `parquet_committer` capability to a Delta provider, reusing the
 existing storage configuration. Only the provider needs the Kernel dependency.
 The fixture runs without Dicer, a live integrator, or a cloud account.
+
+## Capability contract
+
+The exporter builds its local file writer after resolving an optional
+[engine capability]. An absent binding means exactly today's plain exporter;
+a named binding that cannot be constructed is a startup error. The provider
+defines how to publish, not which peer should publish. It receives no raw
+points. Its local coordinator may serialize commit attempts for several
+per-core exporters; unrelated tables need not share one global writer.
+
+| Operation | Required inputs | Result and checks |
+| --- | --- | --- |
+| `prepare(destination, schema)` | Authorized namespace, stable logical destination, required payload schemas and typed partition values | A plan tied to specific tables, protocol features, physical schemas and partition specification. Reject incompatible schemas before opening files. |
+| `publish(publication, closed_files)` | Durable publication ID, source cut and covered fragments, optional seal, prepared plan references and immutable file descriptors | Confirm the manifest commit and return its receipt. Repeating the same intent returns the original receipt; the same ID with conflicting contents fails. |
+
+Use the configured storage scope and credentials for both operations. Resolve
+file paths relative to their prepared table roots. Refuse a file outside its
+root, a changed table identity, or a partition value inconsistent with its
+plan. Partition columns are a property of the provisioned Delta table, not a
+side effect of the input router's `part.metric_name` header. For example, a
+table partitioned by `window_day` gets the value from the output window even
+when another pod publishes a late correction. A physical metric-name bucket
+is a layout choice; it never replaces the exact name predicate in a query.
 
 ## Boundary with placement
 
@@ -67,6 +90,25 @@ alone does not identify arbitrary out-of-order batches. This is bookkeeping
 for an ambiguous storage commit. The integrator's `__spatial`, `__temporal`,
 point interval and descriptor survive unchanged for revision-aware readers.
 
+## Completion, capacity and seals
+
+Keep records on their existing per-core path. Give the coordinator a bounded
+queue of metadata and return completion to the originating exporter. A group
+can close on size or age; both idle low-volume data and shutdown need a
+deadline. Set limits on uncommitted bytes, open files, outstanding groups and
+waiting callers. When a limit is reached, block or refuse new work before
+allocating more. A shutdown deadline leaves unresolved intents recoverable.
+
+Suppose a snapshot includes a metric row, its number points and point
+attributes. If the attributes commit at table version 8 and the points at
+version 19, neither version is an OTAP receipt. The manifest must name the
+exact additions (including the metric row) from the respective tables. If a
+second exporter published unrelated points at version 18, those points are
+not part of this group. A seal with no points makes a different assertion:
+record the expected source, window and covered cut without inventing a zero
+or waiting to fill a file. Confirm it only when every publication it covers
+is visible in this or an earlier manifest version.
+
 ## Failure decisions
 
 | Observation | Action |
@@ -87,13 +129,29 @@ retryable failure. Record the supported backend and table features from a
 working round trip; do not infer row uniqueness, atomic multi-table commits
 or compare-and-swap on a placement map from a successful blind append.
 
-The acceptance case is a reader that reconstructs resource, scope, metric,
-point attributes and revisions across a crash between payload and manifest
-commits. A directory listing or a count of successfully closed files cannot
-establish that property.
+## Acceptance criteria
+
+- **Compatibility:** Without a binding, keep existing file layout, completion
+  semantics and builds without Kernel. With a binding, unsupported protocols,
+  credentials or types must fail explicitly.
+- **Atomic visibility:** Interleave two publishers and interrupt one between
+  payload and manifest commits. An independent reader reconstructs each
+  visible group's resource, scope, metric, point attributes and revisions,
+  with no rows borrowed across groups or `_part_id` rollover.
+- **Recovery and fidelity:** Lose the manifest commit reply and restart.
+  Recover the original receipt. Repeat with an empty seal and two timestamps
+  a nanosecond apart. Neither an uncommitted seal nor precision loss can be
+  explained away as an empty result.
+- **Backend qualification:** Prove conditional log creation with two writers
+  on each supported cloud backend. Qualify transaction outcome and retention
+  behavior there as well as on the initial local store. A directory listing
+  or a count of closed files is not evidence of publication.
 
 [Placement RFC]: ../../rfcs/0000-delta-ingest-placement.md
 [Worklist]: ../delta-ingest-placement-worklist.md
+[Receipts and replay]: receipts-and-replay.md
+[Snapshot queries]: snapshot-queries.md
+[engine capability]: ../extension-requirements.md#capability-binding
 [schema normalization]: ../../crates/core-nodes/src/exporters/parquet_exporter/schema.rs
 [ID generator]: ../../crates/core-nodes/src/exporters/parquet_exporter/idgen.rs
 [writer manager]: ../../crates/core-nodes/src/exporters/parquet_exporter/writer.rs
