@@ -1,0 +1,25 @@
+version: otel_dataflow/v1
+engine: {}
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          counters:
+            type: receiver:statsd
+            config:
+              listening_addr: "127.0.0.1:8125"
+              dialect: dogstatsd-v1.1
+          forward:
+            type: exporter:statsd
+            config:
+              endpoint: "127.0.0.1:8126"
+              dialect: dogstatsd-v1.1
+        connections:
+          - from: counters
+            to: forward

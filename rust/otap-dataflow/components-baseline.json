@@ -111,6 +111,16 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:exporter:statsd",
+    "category": "Exporter",
+    "description": "Sends delta counters as UDP StatsD or DogStatsD datagrams",
+    "attributes": {
+      "auth": "NONE",
+      "feature_flag": "statsd",
+      "protocol": "UDP"
+    }
+  },
+  {
     "id": "urn:otel:exporter:topic",
     "category": "Exporter",
     "description": null,
@@ -243,7 +253,7 @@
   {
     "id": "urn:otel:processor:metrics_integrator",
     "category": "Processor",
-    "description": "Records fixed minute counters in private engine state",
+    "description": "Records edge or regional service counters in private engine state",
     "attributes": {
       "feature_flag": "metrics-integrator",
       "filesystem_access": "READ_WRITE"

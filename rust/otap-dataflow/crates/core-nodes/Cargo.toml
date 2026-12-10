@@ -116,19 +116,20 @@ core-exporters = [
     "otap",
     "otlp",
     "parquet",
+    "statsd",
     "topic",
 ]
 
 # Integrations with both sources and destinations.
 otap = []
 otlp = []
+statsd = ["otel-arrow-dfe-pdata-codec/statsd"]
 topic = []
 
 # Receivers.
 host-metrics = []
 journald = []
 prometheus = ["dep:prometheus-expfmt"]
-statsd = ["otel-arrow-dfe-pdata-codec/statsd"]
 syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef"]
 
 # Processors.

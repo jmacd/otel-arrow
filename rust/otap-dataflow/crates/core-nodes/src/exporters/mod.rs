@@ -33,3 +33,7 @@ pub mod otlp_grpc_exporter;
 /// OTLP HTTP exporter.
 #[cfg(feature = "otlp")]
 pub mod otlp_http_exporter;
+
+/// UDP exporter for StatsD and DogStatsD counters.
+#[cfg(feature = "statsd")]
+pub mod statsd_exporter;

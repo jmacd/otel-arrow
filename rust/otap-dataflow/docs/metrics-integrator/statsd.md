@@ -171,9 +171,19 @@ A nonempty batch produces one datagram with up to 64 lines of at most
 series' combined count would overflow, encoding fails without returning
 a prefix. Encoding opens no socket.
 
-## Next: UDP exporter and additional types
+## UDP counter exporter
 
-The planned `exporter:statsd` selects the wire dialect per destination.
+[`exporter:statsd`][exporter] uses the selected counter codec and a
+connected UDP socket. The [relay example][relay] accepts DogStatsD on
+port 8125 and sends closed cells to 8126. The exporter checks every line
+before sending, then packs whole lines into datagrams of at most
+`max_datagram_bytes` (default 1200). Its ACK confirms all local sends;
+the destination assigns fresh receipt times. After a failure partway
+through a batch, a permanent NACK prevents automatic replay of the
+already-sent prefix.
+
+## Additional types
+
 Add absolute gauge encoding as `|g` alongside a compatible receiver.
 For a negative absolute level in plain StatsD, send
 `0|g` then the signed `-N|g` for the same name, in order in the same datagram;
@@ -182,15 +192,12 @@ absolute level. Cumulative Sums and already aggregated histograms are
 unrepresentable. Reject incompatible names, units, attributes (including
 tags on plain StatsD) and kinds rather than silently dropping meaning.
 
-Reuse the UDP send pattern from the [syslog exporter proposal][syslog].
-Packetize whole lines, bound datagram and queue sizes, and report oversize
-lines and send errors. Send no local ingress metadata. A UDP send proves only
-local transmission. Round-trip a representable metric **over the wire** into
-a receiver of the same dialect: compare increments, absolute levels and, for
-DogStatsD, representable tags. The new receiver observes a new peer and
-arrival time. Do not compare datagram bytes or rely on payload passthrough.
+Extend the counter round-trip fixture with absolute levels and relative
+input updates when the gauge mapping ships. Keep dependent lines in a
+single packet so the receiving gauge observes the intended assignments.
 
 [buffer]: ../../crates/core-nodes/src/processors/durable_buffer_processor/
 [dog]: https://docs.datadoghq.com/extend/dogstatsd/datagram_shell/#dogstatsd-protocol-v11
 [packed]: https://github.com/open-telemetry/opentelemetry-collector-contrib/pull/53348
-[syslog]: https://github.com/open-telemetry/otel-arrow/pull/4655
+[exporter]: ../../crates/core-nodes/src/exporters/statsd_exporter/README.md
+[relay]: ../../configs/statsd-relay.yaml
