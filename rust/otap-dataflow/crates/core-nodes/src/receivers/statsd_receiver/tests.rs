@@ -11,6 +11,83 @@ use std::net::Ipv4Addr;
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+/// Scenario: A StatsD cell is encoded, sent over loopback UDP and admitted by a fresh receiver of the same dialect at a later boundary.
+/// Guarantees: Plain and tagged, sampled DogStatsD counts (including zero) survive, while the remote peer and cell time come from the new receipt.
+#[cfg(feature = "statsd")]
+#[tokio::test]
+async fn encoder_round_trips_counter_meaning_over_udp() {
+    use otel_arrow_dfe_pdata_codec::{
+        CodecService, EncodingPlan,
+        builtins::{DOGSTATSD_V11_ENCODING, STATSD_ENCODING},
+    };
+    use tokio::net::UdpSocket;
+    let codecs = CodecService::new().unwrap();
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let old_peer = IpAddr::from([192, 0, 2, 7]);
+    for (dialect, encoding, input, expected) in [
+        (
+            Dialect::Statsd,
+            STATSD_ENCODING,
+            &b"requests:9007199254740993|c"[..],
+            BTreeMap::from([((PEER.to_string(), vec![]), 9_007_199_254_740_993)]),
+        ),
+        (
+            Dialect::DogStatsdV11,
+            DOGSTATSD_V11_ENCODING,
+            &b"requests:3:4|c|@0.5|#service:api\nrequests:0|c|#service:idle"[..],
+            BTreeMap::from([
+                (
+                    (PEER.to_string(), vec![("service".into(), "api".into())]),
+                    14,
+                ),
+                (
+                    (PEER.to_string(), vec![("service".into(), "idle".into())]),
+                    0,
+                ),
+            ]),
+        ),
+    ] {
+        let mut old = CounterIngress::new(dialect);
+        assert_eq!(
+            old.observe(old_peer, CELL_NS, input).unwrap().accepted,
+            expected.len()
+        );
+        let mut batch = old.flush_next(CELL_NS).unwrap().unwrap().into();
+        let plan = EncodingPlan::resolve(codecs.registry(), &encoding, Default::default()).unwrap();
+        let wire = codecs.encode_bytes(&mut batch, &plan).unwrap();
+        assert_eq!(
+            sender
+                .send_to(&wire, listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+            wire.len()
+        );
+        let mut buf = [0; MAX_DATAGRAM_BYTES + 1];
+        let (n, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            listener.recv_from(&mut buf),
+        )
+        .await
+        .expect("counter datagram on loopback")
+        .unwrap();
+        assert_eq!(peer, sender.local_addr().unwrap());
+        let mut fresh = CounterIngress::new(dialect);
+        let end = 3 * CELL_NS;
+        assert_eq!(
+            fresh.observe(peer.ip(), end, &buf[..n]).unwrap(),
+            LineCounts {
+                accepted: expected.len(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            counts_at(fresh.flush_next(end).unwrap().unwrap(), end),
+            expected
+        );
+    }
+}
+
 fn text(attr: &KeyValue) -> &str {
     let Some(any_value::Value::StringValue(value)) =
         attr.value.as_ref().and_then(|v| v.value.as_ref())

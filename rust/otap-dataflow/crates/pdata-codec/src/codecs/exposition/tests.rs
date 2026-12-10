@@ -11,6 +11,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
         number_data_point,
     },
 };
+use otel_arrow_dfe_pdata::schema::consts::ID;
 use otel_arrow_dfe_pdata::testing::round_trip::encode_metrics;
 use prometheus_expfmt::{
     arrow::{ArrowDecoder, DecodeOptions},

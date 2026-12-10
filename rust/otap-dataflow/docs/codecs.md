@@ -24,6 +24,8 @@ is the common processing representation, not a registered byte encoding.
 | `otlp-bytes` | Logs, metrics, traces | Yes | Yes | Encoded bytes |
 | `prometheus-text-0.0.4` | Scalar metric snapshots | No | Yes | No |
 | `openmetrics-text-1.0.0` | Scalar metric snapshots | No | Yes | No |
+| `statsd` | Integer delta counters | No | Yes | No |
+| `dogstatsd-v1.1` | Integer delta counters with string point tags | No | Yes | No |
 | `syslog-batch` | Logs | Yes | Yes | Framed message items |
 
 The `http-pull` feature links both text encoders through the codec crate's
@@ -34,6 +36,12 @@ tables are refused. See the [snapshot route contract][exposition] for wire
 names, timestamps and limits.
 
 [exposition]: metrics-integrator/http-pull.md#two-routes-for-the-same-metrics
+
+The `statsd` feature links `otel.statsd` and `otel.dogstatsd_v11`. Each
+encodes a batch of dimensionless monotonic delta sums as one complete
+datagram, or returns an error if any point or size is unrepresentable.
+See the [counter wire profile](metrics-integrator/statsd.md#counter-output-codecs)
+for tag syntax, limits and how receipt times change on a round trip.
 
 The syslog/CEF receiver creates independently decodable framed batches. This
 internal representation is not raw syslog TCP/UDP framing. A syslog batch can

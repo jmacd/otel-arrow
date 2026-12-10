@@ -91,8 +91,9 @@ the same deliverables; a chapter may cover several related items.
 - [ ] **Ship F1 (E1 ingress, E2).** Parse UDP StatsD into Arrow at receipt;
   start with counters. Scrape 7 twice and again after restart. Run the same
   fixture with a fixed rule and then an OPL aggregate as the first query
-  milestone. After F1 add the UDP exporter and encode-only dialect codecs;
-  check a semantic round trip with a fresh receiver.
+  milestone. The [counter output codecs](metrics-integrator/statsd.md#counter-output-codecs)
+  have a loopback fixture for both dialects: a fresh receiver sees the same
+  increments and tags at its own receipt time. The UDP exporter is next.
 - [ ] **Ship F2 (E4).** Feed edge OTAP points to the same integrator on a
   coarser grid. Compare direct and staged results at the same input cut,
   including a lost ACK, a late revision and a gap versus an explicit series end.

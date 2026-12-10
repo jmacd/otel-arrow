@@ -36,6 +36,7 @@ otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
 
 [features]
 prometheus-text = []
+statsd = []
 syslog-cef = ["dep:chrono", "dep:chrono-tz", "dep:iana-time-zone"]
 bench = ["syslog-cef"]
 testing = []

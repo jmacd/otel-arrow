@@ -71,6 +71,8 @@ pub mod builtins {
     pub use crate::codecs::otlp::{
         OTLP_ENCODING, OtlpBestEffortDecoder, OtlpEncoder, resolve_otlp,
     };
+    #[cfg(feature = "statsd")]
+    pub use crate::codecs::statsd::{DOGSTATSD_V11_ENCODING, STATSD_ENCODING};
     #[cfg(feature = "syslog-cef")]
     pub use crate::codecs::syslog;
 }

@@ -128,7 +128,7 @@ topic = []
 host-metrics = []
 journald = []
 prometheus = ["dep:prometheus-expfmt"]
-statsd = []
+statsd = ["otel-arrow-dfe-pdata-codec/statsd"]
 syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef"]
 
 # Processors.

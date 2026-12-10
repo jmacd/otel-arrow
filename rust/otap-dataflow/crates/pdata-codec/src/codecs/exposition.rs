@@ -4,20 +4,15 @@
 //! Encode one bounded, already grouped scalar snapshot. No reader state or
 //! accumulation belongs in a text encoder.
 
+use super::scalar_text::{Body, Error::Invalid, Result, decode_ids, take_row};
 use crate::{
-    CodecError, CodecMetadata, CodecOperation, CodecRegistration, EncodeOutput, EncodePolicy,
-    PdataEncoder, PdataEncoding,
+    CodecError, CodecMetadata, CodecRegistration, EncodeOutput, EncodePolicy, PdataEncoder,
+    PdataEncoding,
 };
 use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::{
-    OtapArrowRecords,
-    arrow::{
-        array::PrimitiveArray,
-        datatypes::{ArrowPrimitiveType, UInt16Type, UInt32Type},
-    },
-    proto::opentelemetry::arrow::v1::ArrowPayloadType,
-    schema::consts::ID,
+    OtapArrowRecords, proto::opentelemetry::arrow::v1::ArrowPayloadType,
     views::otap::OtapMetricsView,
 };
 use otel_arrow_dfe_pdata_views::views::{
@@ -77,20 +72,6 @@ crate::register_pdata_codec!(
         .with_encoder(|p| Ok(Box::new(Encoder::new(Format::OpenMetrics, p))))
 );
 
-#[derive(Debug, thiserror::Error)]
-enum Error {
-    #[error("{0}")]
-    Invalid(&'static str),
-    #[error(transparent)]
-    Pdata(#[from] otel_arrow_dfe_pdata::error::Error),
-    #[error(transparent)]
-    Utf8(#[from] std::str::Utf8Error),
-    #[error(transparent)]
-    Full(#[from] fmt::Error),
-}
-use Error::Invalid;
-type Result<T> = std::result::Result<T, Error>;
-
 struct Encoder {
     format: Format,
     limit: usize,
@@ -107,24 +88,9 @@ impl Encoder {
     }
 
     fn body(&self, records: &mut OtapArrowRecords) -> std::result::Result<Bytes, CodecError> {
-        let mut out = Body {
-            text: String::new(),
-            limit: self.limit,
-            attempted: 0,
-        };
-        match render(self.format, records, &mut out) {
-            Ok(()) => Ok(Bytes::from(out.text)),
-            Err(Error::Full(_)) => Err(CodecError::EncodedSizeLimitExceeded {
-                encoding: self.format.encoding(),
-                limit: self.limit,
-                actual: out.attempted,
-            }),
-            Err(e) => Err(CodecError::operation(
-                &self.format.encoding(),
-                CodecOperation::Encode,
-                e,
-            )),
-        }
+        Body::encode(self.format.encoding(), self.limit, |out| {
+            render(self.format, records, out)
+        })
     }
 }
 
@@ -137,22 +103,6 @@ impl PdataEncoder for Encoder {
         records: &mut OtapArrowRecords,
     ) -> std::result::Result<EncodeOutput<'a>, CodecError> {
         self.body(records).map(EncodeOutput::bytes)
-    }
-}
-
-struct Body {
-    text: String,
-    limit: usize,
-    attempted: usize,
-}
-impl Write for Body {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.attempted = self.text.len().saturating_add(s.len());
-        if self.attempted > self.limit {
-            return Err(fmt::Error);
-        }
-        self.text.push_str(s);
-        Ok(())
     }
 }
 
@@ -193,36 +143,6 @@ fn identifier(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn take_row(left: &mut usize) -> Result<()> {
-    *left = left
-        .checked_sub(1)
-        .ok_or(Invalid("repeated OTAP row reference"))?;
-    Ok(())
-}
-
-// A repeated parent can visit one child twice and mask an orphan in the row count.
-fn check_parent_ids<T>(records: &OtapArrowRecords, kind: ArrowPayloadType) -> Result<()>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Ord,
-{
-    let Some(column) = records.get(kind).and_then(|batch| batch.column_by_name(ID)) else {
-        return Ok(()); // A point without an ID has no child rows.
-    };
-    let ids = column
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .ok_or(Invalid("invalid parent ID column"))?;
-    if !ids.iter().flatten().is_sorted_by(|a, b| a < b) {
-        let mut keys: Vec<_> = ids.iter().flatten().collect();
-        keys.sort_unstable();
-        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Invalid("repeated snapshot parent ID"));
-        }
-    }
-    Ok(())
-}
-
 fn render(format: Format, records: &mut OtapArrowRecords, out: &mut Body) -> Result<()> {
     if !matches!(records, OtapArrowRecords::Metrics(_)) {
         return Err(Invalid("expected metrics"));
@@ -247,13 +167,7 @@ fn render(format: Format, records: &mut OtapArrowRecords, out: &mut Body) -> Res
     if metrics.saturating_add(points).saturating_add(attrs) > MAX_ROWS {
         return Err(Invalid("snapshot exceeds view row limit"));
     }
-    records.decode_transport_optimized_ids()?;
-    if metrics > 1 && points != 0 {
-        check_parent_ids::<UInt16Type>(records, ArrowPayloadType::UnivariateMetrics)?;
-    }
-    if points > 1 && attrs != 0 {
-        check_parent_ids::<UInt32Type>(records, ArrowPayloadType::NumberDataPoints)?;
-    }
+    decode_ids(records, metrics, points, attrs)?;
     let view = OtapMetricsView::try_from(&*records)?;
     let mut resources = view.resources();
     let mut names = HashSet::new();

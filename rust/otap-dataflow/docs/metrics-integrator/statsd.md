@@ -144,12 +144,38 @@ to the next cell or claim the in-memory level is recoverable. Exercise the
 parser and boundaries using **literal datagrams** and a controlled ingress
 clock; the first example does not need a StatsD exporter.
 
-## After the local example: StatsD output
+## Counter output codecs
 
-Only **after F1**, add `exporter:statsd` and the metrics-only **encode-only**
-`statsd` and `dogstatsd-v1.1` [codec bindings](../codecs.md). Select the wire
-dialect per destination. Encode a representable delta Sum as `|c` and an
-absolute gauge as `|g`. For a negative absolute level in plain StatsD, send
+With the `statsd` feature, choose `statsd` or `dogstatsd-v1.1` as the
+encoding for a metrics output plan. Both [encoders](../codecs.md) emit
+one `name:value|c` line per observed increment. Values must fit a
+nonnegative `i64` exactly; an integer stays an integer above `2^53`.
+Only dimensionless monotonic **delta** sums are supported. A packed,
+sampled input `requests:3:4|c|@0.5` becomes `requests:14|c`: the receiver
+has already applied the sample rate. An observed zero emits `0`; an empty
+projection returns zero bytes and needs no datagram.
+
+Project one resource and scope per batch. Plain StatsD accepts no point
+attributes. DogStatsD writes up to eight unique string tags in key order;
+each `key:value` is at most 128 bytes. Commas, pipes, whitespace, empty
+keys or values, and colons in keys are rejected. Metric names follow the
+[ingress grammar](#grammar-and-bounded-updates). Other attribute tables,
+exemplars, flagged points, gauges and histograms are refused. The one
+resource attribute the codec may omit is the IP `network.peer.address`
+from a `statsd` scope. Scope names, descriptions and source timestamps
+are not wire fields: the destination assigns its own peer and cell time.
+
+A nonempty batch produces one datagram with up to 64 lines of at most
+1024 bytes each, separated by newlines. The complete body must fit both
+8192 bytes and the encoding plan's byte limit. If a line, the packet or a
+series' combined count would overflow, encoding fails without returning
+a prefix. Encoding opens no socket.
+
+## Next: UDP exporter and additional types
+
+The planned `exporter:statsd` selects the wire dialect per destination.
+Add absolute gauge encoding as `|g` alongside a compatible receiver.
+For a negative absolute level in plain StatsD, send
 `0|g` then the signed `-N|g` for the same name, in order in the same datagram;
 reject if the pair will not fit. Do not equate an isolated `-N|g` with an
 absolute level. Cumulative Sums and already aggregated histograms are
