@@ -96,7 +96,9 @@ the same deliverables; a chapter may cover several related items.
   increments and tags at its own receipt time. The [UDP relay](../configs/statsd-relay.yaml)
   sends whole counter lines and acknowledges local transmission.
   [Named gauge input](metrics-integrator/statsd.md#named-gauge-input) handles
-  absolute and relative observations. Gauge output is the next increment.
+  absolute and relative observations. The [gauge output fixture](metrics-integrator/statsd.md#absolute-gauge-output)
+  delivers a negative absolute level to a receiver with a different base
+  and refuses a one-byte-short packet before sending any prefix.
 - [ ] **Ship F2 (E4).** Feed edge OTAP points to the same integrator on a
   coarser grid. Compare direct and staged results at the same input cut,
   including a lost ACK, a late revision and a gap versus an explicit series end.

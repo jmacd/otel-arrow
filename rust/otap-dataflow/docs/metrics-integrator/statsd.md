@@ -194,7 +194,7 @@ attributes. DogStatsD writes up to eight unique string tags in key order;
 each `key:value` is at most 128 bytes. Commas, pipes, whitespace, empty
 keys or values, and colons in keys are rejected. Metric names follow the
 [ingress grammar](#grammar-and-bounded-updates). Other attribute tables,
-exemplars, flagged points, gauges and histograms are refused. The one
+exemplars, flagged points, unmapped gauges and histograms are refused. The one
 resource attribute the codec may omit is the IP `network.peer.address`
 from a `statsd` scope. Scope names, descriptions and source timestamps
 are not wire fields: the destination assigns its own peer and cell time.
@@ -205,9 +205,38 @@ A nonempty batch produces one datagram with up to 64 lines of at most
 series' combined count would overflow, encoding fails without returning
 a prefix. Encoding opens no socket.
 
-## UDP counter exporter
+## Absolute gauge output
 
-[`exporter:statsd`][exporter] uses the selected counter codec and a
+The counter-only defaults above apply when the output encoding has no
+gauge mapping. To export a gauge, declare the destination's wire names
+and units on the **codec binding**, for example:
+
+```yaml
+codecs:
+  bindings:
+    statsd:
+      options:
+        gauge_units: {room.temp: Cel}
+```
+
+Use `dogstatsd-v1.1` as the binding key for that dialect. The source must
+provide an OTLP Gauge with the configured name and exact unit. Configure
+the destination receiver with the same `gauge_units`: UDP carries no
+unit. Each batch accepts one absolute observation per gauge name and
+tag set. The value must fit finite binary64 without rounding an integer;
+both signs of zero emit an unsigned `0`. Flags and exemplars are refused.
+The receiving peer assigns the observation timestamp at receipt.
+
+For `-3.5 Cel` plain StatsD emits two adjacent lines, `room.temp:0|g` and
+`room.temp:-3.5|g`, in **one datagram**. DogStatsD emits one packed line,
+`room.temp:0:-3.5|g`, with the point's tags. Both replace the previous
+level, whether it was positive, negative or unknown. A repeated packet
+sets the same level again. The plain reset counts as a wire line; if
+the pair does not fit the packet, the exporter sends none of the batch.
+
+## UDP exporter
+
+[`exporter:statsd`][exporter] uses the selected scalar codec and a
 connected UDP socket. The [relay example][relay] accepts DogStatsD on
 port 8125 and sends closed cells to 8126. The exporter checks every line
 before sending, then packs whole lines into datagrams of at most
@@ -215,20 +244,6 @@ before sending, then packs whole lines into datagrams of at most
 the destination assigns fresh receipt times. After a failure partway
 through a batch, a permanent NACK prevents automatic replay of the
 already-sent prefix.
-
-## Additional types
-
-Absolute gauge **output** is the next increment.
-For a negative absolute level in plain StatsD, send
-`0|g` then the signed `-N|g` for the same name, in order in the same datagram;
-reject if the pair will not fit. Do not equate an isolated `-N|g` with an
-absolute level. Cumulative Sums and already aggregated histograms are
-unrepresentable. Reject incompatible names, units, attributes (including
-tags on plain StatsD) and kinds rather than silently dropping meaning.
-
-Extend the counter round-trip fixture with absolute levels and relative
-input updates when the gauge mapping ships. Keep dependent lines in a
-single packet so the receiving gauge observes the intended assignments.
 
 [buffer]: ../../crates/core-nodes/src/processors/durable_buffer_processor/
 [dog]: https://docs.datadoghq.com/extend/dogstatsd/datagram_shell/#dogstatsd-protocol-v11

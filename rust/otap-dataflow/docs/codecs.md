@@ -24,8 +24,8 @@ is the common processing representation, not a registered byte encoding.
 | `otlp-bytes` | Logs, metrics, traces | Yes | Yes | Encoded bytes |
 | `prometheus-text-0.0.4` | Scalar metric snapshots | No | Yes | No |
 | `openmetrics-text-1.0.0` | Scalar metric snapshots | No | Yes | No |
-| `statsd` | Integer delta counters | No | Yes | No |
-| `dogstatsd-v1.1` | Integer delta counters with string point tags | No | Yes | No |
+| `statsd` | Integer delta counters and named gauges | No | Yes | No |
+| `dogstatsd-v1.1` | Integer delta counters and named gauges with string point tags | No | Yes | No |
 | `syslog-batch` | Logs | Yes | Yes | Framed message items |
 
 The `http-pull` feature links both text encoders through the codec crate's
@@ -38,10 +38,15 @@ names, timestamps and limits.
 [exposition]: metrics-integrator/http-pull.md#two-routes-for-the-same-metrics
 
 The `statsd` feature links `otel.statsd` and `otel.dogstatsd_v11`. Each
-encodes a batch of dimensionless monotonic delta sums as one complete
-datagram, or returns an error if any point or size is unrepresentable.
+encodes dimensionless monotonic delta sums by default. To also encode
+gauges, set `options.gauge_units` on the selected encoding's binding to
+the same name-to-unit mapping as the destination. A mismatched kind or
+unit rejects the whole batch. See [absolute gauge output][gauge-output]
+for the negative-level representation and a configuration example.
 See the [counter wire profile](metrics-integrator/statsd.md#counter-output-codecs)
 for tag syntax, limits and how receipt times change on a round trip.
+
+[gauge-output]: metrics-integrator/statsd.md#absolute-gauge-output
 
 The syslog/CEF receiver creates independently decodable framed batches. This
 internal representation is not raw syslog TCP/UDP framing. A syslog batch can

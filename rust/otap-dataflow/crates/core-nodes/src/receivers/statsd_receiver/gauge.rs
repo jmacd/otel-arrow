@@ -1,34 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{MAX_SERIES, Named, Rejection, StatsdIngress, parse};
+use super::{MAX_SERIES, Named, Rejection, StatsdIngress};
 use std::borrow::Cow;
 use std::{collections::BTreeMap, net::IpAddr};
-
-/// Exact wire names explicitly mapped to OTLP gauges and their units.
-/// An empty mapping leaves the receiver in its counter-only profile.
-#[derive(Default, serde::Deserialize)]
-#[serde(try_from = "BTreeMap<String, String>")]
-pub struct GaugeUnits(pub(super) BTreeMap<String, String>);
-
-impl TryFrom<BTreeMap<String, String>> for GaugeUnits {
-    type Error = &'static str;
-
-    fn try_from(units: BTreeMap<String, String>) -> Result<Self, Self::Error> {
-        if units.len() > MAX_SERIES {
-            return Err("gauge_units exceeds 1024 metric names");
-        }
-        for (name, unit) in &units {
-            if name.len() > 128 || !parse::valid_name(name) {
-                return Err("invalid StatsD name in gauge_units");
-            }
-            if unit.is_empty() || unit.len() > 63 || !unit.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err("gauge_units requires a 1-63 byte printable ASCII unit without spaces");
-            }
-        }
-        Ok(Self(units))
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {

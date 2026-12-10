@@ -73,6 +73,7 @@ pub mod builtins {
     };
     #[cfg(feature = "statsd")]
     pub use crate::codecs::statsd::{DOGSTATSD_V11_ENCODING, STATSD_ENCODING};
+    pub use crate::codecs::statsd_profile;
     #[cfg(feature = "syslog-cef")]
     pub use crate::codecs::syslog;
 }

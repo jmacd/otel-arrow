@@ -9,12 +9,18 @@ groups:
   default:
     pipelines:
       main:
+        codecs:
+          bindings:
+            dogstatsd-v1.1:
+              options:
+                gauge_units: {room.temp: Cel}
         nodes:
           counters:
             type: receiver:statsd
             config:
               listening_addr: "127.0.0.1:8125"
               dialect: dogstatsd-v1.1
+              gauge_units: {room.temp: Cel}
           forward:
             type: exporter:statsd
             config:

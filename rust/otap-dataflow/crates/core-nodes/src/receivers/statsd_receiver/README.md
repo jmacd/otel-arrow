@@ -46,8 +46,9 @@ console pipeline. `room.temp:10:+2:-3|g` emits a Gauge of `9 Cel`. In a
 later cell, `room.temp:-1.5|g` from the same sender and tag set emits
 `7.5 Cel`. A cell without a gauge observation emits no gauge point.
 Omitting `gauge_units` keeps the existing counter-only behavior. Enable
-gauges only with downstream components that accept them: the fixed
-counter integrator and StatsD exporter still require counters.
+gauges only with downstream components that accept them. The fixed
+counter integrator requires counters. For the [StatsD exporter][exporter],
+configure the same gauge unit on its output codec and at the destination.
 
 ## Telemetry
 
@@ -84,3 +85,4 @@ it reports remaining points and exits without shortening their intervals.
 - [Runnable console pipeline](../../../../../configs/statsd-console.yaml)
 
 [profile]: ../../../../../docs/metrics-integrator/statsd.md#embedded-counter-ingress
+[exporter]: ../../exporters/statsd_exporter/README.md

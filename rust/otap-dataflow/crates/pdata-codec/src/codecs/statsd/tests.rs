@@ -36,6 +36,112 @@ fn counter(name: &str, points: Vec<NumberDataPoint>) -> Metric {
     }
 }
 
+fn gauge(name: &str, unit: &str, points: Vec<NumberDataPoint>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: unit.into(),
+        data: Some(metric::Data::Gauge(
+            otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Gauge {
+                data_points: points,
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// Scenario: Only the plain StatsD codec is configured with a temperature gauge; callers supply mismatched descriptors, repeated levels or lossy numeric values.
+/// Guarantees: A gauge requires its own encoding's matching unit, finite and exactly representable levels, unflagged observations and only one level per wire identity.
+#[test]
+fn checks_gauge_mapping_and_numeric_fidelity() {
+    use otel_arrow_dfe_config::codecs::CodecsConfig;
+    let config: CodecsConfig =
+        serde_yaml::from_str("bindings: {statsd: {options: {gauge_units: {t: Cel}}}}").unwrap();
+    let codecs = crate::CodecServiceBuilder::from_global_registry()
+        .unwrap()
+        .with_configuration(CodecsConfig::resolve([&config]))
+        .build()
+        .unwrap();
+    let plan = |enc| EncodingPlan::resolve(codecs.registry(), &enc, Default::default()).unwrap();
+    let plain = plan(STATSD_ENCODING);
+    let mut sample = point(0);
+    sample.value = Some(number_data_point::Value::AsDouble(-0.0));
+    let mut zero = records(vec![gauge("t", "Cel", vec![sample])]);
+    assert_eq!(
+        codecs.encode_bytes(&mut zero, &plain).unwrap().as_ref(),
+        b"t:0|g"
+    );
+    assert!(
+        codecs
+            .encode_bytes(&mut zero, &plan(DOGSTATSD_V11_ENCODING))
+            .is_err()
+    );
+    let mut flagged = point(1);
+    flagged.flags = 1;
+    let mut nan = point(0);
+    nan.value = Some(number_data_point::Value::AsDouble(f64::NAN));
+    for invalid in [
+        counter("t", vec![point(1)]),
+        gauge("t", "K", vec![point(1)]),
+        gauge("other", "Cel", vec![point(1)]),
+        gauge("t", "Cel", vec![point((1i64 << 53) + 1)]),
+        gauge("t", "Cel", vec![point(i64::MAX)]),
+        gauge("t", "Cel", vec![nan]),
+        gauge("t", "Cel", vec![flagged]),
+        gauge("t", "Cel", vec![point(1), point(2)]),
+    ] {
+        assert!(
+            codecs
+                .encode_bytes(
+                    &mut records(vec![counter("ok", vec![point(1)]), invalid]),
+                    &plain
+                )
+                .is_err()
+        );
+    }
+    for n in [1_i64 << 54, i64::MIN] {
+        let bytes = codecs
+            .encode_bytes(
+                &mut records(vec![gauge("t", "Cel", vec![point(n)])]),
+                &plain,
+            )
+            .unwrap();
+        let line = str::from_utf8(&bytes).unwrap().lines().next_back().unwrap();
+        let level: f64 = line
+            .strip_prefix("t:")
+            .unwrap()
+            .strip_suffix("|g")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(level as i128, i128::from(n));
+    }
+}
+
+/// Scenario: Thirty-two negative plain gauges need exactly 64 lines; a further negative gauge still fits the point and byte ceilings.
+/// Guarantees: Reset lines count against the wire line limit, whereas the same DogStatsD batch fits using one packed assignment per point.
+#[test]
+fn expanded_gauge_pairs_count_as_two_wire_lines() {
+    let names: std::collections::BTreeMap<_, _> =
+        (0..33).map(|i| (format!("g{i}"), "1".to_owned())).collect();
+    let metrics: Vec<_> = names
+        .keys()
+        .map(|n| gauge(n, "1", vec![point(-1)]))
+        .collect();
+    let units = Arc::new(GaugeUnits::try_from(names).unwrap());
+    let encode = |dialect, metrics| {
+        Encoder {
+            units: Some(units.clone()),
+            ..Encoder::new(dialect, Default::default())
+        }
+        .body(&mut records(metrics))
+    };
+    let full = encode(Dialect::Plain, metrics[..32].to_vec()).unwrap();
+    assert_eq!(str::from_utf8(&full).unwrap().lines().count(), 64);
+    assert!(encode(Dialect::Plain, metrics.clone()).is_err());
+    let packed = encode(Dialect::Dog, metrics).unwrap();
+    assert_eq!(str::from_utf8(&packed).unwrap().lines().count(), 33);
+}
+
 fn records(metrics: Vec<Metric>) -> OtapArrowRecords {
     encode_metrics(&MetricsData {
         resource_metrics: vec![ResourceMetrics {

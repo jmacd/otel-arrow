@@ -12,7 +12,7 @@ mod receiver;
 #[cfg(test)]
 mod tests;
 
-pub use gauge::GaugeUnits;
+pub use otel_arrow_dfe_pdata_codec::builtins::statsd_profile::GaugeUnits;
 #[cfg(feature = "statsd")]
 pub use receiver::{STATSD_RECEIVER, STATSD_RECEIVER_URN};
 

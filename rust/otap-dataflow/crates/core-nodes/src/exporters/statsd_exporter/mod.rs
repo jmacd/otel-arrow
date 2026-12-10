@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Local UDP delivery of counter datagrams produced by the pipeline's selected codec.
+//! Local UDP delivery of scalar metric datagrams produced by the pipeline's selected codec.
 
 use crate::receivers::statsd_receiver::{Dialect, MAX_DATAGRAM_BYTES};
 use async_trait::async_trait;
@@ -45,7 +45,7 @@ mod packet;
 #[cfg(test)]
 mod tests;
 
-/// URN of the StatsD UDP counter exporter.
+/// URN of the StatsD UDP exporter.
 pub const STATSD_EXPORTER_URN: &str = "urn:otel:exporter:statsd";
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = STATSD_EXPORTER_URN,
@@ -124,7 +124,7 @@ struct StatsdExporter {
 /// Factory for `exporter:statsd`.
 #[allow(unsafe_code)]
 #[otel_arrow_dfe_engine::component_inventory(category = Exporter,
-    description = "Sends delta counters as UDP StatsD or DogStatsD datagrams",
+    description = "Sends delta counters and named absolute gauges as UDP StatsD or DogStatsD datagrams",
     attributes(protocol = "UDP", auth = "NONE", feature_flag = "statsd"))]
 #[distributed_slice(OTAP_EXPORTER_FACTORIES)]
 pub static STATSD_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {

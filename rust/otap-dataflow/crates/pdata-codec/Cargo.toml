@@ -22,6 +22,7 @@ otel-arrow-dfe-config.workspace = true
 otel-arrow-dfe-pdata.workspace = true
 otel-arrow-dfe-pdata-views.workspace = true
 prost.workspace = true
+ryu = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 
@@ -36,7 +37,7 @@ otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
 
 [features]
 prometheus-text = []
-statsd = []
+statsd = ["dep:ryu"]
 syslog-cef = ["dep:chrono", "dep:chrono-tz", "dep:iana-time-zone"]
 bench = ["syslog-cef"]
 testing = []

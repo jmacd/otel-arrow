@@ -8103,6 +8103,7 @@ dependencies = [
  "otel-arrow-dfe-pdata-views",
  "prometheus-expfmt",
  "prost 0.14.6",
+ "ryu",
  "serde",
  "serde_yaml",
  "thiserror 2.0.21",

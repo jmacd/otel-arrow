@@ -8,5 +8,6 @@ pub(crate) mod otlp;
 mod scalar_text;
 #[cfg(feature = "statsd")]
 pub(crate) mod statsd;
+pub mod statsd_profile;
 #[cfg(feature = "syslog-cef")]
 pub mod syslog;

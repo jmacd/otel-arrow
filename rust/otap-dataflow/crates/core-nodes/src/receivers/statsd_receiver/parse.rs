@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{Dialect, GaugeUnits, Rejection};
+use otel_arrow_dfe_pdata_codec::builtins::statsd_profile::valid_name;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -84,13 +85,6 @@ fn tags(text: &str) -> Result<Cow<'_, str>, Rejection> {
     Ok(Cow::Owned(ordered))
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
-}
-
 pub(super) fn line<'a>(
     dialect: Dialect,
     gauges: &GaugeUnits,
@@ -108,12 +102,12 @@ pub(super) fn line<'a>(
     if name.len() > 128 {
         return Err(Rejection::Limit);
     }
-    if !valid_name(name) {
+    if !valid_name(name.as_bytes()) {
         return Err(Rejection::Invalid);
     }
     let gauge = match (
         fields.next().ok_or(Rejection::Invalid)?,
-        gauges.0.contains_key(name),
+        gauges.get(name).is_some(),
     ) {
         ("c", false) => false,
         ("g", true) => true,

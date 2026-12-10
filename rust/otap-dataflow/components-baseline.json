@@ -113,7 +113,7 @@
   {
     "id": "urn:otel:exporter:statsd",
     "category": "Exporter",
-    "description": "Sends delta counters as UDP StatsD or DogStatsD datagrams",
+    "description": "Sends delta counters and named absolute gauges as UDP StatsD or DogStatsD datagrams",
     "attributes": {
       "auth": "NONE",
       "feature_flag": "statsd",

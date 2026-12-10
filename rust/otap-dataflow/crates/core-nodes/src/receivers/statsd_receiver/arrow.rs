@@ -96,7 +96,9 @@ impl Cell {
                     &mut root,
                     sender,
                     name,
-                    &units.0[name.as_ref()],
+                    units
+                        .get(name)
+                        .expect("admitted gauge has an immutable mapping"),
                     MetricType::Gauge,
                 );
                 for (tags, sample) in series {

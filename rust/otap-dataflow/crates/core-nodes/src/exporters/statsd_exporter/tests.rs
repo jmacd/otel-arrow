@@ -34,6 +34,153 @@ fn subscribed(payload: impl Into<OtapPayload>) -> OtapPdata {
     )
 }
 
+/// Scenario: A negative absolute gauge and a counter cross a packet boundary on UDP in each dialect; the destination already has a different gauge base.
+/// Guarantees: A one-byte-short limit sends nothing. At the exact limit the destination receives the level, tags, unit and independent counter, even if the gauge packet is repeated.
+#[tokio::test]
+async fn absolute_gauges_survive_packetization_and_replaced_bases() {
+    use crate::receivers::statsd_receiver::{GaugeUnits, StatsdIngress};
+    use otel_arrow_dfe_config::codecs::CodecsConfig;
+    use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
+    use otel_arrow_dfe_pdata::{
+        proto::opentelemetry::{
+            common::v1::{AnyValue, KeyValue},
+            metrics::v1::{metric, number_data_point::Value},
+        },
+        testing::round_trip::decode_metrics,
+    };
+    for (dialect, encoding, input, baseline, wire, expected_tags) in [
+        (
+            Dialect::Statsd,
+            "statsd",
+            &b"t:10|g\nt:-13.5|g"[..],
+            &b"t:87|g"[..],
+            &b"t:0|g\nt:-3.5|g"[..],
+            vec![],
+        ),
+        (
+            Dialect::DogStatsdV11,
+            "dogstatsd-v1.1",
+            &b"t:10:-13.5|g|#id:a"[..],
+            &b"t:87|g|#id:a"[..],
+            &b"t:0:-3.5|g|#id:a"[..],
+            vec![KeyValue::new("id", AnyValue::new_string("a"))],
+        ),
+    ] {
+        let ingress = || {
+            StatsdIngress::with_gauge_units(
+                dialect,
+                serde_json::from_value::<GaugeUnits>(json!({"t":"Cel"})).unwrap(),
+            )
+        };
+        let mut source = ingress();
+        let peer = IpAddr::from([192, 0, 2, 7]);
+        assert_eq!(
+            source.observe(peer, 1, input).unwrap().accepted,
+            input.split(|&b| b == b'\n').count()
+        );
+        assert_eq!(source.observe(peer, 2, b"n:1|c").unwrap().accepted, 1);
+        let records: OtapArrowRecords = source.flush_next(CELL_NS).unwrap().unwrap().into();
+        let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = connect(addr).await.unwrap();
+        let (pipeline, _) = test_pipeline_ctx();
+        let mut exporter = StatsdExporter {
+            config: Config::parse(&json!({
+                "endpoint": addr.to_string(),
+                "dialect": encoding,
+                "max_datagram_bytes": wire.len() - 1,
+            }))
+            .unwrap(),
+            boundary: ExporterMetrics::register(&pipeline),
+            metrics: StatsdMetrics::register(&pipeline),
+        };
+        let config: CodecsConfig = serde_json::from_value(
+            json!({"bindings":{(encoding):{"options":{"gauge_units":{"t":"Cel"}}}}}),
+        )
+        .unwrap();
+        let (_reports, reporter) = MetricsReporter::create_new_and_receiver(1);
+        let mut effects = EffectHandler::new(
+            test_node("egress"),
+            reporter,
+            PipelineRuntimeServices::new(CodecsConfig::resolve([&config])).unwrap(),
+        );
+        let (tx, mut rx) = pipeline_completion_msg_channel(1);
+        effects.set_pipeline_completion_msg_sender(tx);
+        let plan = exporter.config.plan(&effects).unwrap();
+        exporter
+            .export(subscribed(records.clone()), &effects, &plan, async |_| {
+                panic!("no prefix may be sent")
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(),Ok(PipelineCompletionMsg::DeliverNack{nack}) if nack.permanent)
+        );
+        exporter.config.max_datagram_bytes = NonZeroUsize::new(wire.len()).unwrap();
+        exporter
+            .export(subscribed(records), &effects, &plan, async |p| {
+                socket.send(p).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PipelineCompletionMsg::DeliverAck { .. })
+        ));
+        let mut dest = ingress();
+        let sender = socket.local_addr().unwrap();
+        assert_eq!(
+            dest.observe(sender.ip(), CELL_NS + 1, baseline)
+                .unwrap()
+                .accepted,
+            1
+        );
+        let now = CELL_NS + 2;
+        let mut buf = [0; 128];
+        for _ in 0..2 {
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(60), listener.recv_from(&mut buf))
+                    .await
+                    .expect("missing UDP datagram")
+                    .unwrap();
+            assert_eq!(from, sender);
+            let packet = &buf[..n];
+            let lines = packet.split(|&b| b == b'\n').count();
+            if packet == wire {
+                assert_eq!(
+                    dest.observe(from.ip(), now, packet).unwrap().accepted,
+                    lines
+                );
+            } else {
+                assert_eq!(packet, b"n:1|c");
+            }
+            assert_eq!(
+                dest.observe(from.ip(), now, packet).unwrap().accepted,
+                lines
+            );
+        }
+        let output = decode_metrics(dest.flush_next(2 * CELL_NS).unwrap().unwrap().into());
+        let metrics = &output.resource_metrics[0].scope_metrics[0].metrics;
+        let t = metrics.iter().find(|m| m.name == "t").unwrap();
+        let Some(metric::Data::Gauge(g)) = &t.data else {
+            panic!("expected gauge")
+        };
+        let [p] = g.data_points.as_slice() else {
+            panic!("expected one level")
+        };
+        assert_eq!(
+            (t.unit.as_str(), p.time_unix_nano, p.value),
+            ("Cel", now, Some(Value::AsDouble(-3.5)))
+        );
+        assert_eq!(p.attributes, expected_tags);
+        let n = metrics.iter().find(|m| m.name == "n").unwrap();
+        let Some(metric::Data::Sum(sum)) = &n.data else {
+            panic!("expected counter")
+        };
+        assert_eq!(sum.data_points[0].value, Some(Value::AsInt(1)));
+    }
+}
+
 /// Scenario: A registered exporter receives one DogStatsD cell as OTLP bytes, splits three tagged increments over two loopback packets, then receives an empty cell.
 /// Guarantees: Both inputs are acknowledged, and a fresh receiver observes exactly the three increments with their original tags but its own receipt time and peer.
 #[test]
