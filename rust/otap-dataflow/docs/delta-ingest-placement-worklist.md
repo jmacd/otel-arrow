@@ -216,7 +216,9 @@ the presence of a design does not mean that component is available.
 - [ ] **I1. Scale the self-managed ingest queue from cores to nodes.** The
   [distributed ingest] design extends CPU-local admission across peers. A
   sender could use any node. The peers would run the [Peer Assigner] and use
-  the same `(tenant, metric name)` key to select an owner node and core.
+  the same `(tenant, metric name)` key to select the shard. Ownership may
+  change only between aligned windows: late points and retries use the
+  owner for their event-time window, even after a move.
   Local traffic would use the existing topic dispatch; remote traffic would
   make one authenticated OTAP hop before using that same dispatch. The
   acknowledgment rule would stay the same: every fragment must be durable

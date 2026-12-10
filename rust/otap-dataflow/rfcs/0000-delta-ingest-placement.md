@@ -84,10 +84,18 @@ ownership contract below.
 Start with a fixed map from logical name shards to core slots. All ingress
 workers use that map, including on retry or restart. If a slot is unavailable,
 apply backpressure or return a retryable failure rather than send a cumulative
-reading to a fresh baseline. A future cluster map adds a peer lookup before
-local dispatch. Before reassigning a live input shard, fence the former owner
-and make its accepted journal tail and integrator checkpoint recoverable at
-the successor. A new output window alone does not establish that handoff.
+reading to a fresh baseline. In distributed mode the shard key stays fixed:
+`shard = hash(verified tenant, metric name)`. The Assigner may decide on a
+move at any time, but it may change ownership only at a boundary on the
+integrator's declared routing grid: `owner = assignment(shard, window_end)`.
+The point's event time selects its window; arrival time is used by the
+lateness policy, and `__temporal` orders revisions of the same point.
+
+For a move from A to B **after 12:05**, A owns `(12:04, 12:05]` and B owns
+`(12:05, 12:06]`. A correction for the 12:05 point received at 12:08
+still goes to A if admissible. The cutover changes who owns the next window;
+it does not seal the preceding one. Fence ownership per period and carry
+the integrator baseline across the cut as described in [distributed ingest].
 
 ### Storage is the coordination protocol
 
@@ -299,6 +307,7 @@ offsets, exclusive ordered publishers, and serving queries over uncommitted
 local data would each add a different correctness contract.
 
 [implementation worklist]: ../docs/delta-ingest-placement-worklist.md
+[distributed ingest]: ../docs/delta-ingest-placement/distributed-ingest.md#scheduled-moves-use-event-time
 [component designs]: ../docs/delta-ingest-placement-worklist.md#contracts-and-dependencies
 [Parquet publication plan]: ../docs/delta-ingest-placement/parquet-publication.md
 [metrics integrator]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md

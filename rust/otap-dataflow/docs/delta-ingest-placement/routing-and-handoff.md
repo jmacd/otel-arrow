@@ -14,7 +14,7 @@ or acknowledgement contract.
 | Stage | Before journal admission | After aligned snapshot output |
 | --- | --- | --- |
 | Input | Verified tenant, exact input metric name, intact OTAP metric subtree | Verified tenant, output metric name, rule grid/generation, aligned window end, source snapshot and its points or seal |
-| Resolve | Name shard to fixed owner core slot; a cluster adds an owner peer lookup before that slot | Name to logical shard under its policy generation. `(tenant, shard, grid/generation, window end)` identifies the logical destination. Consult retained period history, then a preference for a physical publisher. |
+| Resolve | Name shard to fixed owner core slot initially; with scheduled moves, `(shard, window end)` selects the owner peer and slot. | Name to logical shard under its policy generation. `(tenant, shard, grid/generation, window end)` identifies the logical destination. Consult retained period history, then a preference for a physical publisher. |
 | Dispatch | Only to that slot's journal/integrator. Missing owner: block within bounds or retry; no substitute baseline. | Select a local publisher or one authenticated peer. A different authorized publisher may write only to the same logical destination. |
 | Complete | Durable-mode ingress success requires admission at **every** selected owner journal. Topic enqueue is not admission. | Output-reader success requires confirmed manifest coverage of **every** fragment. Input admission and the integrator's private recovery bookmark do not wait for, or prove, publication. |
 
@@ -108,15 +108,13 @@ token can discover the correction in the old period without contacting B.
 | B disappears after commit but before reply | Look up durable evidence for the original ID, destination and coverage. Return the original receipt if confirmed; a timeout alone is not evidence of failure. If unresolved, keep pending rather than assign a fresh ID or acknowledge. |
 | B restarts or the store stalls | With the same volume, resume unresolved intents including shards no longer preferred. Bound pending bytes, queues and waiters; backpressure or NACK when full. Report permanently lost replay data or expired history explicitly, never as success. |
 
-**Live input reassignment is out of scope.** A safe successor needs a fence
-enforced where input is admitted and owner state advanced, so the former
-owner cannot continue as the current writer. It needs an integrator
-checkpoint tied to a known journal position and must replay the complete
-acknowledged tail beyond that position before opening the new owner. It must
-account for in-flight admissions at the fence. A heartbeat expiry, Slicelet
-observation, map revision or window boundary establishes none of these.
-Until that contract is demonstrated, fail closed on unavailable input owners.
-There is no live handoff algorithm here.
+**Input ownership is a separate contract.** For a scheduled input move,
+the old integrator retains its grant for admissible late data in its
+period; the new integrator owns subsequent periods. Unlike a publisher
+change, this requires per-period fencing and continuity of the baseline.
+Taking over the same period after failure also requires recovering its
+accepted input. See [scheduled input moves] for the 12:05 cutover and
+counter-correction example.
 
 ## Observable acceptance
 
@@ -138,6 +136,7 @@ There is no live handoff algorithm here.
 [Worklist]: ../delta-ingest-placement-worklist.md
 [peer Assigner]: peer-assigner.md
 [input affinity]: ingress-affinity.md
+[scheduled input moves]: distributed-ingest.md#scheduled-moves-use-event-time
 [multi-core pipeline]: multi-core-pipeline.md
 [receipts and replay]: receipts-and-replay.md
 [Parquet publication]: parquet-publication.md
