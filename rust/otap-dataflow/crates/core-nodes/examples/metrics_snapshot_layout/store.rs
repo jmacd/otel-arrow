@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir, TempPath};
 
 mod files;
+pub(super) mod retention;
 pub(super) use files::MAX_PACK_WIDTH;
 use files::{Files, Layer};
 

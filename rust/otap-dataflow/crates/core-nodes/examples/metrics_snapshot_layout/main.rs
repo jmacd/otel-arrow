@@ -225,10 +225,11 @@ async fn main() -> Result<()> {
             match mode.as_str() {
                 "--overlays" => return overlays::run(false).await,
                 "--packing" => return overlays::run(true).await,
+                "--retention" => return store::retention::run().await,
                 _ => {}
             }
         }
-        return Err("expected no arguments, --overlays, or --packing".into());
+        return Err("expected no arguments, --overlays, --packing, or --retention".into());
     }
     for chunk_rows in [1024, 4096, MAX_CHUNK_ROWS] {
         for workload in [Workload::Single, Workload::Clustered, Workload::Dispersed] {

@@ -196,8 +196,53 @@ a lookup may consult. Packing trades repeated file opens on scans for
 more bytes per isolated lookup. Width 8 is a useful comparison point for
 this workload, not a production default. A production pack should also
 have a byte ceiling: eight large patches need not cost the same as eight
-small ones. Retention and compaction of shared files with outstanding
-read leases are separate from these I/O measurements.
+small ones.
+
+### How much space does a pinned cut retain?
+
+Run the layout example with `-- --retention`. Use the same 100,000 series
+and 25 ranges. Pin cut 2, which patches one key in every range. At overlay
+depth 1, the next update to a range compacts it. At cuts 3 and 4, update
+the same 18 ranges twice; at cuts 5 and 6, update the other seven twice.
+The seven later ranges are slots 0, 4, 8, 12, 16, 20 and 24, so **every
+original stripe** still has a live patch at cut 4. Width 1 is the
+one-file-per-patch control.
+
+Count each `(file, bundle)` referenced by the latest **two** cuts once,
+then repeat with cut 2 also pinned. `retained_file_bytes` counts whole
+`.qseg` file lengths, including shared metadata. `live_only_bytes` measures
+the same files with only the reachable bundles: for each partially live
+pack, re-encode its surviving bundles into one temporary Quiver file.
+The difference is what rewriting those packs could save. In contrast,
+`pin_only_file_bytes` is what dropping the pin can release **without**
+rewriting any file. These are encoded bytes, excluding the head, scratch
+files and filesystem block rounding.
+
+**Measured on Linux (WSL2, debug build), in bytes.** The first two size
+columns use cuts 3 and 4 alone; the last two are the *additional* whole
+files needed to keep cut 2 readable alongside recent history.
+
+| Stripe width | Retained at cut 4 | Savable by repacking at cut 4 | Pin-only at cut 4 | Pin-only at cut 6 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,443,200 | 0 | 1,797,120 | 2,443,200 |
+| 4 | 2,398,224 | 8,496 | 1,708,416 | 2,362,992 |
+| 8 | 2,371,488 | 8,496 | 1,708,416 | 2,349,624 |
+| 32 | 2,350,040 | 8,944 | 1,708,416 | 2,336,704 |
+
+At width 32, cuts 3 and 4 still need seven of the first pack's 25
+bundles. The other 18 occupy just **8,944 recoverable bytes** in this
+one-row-per-patch workload. While cut 2 is pinned, all 25 remain live;
+the extra **1,708,416 bytes** are the 18 superseded base files. The two
+costs are alternatives, not additive. Here budgeting for old bases
+matters more than repacking sparse patches. A production ceiling still
+needs to account for encoded pack bytes and pin lifetime, not just width.
+
+At cut 6 the two retained cuts use none of the original bases or patches.
+The experiment drops the pin, unlinks just its exclusive files, checks the
+remaining directory size, and reads all 100,000 values at cuts 5 and 6.
+This models a reader that can reopen files lazily; the current processor's
+[in-memory read leases](commits.md#local-minute-checkpoints) hold verified
+Arrow buffers instead.
 
 [layout]: ../../crates/core-nodes/examples/metrics_snapshot_layout/main.rs
 

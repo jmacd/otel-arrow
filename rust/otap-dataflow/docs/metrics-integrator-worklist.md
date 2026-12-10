@@ -86,6 +86,8 @@ the same deliverables; a chapter may cover several related items.
 - [ ] **Record and recover sums (C1-C2, C5, D).** Keep one contributor ledger
   and one commit stream per instance. Prove a checkpoint can complete under
   pressure and readers see either side of a commit, never part of it.
+  The [packed-file retention fixture](metrics-integrator/fixtures.md#how-much-space-does-a-pinned-cut-retain)
+  separates bytes held by a reader from unused patches in a still-live file.
 - [ ] **Ship F1 (E1 ingress, E2).** Parse UDP StatsD into Arrow at receipt;
   start with counters. Scrape 7 twice and again after restart. Run the same
   fixture with a fixed rule and then an OPL aggregate as the first query
