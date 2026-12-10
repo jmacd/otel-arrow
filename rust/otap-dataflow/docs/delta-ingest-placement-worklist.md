@@ -33,6 +33,7 @@ the presence of a design does not mean that component is available.
 | G2 | [Multi-core pipeline]: attach independently routed Parquet publication | G1, C receipts and D output routing |
 | G3 | [Multi-core pipeline]: route input across ingestor peers | G1 and recoverable input ownership |
 | H1-H2 | [Snapshot queries]: pinned single- and multi-shard reads; one recording-rule fixture | B-C publication, shard history and integrator seal metadata |
+| I1 | [Distributed ingest]: one self-managed ingest queue across nodes | G3 peer routing; safe input handoff before live moves |
 
 ### A. Specify the metric and its destination
 
@@ -210,6 +211,17 @@ the presence of a design does not mean that component is available.
   not append another logical result. Use recorded publications to exercise
   this contract before depending on a PromQL front end or a live cluster.
 
+### I. Distributed mode (future)
+
+- [ ] **I1. Scale the self-managed ingest queue from cores to nodes.** The
+  [distributed ingest] design extends CPU-local admission across peers. A
+  sender could use any node. The peers would run the [Peer Assigner] and use
+  the same `(tenant, metric name)` key to select an owner node and core.
+  Local traffic would use the existing topic dispatch; remote traffic would
+  make one authenticated OTAP hop before using that same dispatch. The
+  acknowledgment rule would stay the same: every fragment must be durable
+  in its owner's journal before the sender receives success.
+
 ## Scope decisions
 
 Pass through distinct metric descriptors by default. If operators opt into
@@ -230,6 +242,7 @@ Live input-state migration and an ordered feed of every integrator commit
 [Operations]: delta-ingest-placement/operations.md
 [Multi-core pipeline]: delta-ingest-placement/multi-core-pipeline.md
 [Snapshot queries]: delta-ingest-placement/snapshot-queries.md
+[Distributed ingest]: delta-ingest-placement/distributed-ingest.md
 [metrics integrators]: https://github.com/jmacd/otel-arrow/blob/527f58dfa2404138c8d2380730fa0be4c37d3312/rust/otap-dataflow/rfcs/0000-metrics-integrator.md
 [RFC 0006]: https://github.com/open-telemetry/otel-arrow/pull/4421
 [topic examples]: ../configs/engine-conf/topic_multitenant_isolation.yaml
