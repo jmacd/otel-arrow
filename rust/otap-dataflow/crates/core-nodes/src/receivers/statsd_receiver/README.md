@@ -1,4 +1,4 @@
-# StatsD counter receiver
+# StatsD UDP receiver
 
 ## Metadata
 
@@ -14,6 +14,8 @@ delta Sum per sender, metric and tag set. The resource identifies the sender
 IP with `network.peer.address`; keyed DogStatsD tags are point attributes.
 Independent datagrams contribute to the same interval. The timer closes it
 even if traffic stops. Empty intervals produce no points.
+The optional `gauge_units` mapping also emits the last observed level of
+each named gauge in a cell, timestamped at receipt.
 
 ## Configuration
 
@@ -22,9 +24,11 @@ type: receiver:statsd
 config:
   listening_addr: "127.0.0.1:8125"
   dialect: dogstatsd-v1.1
+  gauge_units:
+    room.temp: Cel
 ```
 
-Both fields are required. Use `statsd` for single counter values without
+`listening_addr` and `dialect` are required. Use `statsd` for single values without
 tags, or `dogstatsd-v1.1` for counters with packed values and keyed tags.
 Assign each instance its own UDP address. UDP does not authenticate peers.
 The pipeline must run on one core so its partial cells have one owner.
@@ -37,9 +41,18 @@ the console shows `requests` with a value of `7` and `service=api`.
 Two separate packets with increments `3` and `4` in the same interval from
 the same IP produce the same result.
 
+To enable the example gauge, add `gauge_units` as shown above to the
+console pipeline. `room.temp:10:+2:-3|g` emits a Gauge of `9 Cel`. In a
+later cell, `room.temp:-1.5|g` from the same sender and tag set emits
+`7.5 Cel`. A cell without a gauge observation emits no gauge point.
+Omitting `gauge_units` keeps the existing counter-only behavior. Enable
+gauges only with downstream components that accept them: the fixed
+counter integrator and StatsD exporter still require counters.
+
 ## Telemetry
 
-`receiver.statsd` counts accepted, invalid, unsupported and limited lines;
+`receiver.statsd` counts accepted, invalid, unsupported and limited lines,
+plus `lines.unknown.gauge.base` for signed updates without a prior assignment;
 byte- and line-limit datagram refusals; late, pressure-shed and throttled
 datagrams; successful and failed cell handoffs; and points abandoned at
 the shutdown deadline. A closed output ends the receiver with an error.
@@ -55,6 +68,11 @@ payload; an oversize packet contributes no prefix. Under downstream
 backpressure, one cell can wait for handoff. The receiver stops reading
 the socket while it waits; kernel or network loss is possible and is not
 included in the receiver's counters.
+
+Across cells the receiver keeps at most 1024 sender/name/tag gauge levels.
+At capacity it refuses new gauge identities rather than evicting known
+ones. A receiver restart clears these levels. See the
+[gauge input profile](../../../../../docs/metrics-integrator/statsd.md#named-gauge-input).
 
 On drain or shutdown the receiver stops receiving and waits for captured
 cells to reach their natural ends and enter the pipeline. At the deadline

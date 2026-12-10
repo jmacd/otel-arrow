@@ -60,7 +60,7 @@ Receivers ingest data into a pipeline.
 | [`receiver:journald`](src/receivers/journald_receiver/README.md) | `journald` | experimental | Reads local `systemd-journald` records with journald source filters. |
 | [`receiver:otap`](src/receivers/otap_receiver/README.md) | `otap` | experimental | Accepts OTAP Arrow streams over gRPC. |
 | [`receiver:otlp`](src/receivers/otlp_receiver/README.md) | `otlp` | experimental | Accepts OTLP/gRPC, OTLP/HTTP, or both. |
-| [`receiver:statsd`](src/receivers/statsd_receiver/README.md) | `statsd` | experimental | Emits ten-second delta counter sums from plain StatsD or DogStatsD UDP datagrams. |
+| [`receiver:statsd`](src/receivers/statsd_receiver/README.md) | `statsd` | experimental | Emits ten-second delta counter sums and, for named gauges, receipt-time levels from StatsD UDP datagrams. |
 | [`receiver:syslog_cef`](src/receivers/syslog_cef_receiver/README.md) | `syslog-cef` | experimental | Ingests syslog RFC 3164, syslog RFC 5424, and CEF messages. |
 | [`receiver:topic`](src/receivers/topic_receiver/README.md) | `topic` | experimental | Subscribes to a named in-process topic. |
 

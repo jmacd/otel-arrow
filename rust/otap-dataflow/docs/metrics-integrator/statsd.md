@@ -2,7 +2,8 @@
 
 [Worklist](../metrics-integrator-worklist.md) | [Local example](examples.md)
 
-`receiver:statsd` is an experimental UDP counter receiver. Configure **one
+`receiver:statsd` is an experimental UDP receiver for counters and explicitly
+mapped gauges. Configure **one
 wire dialect per listening socket**, `statsd` or `dogstatsd-v1.1`. Do not
 sniff a packet to select a grammar. TCP, Unix sockets, events, service checks
 and extensions after DogStatsD v1.1 are out of scope.
@@ -118,8 +119,41 @@ Arrow: one resource per peer, a `statsd` scope, and one integer delta Sum
 point per series. The owner must deliver that batch to the downstream
 admission path. A delayed flush preserves interval ends; an arrival behind
 the closed horizon cannot reopen a cell. The [engine receiver][node] owns
-this timer, the socket and downstream handoff. Additional metric types
-remain separate work.
+this timer, the socket and downstream handoff.
+
+## Named gauge input
+
+Set `gauge_units` on the receiver to map an exact wire name to an OTLP
+Gauge unit, for example `gauge_units: {room.temp: Cel, queue.depth: "1"}`.
+Use `"1"` for a dimensionless gauge. Units must be 1 to 63 printable ASCII
+bytes without spaces. At most 1024 names may be configured. A mapped
+name accepts `|g` only; other names retain the `|c` counter profile.
+Omitting the mapping leaves gauge lines unsupported.
+
+Gauge values use finite binary64 arithmetic. An unsigned value assigns
+the level; a leading `+` or `-` adjusts the last accepted level for the
+same peer IP, name and tag set. DogStatsD accepts a packed list in wire
+order; plain StatsD accepts one value per line. Neither accepts a sample
+rate on a gauge. If any adjustment lacks a base, any value is invalid,
+or an intermediate result overflows, the whole line is refused without
+changing the observation or the next relative update's base.
+
+Each nonempty cell emits its last accepted gauge observation with its
+receipt timestamp and no start time. Within a cell, socket receipt order
+wins even if the UTC clock steps back; lines and packed values retain
+wire order. A rollback into an older cell than that series' last accepted
+observation is refused rather than applying a future base.
+Flushing a cell retains the level but does not repeat the observation.
+For `room.temp:10:+2:-3|g` the level is `9`. A later `room.temp:-1.5|g`
+emits `7.5`, even if empty cells elapsed between the two packets.
+
+Gauge levels are in-memory: a restart requires a fresh absolute value.
+At the limit of 1024 retained gauge identities, new identities are
+refused and existing ones can continue. Gauges and counters share the
+1024-point limit in each open cell. A capacity refusal advances neither
+the cell nor the baseline. `lines.unknown.gauge.base` counts lines that
+need an absolute assignment; `lines.limited` counts capacity refusals.
+The embedded entry point is `StatsdIngress::with_gauge_units`.
 
 [ingress]: ../../crates/core-nodes/src/receivers/statsd_receiver/mod.rs
 [udp-example]: examples.md#seed-the-same-counter-from-udp
@@ -184,7 +218,7 @@ already-sent prefix.
 
 ## Additional types
 
-Add absolute gauge encoding as `|g` alongside a compatible receiver.
+Absolute gauge **output** is the next increment.
 For a negative absolute level in plain StatsD, send
 `0|g` then the signed `-N|g` for the same name, in order in the same datagram;
 reject if the pair will not fit. Do not equate an isolated `-N|g` with an

@@ -1,26 +1,29 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded ingress for nonnegative, unit-one integer counters. The owner
+//! Bounded ingress for nonnegative counters and explicitly mapped gauges. The owner
 //! supplies the UDP peer and receipt time, then drives cell closure.
 
 mod arrow;
+mod gauge;
 mod parse;
 #[cfg(feature = "statsd")]
 mod receiver;
 #[cfg(test)]
 mod tests;
 
+pub use gauge::GaugeUnits;
 #[cfg(feature = "statsd")]
 pub use receiver::{STATSD_RECEIVER, STATSD_RECEIVER_URN};
 
 use otel_arrow_dfe_pdata::otap::Metrics;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-/// Width of a counter cell, on the Unix epoch grid.
+/// Width of a StatsD observation cell, on the Unix epoch grid.
 pub const CELL_NS: u64 = 10_000_000_000;
-/// Maximum complete datagram accepted by this counter profile.
+/// Maximum complete datagram accepted by this receiver.
 pub const MAX_DATAGRAM_BYTES: usize = 8192;
 const MAX_LINES: usize = 64;
 const MAX_CELLS: usize = 2;
@@ -49,6 +52,8 @@ pub struct LineCounts {
     pub unsupported: usize,
     /// Lines refused at a syntax-size or active-state limit.
     pub limited: usize,
+    /// Relative gauge lines refused because this sender and series have no known level.
+    pub unknown_gauge_base: usize,
 }
 
 /// A whole datagram was refused or a closed cell could not be materialized.
@@ -78,56 +83,80 @@ enum Rejection {
     Invalid,
     Unsupported,
     Limit,
+    UnknownGaugeBase,
 }
 
-type Series = BTreeMap<Box<str>, i64>; // canonical tag list -> count
+type Named<V> = BTreeMap<Box<str>, BTreeMap<Box<str>, V>>;
+#[derive(Default)]
+struct Sender {
+    counters: Named<i64>,
+    gauges: Named<gauge::Sample>,
+}
 #[derive(Default)]
 struct Cell {
-    senders: BTreeMap<IpAddr, BTreeMap<Box<str>, Series>>,
+    senders: BTreeMap<IpAddr, Sender>,
     series_count: usize,
 }
 
 impl Cell {
-    fn add(&mut self, peer: IpAddr, line: parse::CounterLine<'_>) -> Result<(), Rejection> {
-        if let Some(total) = self
+    fn put<V: Copy>(
+        &mut self,
+        peer: IpAddr,
+        name: &str,
+        tags: Cow<'_, str>,
+        select: impl Fn(&mut Sender) -> &mut Named<V>,
+        update: impl FnOnce(Option<V>) -> Result<V, Rejection>,
+    ) -> Result<(), Rejection> {
+        if let Some(slot) = self
             .senders
             .get_mut(&peer)
-            .and_then(|metrics| metrics.get_mut(line.name))
-            .and_then(|series| series.get_mut(line.tags.as_ref()))
+            .and_then(|s| select(s).get_mut(name))
+            .and_then(|series| series.get_mut(tags.as_ref()))
         {
-            *total = total.checked_add(line.count).ok_or(Rejection::Invalid)?;
+            *slot = update(Some(*slot))?;
             return Ok(());
         }
         if self.series_count == MAX_SERIES {
             return Err(Rejection::Limit);
         }
-        let _ = self
-            .senders
-            .entry(peer)
+        let value = update(None)?;
+        let _ = select(self.senders.entry(peer).or_default())
+            .entry(name.into())
             .or_default()
-            .entry(line.name.into())
-            .or_default()
-            .insert(line.tags.into(), line.count);
+            .insert(tags.into(), value);
         self.series_count += 1;
         Ok(())
     }
 }
 
 /// Socket-local state: at most two nonempty intervals and 1024 series per interval.
-pub struct CounterIngress {
+pub struct StatsdIngress {
     dialect: Dialect,
     closed_through: u64,
     cells: BTreeMap<u64, Cell>,
+    gauge_units: GaugeUnits,
+    levels: gauge::Levels,
 }
 
-impl CounterIngress {
-    /// Start empty with the fixed UTC ten-second counter grid.
+/// Original name of the embedded receiver; `new` retains the counter-only profile.
+pub use StatsdIngress as CounterIngress;
+
+impl StatsdIngress {
+    /// Start empty with the fixed UTC ten-second counter grid and no gauge mappings.
     #[must_use]
     pub fn new(dialect: Dialect) -> Self {
+        Self::with_gauge_units(dialect, GaugeUnits::default())
+    }
+
+    /// Start with explicit gauge descriptors and no prior sender levels.
+    #[must_use]
+    pub fn with_gauge_units(dialect: Dialect, gauge_units: GaugeUnits) -> Self {
         Self {
             dialect,
             closed_through: 0,
             cells: BTreeMap::new(),
+            gauge_units,
+            levels: gauge::Levels::default(),
         }
     }
 
@@ -157,18 +186,39 @@ impl CounterIngress {
         }
         let mut counts = LineCounts::default();
         for bytes in lines {
-            let line = parse::counter(self.dialect, bytes.strip_suffix(b"\r").unwrap_or(bytes));
+            let line = parse::line(
+                self.dialect,
+                &self.gauge_units,
+                bytes.strip_suffix(b"\r").unwrap_or(bytes),
+            );
             let result = line.and_then(|line| {
                 if self.cells.len() == MAX_CELLS && !self.cells.contains_key(&end) {
                     return Err(Rejection::Limit);
                 }
-                self.cells.entry(end).or_default().add(peer, line)
+                match line.value {
+                    parse::Value::Counter(n) => self.cells.entry(end).or_default().put(
+                        peer,
+                        line.name,
+                        line.tags,
+                        |s| &mut s.counters,
+                        |old| old.unwrap_or(0).checked_add(n).ok_or(Rejection::Invalid),
+                    ),
+                    parse::Value::Gauge(values) => self.observe_gauge(
+                        peer,
+                        line.name,
+                        line.tags,
+                        values,
+                        received_unix_nano,
+                        end,
+                    ),
+                }
             });
             match result {
                 Ok(()) => counts.accepted += 1,
                 Err(Rejection::Invalid) => counts.invalid += 1,
                 Err(Rejection::Unsupported) => counts.unsupported += 1,
                 Err(Rejection::Limit) => counts.limited += 1,
+                Err(Rejection::UnknownGaugeBase) => counts.unknown_gauge_base += 1,
             }
         }
         Ok(counts)
@@ -200,7 +250,7 @@ impl CounterIngress {
         else {
             return Ok(None);
         };
-        let result = entry.get().metrics(*entry.key())?;
+        let result = entry.get().metrics(*entry.key(), &self.gauge_units)?;
         drop(entry.remove());
         Ok(Some(result))
     }

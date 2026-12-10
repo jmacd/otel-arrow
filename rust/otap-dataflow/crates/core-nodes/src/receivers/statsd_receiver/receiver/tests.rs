@@ -29,6 +29,12 @@ struct Harness {
 }
 
 fn harness() -> (Harness, impl Future<Output = Result<TerminalState, Error>>) {
+    configured_harness(GaugeUnits::default())
+}
+
+fn configured_harness(
+    gauge_units: GaugeUnits,
+) -> (Harness, impl Future<Output = Result<TerminalState, Error>>) {
     let (pipeline, _) = test_pipeline_ctx();
     let addr: SocketAddr = "127.0.0.1:8125".parse().unwrap();
     let node = StatsdReceiver::new(
@@ -36,6 +42,7 @@ fn harness() -> (Harness, impl Future<Output = Result<TerminalState, Error>>) {
         Config {
             listening_addr: addr,
             dialect: Dialect::DogStatsdV11,
+            gauge_units,
         },
     )
     .unwrap();
@@ -98,6 +105,79 @@ fn field(snapshot: &MetricSetSnapshot, name: &str) -> u64 {
         .position(|f| f.name == name)
         .unwrap();
     snapshot.get_metrics()[index].to_u64_lossy()
+}
+
+/// Scenario: A receiver drains a mixed cell containing a counter, a mapped gauge, and an earlier adjustment without a base.
+/// Guarantees: The unknown base is counted separately; one resource and scope carry both the counter's full interval and the gauge's actual receipt timestamp.
+#[tokio::test(start_paused = true)]
+async fn drains_mapped_gauge_beside_counter() {
+    use otel_arrow_dfe_pdata::{
+        proto::opentelemetry::metrics::v1::{metric, number_data_point::Value},
+        testing::round_trip::decode_metrics,
+    };
+    let (h, run) = configured_harness(
+        serde_json::from_value(serde_json::json!({"temperature":"Cel"})).unwrap(),
+    );
+    let mut run = Box::pin(run);
+    h.packets
+        .try_send(b"temperature:+7|g\ntemperature:10.5:-3|g\nrequests:7|c")
+        .unwrap();
+    assert!(futures::poll!(&mut run).is_pending());
+    h.control
+        .send(NodeControlMsg::DrainIngress {
+            deadline: (Instant::now() + Duration::from_secs(20)).into_std(),
+            reason: "finish".into(),
+        })
+        .unwrap();
+    let state = timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            metric(&state, "lines.unknown.gauge.base"),
+            metric(&state, "lines.accepted"),
+            metric(&state, "points.abandoned")
+        ),
+        (1, 2, 0)
+    );
+    let batch = h.output.try_recv().unwrap();
+    let data = decode_metrics(batch.payload_ref().otap_ref().unwrap().clone());
+    let [r] = data.resource_metrics.as_slice() else {
+        panic!("expected one sender")
+    };
+    let [scope] = r.scope_metrics.as_slice() else {
+        panic!("expected one scope")
+    };
+    assert_eq!(scope.metrics.len(), 2);
+    for m in &scope.metrics {
+        match (m.name.as_str(), m.data.as_ref()) {
+            ("requests", Some(metric::Data::Sum(sum))) => {
+                let [p] = sum.data_points.as_slice() else {
+                    panic!("expected one counter")
+                };
+                assert_eq!(
+                    (p.start_time_unix_nano, p.time_unix_nano, p.value),
+                    (CELL_NS, 2 * CELL_NS, Some(Value::AsInt(7)))
+                );
+            }
+            ("temperature", Some(metric::Data::Gauge(g))) => {
+                let [p] = g.data_points.as_slice() else {
+                    panic!("expected one gauge")
+                };
+                assert_eq!(
+                    (
+                        m.unit.as_str(),
+                        p.start_time_unix_nano,
+                        p.time_unix_nano,
+                        p.value
+                    ),
+                    ("Cel", 0, START, Some(Value::AsDouble(7.5)))
+                );
+            }
+            _ => panic!("incorrect metric descriptor"),
+        }
+    }
 }
 
 /// Scenario: The output channel closes before a nonempty counter cell can be forwarded.
@@ -263,9 +343,30 @@ fn rejects_unknown_dialects_and_multiple_owners() {
             &ctx,
             Config {
                 listening_addr: "127.0.0.1:8125".parse().unwrap(),
-                dialect: Dialect::Statsd
-            }
+                dialect: Dialect::Statsd,
+                gauge_units: GaugeUnits::default(),
+            },
         )
         .is_err()
     );
+}
+
+/// Scenario: Configuration maps a gauge with an invalid wire name, empty unit, or overlong unit.
+/// Guarantees: Invalid descriptors fail static validation, while an explicit dimensionless gauge is accepted with the existing dialect configuration.
+#[test]
+fn validates_gauge_descriptors_before_startup() {
+    for (name, unit, valid) in [
+        ("depth", "1", true),
+        ("bad:name", "1", false),
+        ("depth", "", false),
+        ("depth", "two units", false),
+        ("depth", &"x".repeat(64), false),
+    ] {
+        let raw = serde_json::json!({
+            "listening_addr": "127.0.0.1:8125",
+            "dialect": "statsd",
+            "gauge_units": { (name): unit },
+        });
+        assert_eq!((STATSD_RECEIVER.validate_config)(&raw).is_ok(), valid);
+    }
 }

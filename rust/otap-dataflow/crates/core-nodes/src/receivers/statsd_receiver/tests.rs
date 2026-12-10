@@ -11,6 +11,8 @@ use std::net::Ipv4Addr;
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+mod gauges;
+
 /// Scenario: A StatsD cell is encoded, sent over loopback UDP and admitted by a fresh receiver of the same dialect at a later boundary.
 /// Guarantees: Plain and tagged, sampled DogStatsD counts (including zero) survive, while the remote peer and cell time come from the new receipt.
 #[cfg(feature = "statsd")]
@@ -286,7 +288,10 @@ fn refuses_growth_without_evicting_accepted_counts() {
             ..Default::default()
         }
     );
-    assert_eq!(ingress.cells[&CELL_NS].senders[&PEER]["n"]["id:0"], 4);
+    assert_eq!(
+        ingress.cells[&CELL_NS].senders[&PEER].counters["n"]["id:0"],
+        4
+    );
     assert_eq!(
         ingress
             .observe(PEER, 2 * CELL_NS, b"n:2|c")

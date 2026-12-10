@@ -370,7 +370,7 @@
   {
     "id": "urn:otel:receiver:statsd",
     "category": "Receiver",
-    "description": "Aggregates UDP StatsD counters into ten-second delta sums",
+    "description": "Aggregates UDP StatsD counters and observes explicitly mapped gauges",
     "attributes": {
       "auth": "NONE",
       "feature_flag": "statsd",

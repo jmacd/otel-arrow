@@ -1,14 +1,19 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Dialect, Rejection};
+use super::{Dialect, GaugeUnits, Rejection};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
-pub(super) struct CounterLine<'a> {
+pub(super) struct Line<'a> {
     pub name: &'a str,
     pub tags: Cow<'a, str>,
-    pub count: i64,
+    pub value: Value<'a>,
+}
+
+pub(super) enum Value<'a> {
+    Counter(i64),
+    Gauge(&'a str),
 }
 
 const SCALE: u128 = 1_000_000_000;
@@ -79,7 +84,18 @@ fn tags(text: &str) -> Result<Cow<'_, str>, Rejection> {
     Ok(Cow::Owned(ordered))
 }
 
-pub(super) fn counter(dialect: Dialect, bytes: &[u8]) -> Result<CounterLine<'_>, Rejection> {
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+}
+
+pub(super) fn line<'a>(
+    dialect: Dialect,
+    gauges: &GaugeUnits,
+    bytes: &'a [u8],
+) -> Result<Line<'a>, Rejection> {
     if bytes.len() > 1024 {
         return Err(Rejection::Limit);
     }
@@ -92,20 +108,24 @@ pub(super) fn counter(dialect: Dialect, bytes: &[u8]) -> Result<CounterLine<'_>,
     if name.len() > 128 {
         return Err(Rejection::Limit);
     }
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
-    {
+    if !valid_name(name) {
         return Err(Rejection::Invalid);
     }
-    if fields.next().ok_or(Rejection::Invalid)? != "c" {
-        return Err(Rejection::Unsupported);
-    }
+    let gauge = match (
+        fields.next().ok_or(Rejection::Invalid)?,
+        gauges.0.contains_key(name),
+    ) {
+        ("c", false) => false,
+        ("g", true) => true,
+        _ => return Err(Rejection::Unsupported),
+    };
     let mut rate = None;
     let mut labels = None;
     for field in fields {
         if let Some(text) = field.strip_prefix('@') {
+            if gauge {
+                return Err(Rejection::Unsupported);
+            }
             let n = decimal(text)?;
             if rate.is_some() || !(1..=SCALE).contains(&n) {
                 return Err(Rejection::Invalid);
@@ -124,12 +144,15 @@ pub(super) fn counter(dialect: Dialect, bytes: &[u8]) -> Result<CounterLine<'_>,
         }
     }
     let rate = rate.unwrap_or(SCALE);
-    let count = if !values.contains(':') {
-        weighted(values, rate)?
+    let packed = values.contains(':');
+    if dialect == Dialect::Statsd && packed {
+        return Err(Rejection::Unsupported);
+    }
+    let value = if gauge {
+        Value::Gauge(values)
+    } else if !packed {
+        Value::Counter(weighted(values, rate)?)
     } else {
-        if dialect == Dialect::Statsd {
-            return Err(Rejection::Unsupported);
-        }
         let mut total: Option<i64> = None;
         for (index, v) in values.split(':').enumerate() {
             if index == 32 {
@@ -144,11 +167,11 @@ pub(super) fn counter(dialect: Dialect, bytes: &[u8]) -> Result<CounterLine<'_>,
                 );
             }
         }
-        total.ok_or(Rejection::Invalid)?
+        Value::Counter(total.ok_or(Rejection::Invalid)?)
     };
-    Ok(CounterLine {
+    Ok(Line {
         name,
-        count,
+        value,
         tags: labels.unwrap_or(Cow::Borrowed("")),
     })
 }

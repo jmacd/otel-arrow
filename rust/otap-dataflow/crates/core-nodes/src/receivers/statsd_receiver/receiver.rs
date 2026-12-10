@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{CELL_NS, CounterIngress, CounterIngressError, Dialect};
+use super::{CELL_NS, CounterIngressError, Dialect, GaugeUnits, StatsdIngress};
 use async_trait::async_trait;
 use futures::future::LocalBoxFuture;
 use linkme::distributed_slice;
@@ -34,7 +34,7 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.receiver.statsd",
 );
 
-/// URN of the one-core UDP counter receiver.
+/// URN of the one-core UDP StatsD receiver.
 pub const STATSD_RECEIVER_URN: &str = "urn:otel:receiver:statsd";
 
 #[derive(Deserialize)]
@@ -42,13 +42,15 @@ pub const STATSD_RECEIVER_URN: &str = "urn:otel:receiver:statsd";
 struct Config {
     listening_addr: SocketAddr,
     dialect: Dialect,
+    #[serde(default)]
+    gauge_units: GaugeUnits,
 }
 
-/// Factory for the continuous UDP StatsD counter receiver.
+/// Factory for the continuous UDP StatsD receiver.
 #[allow(unsafe_code)]
 #[otel_arrow_dfe_engine::component_inventory(
     category = Receiver,
-    description = "Aggregates UDP StatsD counters into ten-second delta sums",
+    description = "Aggregates UDP StatsD counters and observes explicitly mapped gauges",
     attributes(protocol = "UDP", auth = "NONE", feature_flag = "statsd")
 )]
 #[distributed_slice(OTAP_RECEIVER_FACTORIES)]
@@ -72,7 +74,7 @@ pub static STATSD_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
 #[metric_set(name = "receiver.statsd")]
 #[derive(Default, Debug, Clone)]
 struct StatsdMetrics {
-    /// Counter lines incorporated into cells (one per packed line).
+    /// Counter and gauge lines incorporated into cells (one per packed line).
     #[metric(unit = "{line}")]
     lines_accepted: Counter<u64>,
     /// Malformed or arithmetically unrepresentable lines.
@@ -84,6 +86,9 @@ struct StatsdMetrics {
     /// Lines refused by syntax-size or active-state limits.
     #[metric(unit = "{line}")]
     lines_limited: Counter<u64>,
+    /// Relative gauge lines received without an established sender/series level.
+    #[metric(unit = "{line}")]
+    lines_unknown_gauge_base: Counter<u64>,
     /// Datagrams entirely refused at the byte limit.
     #[metric(unit = "{datagram}")]
     datagrams_oversized: Counter<u64>,
@@ -111,7 +116,8 @@ struct StatsdMetrics {
 }
 
 struct StatsdReceiver {
-    config: Config,
+    listening_addr: SocketAddr,
+    input: StatsdIngress,
     pressure: LocalReceiverAdmissionState,
     gate: Option<LocalAdmissionGate>,
     received: ReceiverMetrics,
@@ -143,7 +149,8 @@ impl StatsdReceiver {
                 error: e.to_string(),
             })?;
         Ok(Self {
-            config,
+            listening_addr: config.listening_addr,
+            input: StatsdIngress::with_gauge_units(config.dialect, config.gauge_units),
             pressure,
             gate,
             metrics: StatsdMetrics::register(pipeline),
@@ -153,7 +160,6 @@ impl StatsdReceiver {
 
     fn observe(
         &mut self,
-        input: &mut CounterIngress,
         peer: SocketAddr,
         now: u64,
         packet: &[u8],
@@ -171,7 +177,7 @@ impl StatsdReceiver {
             }) {
                 self.metrics.datagrams_throttled.inc();
             } else {
-                match input.observe(peer.ip(), now, packet) {
+                match self.input.observe(peer.ip(), now, packet) {
                     Ok(counts) => {
                         self.metrics.lines_accepted.add(counts.accepted as u64);
                         self.metrics.lines_invalid.add(counts.invalid as u64);
@@ -179,6 +185,9 @@ impl StatsdReceiver {
                             .lines_unsupported
                             .add(counts.unsupported as u64);
                         self.metrics.lines_limited.add(counts.limited as u64);
+                        self.metrics
+                            .lines_unknown_gauge_base
+                            .add(counts.unknown_gauge_base as u64);
                         if counts.accepted != 0 {
                             return Ok((signal, ()));
                         }
@@ -239,7 +248,6 @@ impl StatsdReceiver {
             error: e.to_string(),
             source_detail: String::new(),
         };
-        let mut input = CounterIngress::new(self.config.dialect);
         // A full conventional UDP payload fits even on platforms that report
         // truncation as an I/O error. Apply the smaller parser limit afterwards.
         let mut buf = vec![0; 65536];
@@ -253,12 +261,17 @@ impl StatsdReceiver {
         let _ = utc().map_err(failure)?;
         effects.signal_ready();
         loop {
-            let end = input.next_cell_end();
+            let end = self.input.next_cell_end();
             if let Some(stop) = *deadline
                 && (Instant::now() >= stop || (end.is_none() && send.is_none()))
             {
-                let abandoned =
-                    sending_points + input.cells.values().map(|c| c.series_count).sum::<usize>();
+                let abandoned = sending_points
+                    + self
+                        .input
+                        .cells
+                        .values()
+                        .map(|c| c.series_count)
+                        .sum::<usize>();
                 drop(send);
                 if abandoned != 0 {
                     self.metrics.points_abandoned.add(abandoned as u64);
@@ -319,7 +332,7 @@ impl StatsdReceiver {
                 () = async { if !due { timer.as_mut().await; } }, if armed.is_some() && send.is_none() => {
                     armed = None;
                     let horizon = utc().map_err(failure)?.saturating_sub(1);
-                    if let Some(batch) = input.flush_next(horizon).map_err(failure)? {
+                    if let Some(batch) = self.input.flush_next(horizon).map_err(failure)? {
                         sending_points = batch.num_items();
                         let data = OtapPdata::new(Default::default(), OtapArrowRecords::Metrics(batch).into());
                         send = Some(effects.send_message_with_source_node(data));
@@ -328,7 +341,7 @@ impl StatsdReceiver {
                 item = receive(&mut buf), if deadline.is_none() && send.is_none() => {
                     let (size, peer) = item.map_err(|error| Error::IoError { node: effects.receiver_id(), error })?;
                     let now = utc().map_err(failure)?;
-                    self.observe(&mut input, peer, now, &buf[..size]).map_err(failure)?;
+                    self.observe(peer, now, &buf[..size]).map_err(failure)?;
                     // A forward UTC jump can cross a boundary before the
                     // monotonic timer fires. Service it before another receive.
                     due |= armed.is_some_and(|end| now > end);
@@ -345,7 +358,7 @@ impl local::Receiver<OtapPdata> for StatsdReceiver {
         control: local::ControlChannel<OtapPdata>,
         effects: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
-        let socket = effects.udp_socket(self.config.listening_addr)?;
+        let socket = effects.udp_socket(self.listening_addr)?;
         self.run(
             control,
             effects,
