@@ -46,11 +46,18 @@ Record a closure's event time, epoch and input cut in [recoverable
 state](commits.md) or pin exactly the input that reconstructs them. Unlink
 the contributor from live membership and reverse indexes. A late observation
 before closure can revise an eligible historical pane, not revive the
-contributor. Keep only the baseline, tombstone, child partial or retry state
-still needed by a retained horizon. Once closure is sealed and replay and
-retry cutoffs pass, discard the rows **and** index keys. Enforce older-input
-policy from the durable cutoffs rather than an immortal set of retired
-names. Reclaim closed output groups by the same rule.
+contributor. Its accepted counter contributions stay in the output prefix.
+Keep the closure and any evidence still needed for correction, replay or
+retry; once those obligations pass, enforce older-input policy from the
+durable cutoffs rather than an immortal set of retired names.
+
+A timed-out contributor has **no confirmed closure**. Keep its membership
+in the output epoch's accounting, its input start, last accounted value
+and time, and unresolved gaps. Reclaiming RAM is safe if a checkpoint or
+pinned input can reconstruct that evidence. Forgetting it is safe only
+after a durable new output start and completion of the old epoch's
+correction, replay and retry obligations. Preserve the baselines of
+continuing contributors across that start.
 
 If progress stops, state must stay bounded. Do not delete the only
 predecessor, accept a fresh lifetime total in its place or claim a missing
@@ -59,12 +66,14 @@ backpressure and expose the cause.
 
 ## Pressure case
 
-Keep one service open with a stable writer contributing zero. Under a
-16-writer cap, admit waves of 15 distinct hosts, each adding 1 then going
-absent. After seal and retry cutoffs only the stable writer remains live;
-retained RAM does not grow with wave count. Wave `n`'s sealed cumulative
-total is `15*n`, including after restart. In a separate run, freeze the seal
-and exceed a cap. The pressure outcome leaves prior sealed totals and hard
-bounds intact. Drive progress explicitly as in the [fixture corpus](fixtures.md).
+Keep one service open with a stable writer contributing zero. Under a hard
+16-contributor limit, admit 15 other hosts, each adding 1 then timing out.
+Their contributions still total `15` after restart. A seventeenth identity
+cannot displace one of them just because its marker is no longer visible.
+If the limit is on resident memory alone, spill recoverable evidence and
+charge the storage; at a hard logical limit, refuse or backpressure.
+After a planned output rollover, release eligible disappeared contributors
+and carry the stable writer's baseline. Check the old total and the new
+epoch independently, as in the [fixture corpus](fixtures.md).
 
 [temporal]: ../../crates/core-nodes/src/processors/temporal_reaggregation_processor/README.md

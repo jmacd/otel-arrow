@@ -90,36 +90,51 @@ temporary history must fit the [state limits](limits.md). It can be restored
 from [private commit state](commits.md) or explicitly [retained replay
 ranges](retention.md); a projected service total cannot restore host baselines.
 
-## Prometheus ingress: leave missing starts missing
+## Prometheus ingress and integrator-owned history
 
-This is a separable change to `receiver:prometheus`, not a cache required
-inside every scraper. Follow the [timestamp mapping][mapping] per row.
-Preserve genuine `_created` times. Without one, leave `start_time_unix_nano`
-absent (missing column or null row), even in a batch with known starts.
-`honor_timestamps` selects the end time; an untimestamped sample gets the
-scrape time. Neither that time, target discovery nor process launch proves
-a zero start. Gauges do not acquire a cumulative start.
+The planned [scraper] forwards the target resource, descriptor, labels,
+value and any start time the target reports. Leave `start_time_unix_nano`
+absent on each row without a reported start, even alongside rows with a
+genuine OpenMetrics `_created`. `honor_timestamps` selects the measurement
+time; an untimestamped sample uses scrape time. Whole and chunked responses
+follow the same [timestamp mapping][mapping]. Neither path needs a
+per-series cache or a scrape-completion signal.
 
-The [current receiver][scraper] passes `TargetScraper.start_timestamp_ns`
-through both whole-response and chunked `records_to_otap_with_resource`
-paths; `ensure_cumulative_start_time_unix_nano` supplies the fallback.
-Remove that fallback on both paths without changing target attribution or
-sample timestamps. On upgrade, consumers must accept missing starts or use
-stateful resolution. Restore only demonstrably compatible baselines;
-otherwise begin a new rule generation with fresh baselines. Do not mix
-synthetic and true starts mid-epoch or reinterpret published history.
+Place the cost of state in the **integrator's resolver**, which needs it
+for every input protocol. Prefer a sender's genuine start; validate
+monotonicity even when it is supplied. When it is missing, assemble the
+ordered observations from memory or retained storage before choosing an
+[unknown-start baseline][unknown]. For `907 @ 20s`, `2 @ 30s`, `5 @ 40s`,
+the drop starts a valued baseline `(30,30,2)`. The rate over `(20,30]`
+is unknown; over `(30,40]` it is `0.3/s`. If the `2` instead has a
+genuine start of 25s, `(25,30]` has a measured rate of `0.4/s`. If the
+explicit start was unchanged, report the inconsistency. Do not repair
+it by inventing a start or spreading the decrease over the interval.
 
-For example, A first reports 900 at 10:03 and B first reports 42 at 10:47,
-both without starts. The wire has two absent starts; the ledger has two
-different baseline times. A later 907 contributes 7 even after restart.
-In the same batch C can report 5 at 10:47:30 with `_created=10:47:10`:
-C contributes 5 on that interval. See the [resolver fixture][fixture] and
-the [OTel unknown-start convention][unknown].
+## Inactivity is a gap, not retirement
+
+Track time since the integrator last received a point for the contributor,
+independently of other contributors in the same group. At timeout,
+record the decision and its input cut so recovery reproduces the gap.
+This clock detects silence; sample timestamps determine rates. Publish
+one missing transition, retry it for push, and keep it visible to
+independent pull readers for the visibility period. A new measurement
+can make the series present again. It does not by itself resolve the
+earlier gap. See the [RFC flag rules][gaps].
+
+A scrape omission, a failed scrape and `up=0` do not establish an end
+of series. Defer propagation of `up` through its mapped resource. The
+first policy needs no target-wide scrape inventory.
+For a cumulative aggregate, keep each disappeared contributor's accounted
+value, predecessor and gap evidence recoverable for the output epoch.
+Expiry of a marker's reader visibility does not release that state. Apply
+the [retirement limits](limits.md#retire-by-event-time-not-by-scrape-activity)
+when the integrator advances its own output start.
 
 [stream-id]: ../../crates/core-nodes/src/processors/temporal_reaggregation_processor/identity.rs
 [views]: ../../crates/pdata-views/src/views/metrics.rs
 [ends]: ../../rfcs/0000-metrics-integrator.md#two-ways-a-writer-can-finish
-[fixture]: fixtures.md#resolver
+[gaps]: ../../rfcs/0000-metrics-integrator.md#gaps-and-start-time
 [scraper]: ../../crates/core-nodes/src/receivers/prometheus_receiver/mod.rs
 [mapping]: https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#timestamps
 [unknown]: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time

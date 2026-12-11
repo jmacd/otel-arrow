@@ -284,6 +284,34 @@ that contributor; it cannot erase its earlier history. For a gauge histogram
 with upper bound zero, contributors at -4 and 6 give buckets `[1,1]`.
 Moving the second to -1 gives `[2,0]`; removing the first gives `[1,0]`.
 
+### Contributor timeout and output epoch
+
+Planned acceptance case for the [resolver](resolution.md). Start with two
+cumulative counters with confirmed starts: A has contributed `100`, B `20`.
+Run both branches with the same receipt clock and event-time cutoffs:
+
+| What the integrator observes | Expected result when A adds `3` |
+| --- | --- |
+| B's final `20` arrives with `END_OF_SERIES`. | Total `123`; later silence from B adds no uncertainty. |
+| B sends `20` and disappears without an end. | At B's inactivity deadline publish a no-value marker for B. Total `123` has `UNCERTAIN`, not `NO_RECORDED_VALUE`. |
+
+In the timeout branch, A's traffic cannot refresh B's deadline. Read both
+views at the same cut: the per-writer view shows B's absence; the grouped
+view shows the uncertain total. Lose the per-writer push ACK and retry
+the same transition; two pulls during its visibility period see the same
+marker. Restart the integrator. If B returns at `24`
+with the **same confirmed epoch**, add `4` once: the total is `127`.
+That recovers the change across the gap, not its exact rate in each
+subinterval. Separately, deliver an end marker *after* a gap: expect no
+new gaps after the end, but keep the earlier uncertainty unless evidence
+repairs it. Exercise proposed flags symbolically until assigned.
+
+Repeat with B still missing at output rollover. The old cut retains its
+accounted total and uncertainty. After the new start is durable and the
+old correction/replay/retry horizons pass, B's private evidence can be
+released. A continuing from `103` to `105` contributes `2` to the new
+output epoch. Neither a pull nor expiration of the marker triggers rollover.
+
 ## Window split
 
 Use one source interval `(0,20]`, boundaries at 5, 10 and 20 seconds, and a

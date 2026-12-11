@@ -368,7 +368,9 @@ is no last value to report, use `NO_RECORDED_VALUE | END_OF_SERIES`.
 Add `END_OF_REVISIONS` only if no further revision of that point will be
 produced. An ordinary flush does not end a series. Shutdown notification
 is best effort: a crash, lost export or SDK without this extension can
-leave a reader observing a gap instead.
+leave a reader observing a gap instead. Receiving the end marker explains
+silence **after** its measurement time. It does not repair an earlier gap
+or declare the end of an aggregate to which this writer contributed.
 
 ### Entities
 
@@ -396,22 +398,26 @@ combined with the metric name, retained point attributes, timestamps and
 
 ### Cardinality limits
 
-The integrator avoids maintaining full input cardinality. The output
-`__spatial` is implicit, as it belongs to this instance.  The
+Grouping reduces **output** cardinality. A single output counter can still
+depend on many input series whose histories the integrator must distinguish.
+The output `__spatial` is implicit, as it belongs to this instance. The
 `__temporal` attribute is materialized in the snapshot.
 
 A snapshot retains the full output cardinality, including more than
 2^16 points of one metric type. OTAP's 16-bit metric IDs join metrics
 to points within a batch; they do not number series across the snapshot.
 
-A monotonic counter keeps every accepted contribution in its output
-total for the life of the output epoch. If A contributed `100` and B
-contributed `20`, retiring A leaves `120`. If A instead resets to a known
-zero and contributes `3`, the total becomes `123`. Keep or recover the
-per-writer predecessor needed to distinguish a reset from an increment.
-An UpDownCounter can contribute a measured negative change; disappearance
-alone is not a decrement. A gauge reports a level or absence, not the
-difference from the reader's previous level.
+A monotonic counter keeps every accepted contribution for the life of its
+**output epoch**. After an input series disappears, keep or be able to
+recover its identity, epoch, last accounted value and time, and unresolved
+gaps. This need not keep every raw point in RAM: a checkpoint or retained
+input can supply the evidence. A timeout is not a safe eviction boundary.
+Once the integrator durably starts a new output epoch, it can release
+disappeared contributors' evidence when late correction, replay and retry
+no longer need it. Carry continuing writers' baselines into the new epoch
+so their old totals are not counted again. A gauge's live population can
+shrink on absence; an UpDownCounter can have a measured decrease, but
+disappearance itself is not a decrement.
 
 ### Arrow IPC snapshot representation
 
@@ -454,17 +460,38 @@ permitted by the OpenTelemetry data model, the integrator sets
 unbroken sequence of measurements; this enables overlap detection,
 too.
 
-When an expected reporting interval passes for a previously active series
-without a point or an explicit series end, represent the inferred gap as
-`UNCERTAIN | NO_RECORDED_VALUE`. A late measurement within the acceptance
-window can replace this marker. A timeout describes what the reader has
-observed; it does not declare that the writer ended its epoch.
+The **integrator**, before grouping, detects inactivity per previously
+observed writer and series. If no point arrives for the configured period
+and no `END_OF_SERIES` was received, publish a missing observation:
+`NO_RECORDED_VALUE`, with the proposed `UNCERTAIN` flag for the inferred
+gap. An explicit no-value point also records absence; only `END_OF_SERIES`
+declares a definite end. Push the missing transition at least once; expose
+the same transition to pull readers for a visibility period without
+consuming it on a GET. A timely late observation can revise an open gap.
 
-At the region, west and east are ordinary OTAP inputs to the same integrator.
-If west contributed `7` and east `5` in a five-minute window, a later gap in
-west's series leaves the observed total at `12`. The aggregate can carry
-`UNCERTAIN`, but it has a value. `NO_RECORDED_VALUE` belongs on the missing
-interval. Neither calculation requires a roster of all writers.
+**Uncertainty follows the computation.** Suppose A and B have contributed
+`100` and `20`. B goes silent without an end marker and A adds `3`.
+The aggregate is **`123` with `UNCERTAIN`** wherever B's gap could change
+the answer. It is not `103`, zero, or a no-value point. Downstream stages
+carry that uncertainty into results that depend on the gap. If B's `20`
+had arrived with `END_OF_SERIES`, the same total would be `123` without
+uncertainty from B's *subsequent* silence. A clean end says nothing about
+coverage before it. This computation needs no roster of all possible writers.
+
+The Prometheus receiver should be stateless across scrapes: preserve a
+reported `_created` and leave an unreported start absent. Ordinary
+Prometheus supplies no producer-declared end when a series disappears.
+A measured `up=0` describes target reachability; a missing `up` point is
+itself an absence. Neither ends the associated series. Start with the
+per-series inactivity timeout; resource-wide `up` propagation is future work.
+
+Prefer sender-provided starts. Otherwise the integrator must retain or
+read back timestamped observations for each contributor and reconstruct
+epochs in measurement-time order. Never compute a rate across an unresolved
+reset. A counter falling from `907` at time 20 to `2` at 30 without a
+reported start establishes `(30,30,2)`: the rate over `(20,30]` is unknown.
+If the sender instead reports a genuine start of 25, the `2` belongs to
+`(25,30]`. A decrease with an explicitly unchanged start is inconsistent.
 
 The point value of the identical metric timeseries where
 `start_time_unix_nano` equals `time_unix_nano` is the first

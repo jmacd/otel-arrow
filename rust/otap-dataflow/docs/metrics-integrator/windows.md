@@ -65,6 +65,7 @@ whole child panes must not re-randomize those counts.
 
 | Horizon | What it controls |
 | --- | --- |
+| Contributor inactivity timeout | Time since the integrator last received a point for that series. Expiry publishes a gap for an unterminated series; it neither locates a reset in event time nor releases counter history. |
 | Gauge lookback | Which observations are eligible at the evaluation boundary. |
 | Allowed lateness | How long an event-time window remains open for late observations before the recorded cutoff. |
 | Restatement horizon | How long a negotiated refinement can revise an already sealed cell. |

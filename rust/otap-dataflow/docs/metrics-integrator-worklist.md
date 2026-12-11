@@ -49,6 +49,10 @@ metric set: `processor.metrics_integrator`.
    whole-publication delivery is a separate, optional contract.
 7. **Component name:** use **metrics integrator** for the operator and its
    documentation. The architecture below describes the proposed component.
+8. **Gaps and closure:** the integrator owns per-contributor reset validation,
+   inactivity timeouts and aggregate uncertainty. The Prometheus receiver
+   forwards start evidence statelessly. A received `END_OF_SERIES` explains
+   later silence; a timeout records missing coverage. See the [RFC][gaps].
 
 ## Design map
 
@@ -110,10 +114,27 @@ the same deliverables; a chapter may cover several related items.
   The [offline reader runbook](metrics-integrator/operations.md#manage-an-edge-push-reader)
   covers registration at a retained cut, forward resync and retirement.
   The lifecycle fixture reuses a retired name and rejects its old ACK.
-- [ ] **Extend by capability.** Add gauges and ordinary histograms, broader
-  [recording-rule front ends][rfc] and the independent Prometheus ingress
-  start-time fix. Negotiate progressive refinement, gauge histograms and
-  both sampling modes separately. An ad hoc query service, multi-core routing
-  and Parquet export are outside the first delivery.
+- [ ] **Preserve source evidence (E3).** Keep the Prometheus scraper stateless
+  across scrapes. Preserve `_created` and leave missing starts absent in
+  both whole and chunked responses. Do not ship the scraper-owned history
+  prototype as the resolver.
+- [ ] **Resolve and publish gaps (C1-C2, D2-D4).** Before grouping, validate
+  counter epochs in event time. Record per-series receipt-time expiry in the
+  durable input cut. Publish one missing transition for push and pull. Mark
+  a valued aggregate `UNCERTAIN` if a contributor's gap affects it. Start
+  with timeouts; defer resource-wide `up` propagation and wire assignments
+  for the proposed flags.
+- [ ] **Recover and retire contributor state (C5, F3).** Exercise the
+  [timeout and rollover fixture][timeout-fixture] through restart, a
+  returning writer and a durable change of output epoch. Account for cold
+  storage and lookup cost as well as RAM. Dropping a marker from a read
+  view must not discard the only copy of a counter baseline.
+- [ ] **Extend by capability.** Add gauge and ordinary histogram recording
+  rules and broader [recording-rule front ends][rfc]. Negotiate progressive
+  refinement, gauge histograms and both sampling modes separately.
+  An ad hoc query service, multi-core routing and Parquet export are outside
+  the first delivery.
 
 [rfc]: ../rfcs/0000-query-defined-metric-rules.md
+[gaps]: ../rfcs/0000-metrics-integrator.md#gaps-and-start-time
+[timeout-fixture]: metrics-integrator/fixtures.md#contributor-timeout-and-output-epoch
