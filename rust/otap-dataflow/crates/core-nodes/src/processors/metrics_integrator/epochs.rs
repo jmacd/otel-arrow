@@ -6,9 +6,10 @@
 use super::{InputJournal, InputOrdinal, JournalError, LocalInput, journal::visit_segment};
 use otel_arrow_dfe_pdata_views::views::metrics::Value;
 use otel_arrow_dfe_quiver::segment::SegmentSeq;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{ops::ControlFlow, sync::Arc};
 
+mod inactivity;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -26,9 +27,27 @@ pub struct CounterContributor {
     pub labels: Vec<(String, String)>,
 }
 
-/// Evidence for one contributor. Times are measurement times in Unix nanoseconds.
+/// A durable receipt-clock decision, separate from measurement-time intervals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterTimeout {
+    /// Most recent matching input before the silence.
+    pub last_receipt: InputOrdinal,
+    /// Last valued measurement endpoint before the silence (not the receipt clock).
+    pub last_measurement_unix_nano: u64,
+    /// When the contributor's receipt timeout elapsed, in Unix nanoseconds.
+    pub deadline_unix_nano: u64,
+    /// First clocked input that established the timeout.
+    pub decision: InputOrdinal,
+    /// First subsequent receipt of new valued evidence, if any by the requested cut.
+    /// It can be the decision itself when input arrives after an idle deadline.
+    pub next_valued_receipt: Option<InputOrdinal>,
+}
+
+/// Evidence for one contributor. Measurement times are in Unix nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CounterEvidence {
+    /// Inferred no-value transition in receipt time. It does not declare a measurement reset.
+    Inactivity(CounterTimeout),
     /// A valued unknown-start marker. Its value is a baseline, not an increment.
     Baseline {
         /// Start of the observed sequence.
@@ -49,7 +68,7 @@ pub enum CounterEvidence {
         increase: Value,
         /// `to`, or a younger epoch's start if it cuts this interval short.
         retain_through: u64,
-        /// An explicit absence interrupts coverage between these readings.
+        /// An explicit absence or a receipt timeout interrupts coverage between these readings.
         spans_absence: bool,
     },
     /// No measured change or rate is known over `(from, to]`.
@@ -73,7 +92,7 @@ pub enum CounterEvidence {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Sample {
     start: Option<u64>,
     end: u64,
@@ -83,7 +102,8 @@ struct Sample {
 impl InputJournal {
     /// Resolve a cumulative counter at one accepted cut of a retained genesis prefix.
     /// This embedded operation may finalize WAL data for scanning. It does not publish
-    /// a snapshot, consume a marker, or advance the input bookmark.
+    /// a snapshot, consume a marker, or advance the input bookmark. Receipt-clock
+    /// decisions follow the measurement evidence, in input ordinal order.
     pub async fn resolve_counter_epochs(
         &mut self,
         cut: InputOrdinal,
@@ -120,9 +140,13 @@ impl InputJournal {
                     SegmentSeq::new(raw),
                     0,
                     &mut through,
-                    |_, ordinal, input| {
+                    |_, ordinal, input, clock| {
+                        let cutoff = matches!(input, LocalInput::Cutoff { .. });
                         if let LocalInput::Metrics(metrics) = input {
                             ledger.observe(metrics)?;
+                        }
+                        if let Some(clock) = clock {
+                            ledger.advance_receipts(clock, ordinal, cutoff)?;
                         }
                         Ok(if ordinal == cut {
                             ControlFlow::Break(())
@@ -215,7 +239,10 @@ fn partition(mut samples: Vec<Sample>) -> Result<BTreeMap<u64, Epoch>, JournalEr
     Ok(epochs)
 }
 
-fn resolve(samples: Vec<Sample>) -> Result<Vec<CounterEvidence>, JournalError> {
+fn resolve(
+    samples: Vec<Sample>,
+    gaps_after: &BTreeSet<u64>,
+) -> Result<Vec<CounterEvidence>, JournalError> {
     let mut out = Vec::new();
     let mut covered = None;
     let mut groups = partition(samples)?.into_iter().peekable();
@@ -262,7 +289,10 @@ fn resolve(samples: Vec<Sample>) -> Result<Vec<CounterEvidence>, JournalError> {
                     to: s.end,
                     increase,
                     retain_through,
-                    spans_absence: absent,
+                    // A return can establish a change from its measured predecessor, but
+                    // not the timing inside the gap. A genuinely new known zero has no
+                    // predecessor and does not inherit the previous epoch's gap.
+                    spans_absence: absent || previous.is_some() && gaps_after.contains(&from),
                 });
             }
             covered = Some(retain_through);

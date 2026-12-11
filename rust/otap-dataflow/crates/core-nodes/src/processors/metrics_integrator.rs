@@ -21,7 +21,7 @@ pub use checkpoint::{
     PushReaderGuard, PushReaderStatus,
 };
 pub use counter_pane::CounterRule;
-pub use epochs::{CounterContributor, CounterEvidence};
+pub use epochs::{CounterContributor, CounterEvidence, CounterTimeout};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
@@ -184,6 +184,19 @@ static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
 });
 static HEADER_FINGERPRINT: LazyLock<SchemaFingerprint> =
     LazyLock::new(|| *blake3::hash(b"metrics_integrator.local_input.v1").as_bytes());
+static CLOCK_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
+    let mut fields = HEADER_SCHEMA.fields().to_vec();
+    fields.extend(
+        ["receipt_unix_nano", "inactivity_timeout_nano"]
+            .map(|name| Arc::new(Field::new(name, DataType::UInt64, false))),
+    );
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        HashMap::from([("metrics_integrator.input.version".into(), "2".into())]),
+    ))
+});
+static CLOCK_FINGERPRINT: LazyLock<SchemaFingerprint> =
+    LazyLock::new(|| *blake3::hash(b"metrics_integrator.local_input.v2").as_bytes());
 static CUTOFF_DESCRIPTOR: LazyLock<BundleDescriptor> =
     LazyLock::new(|| BundleDescriptor::new(vec![header_slot()]));
 
@@ -205,12 +218,27 @@ pub struct InputBundle {
     data: Option<OtapRecordBundleAdapter>,
     header: RecordBatch,
     ingestion_time: SystemTime,
+    header_fingerprint: SchemaFingerprint,
+}
+
+#[derive(Clone, Copy)]
+struct ReceiptClock {
+    at: u64,
+    timeout: NonZeroU64,
 }
 
 impl LocalInput {
     /// Attach the writer-assigned ordinal. All metric slots and the header
     /// travel in the same WAL frame and segment manifest entry.
     pub fn into_bundle(self, ordinal: InputOrdinal) -> Result<InputBundle, JournalError> {
+        self.into_bundle_with_clock(ordinal, None)
+    }
+
+    fn into_bundle_with_clock(
+        self,
+        ordinal: InputOrdinal,
+        clock: Option<ReceiptClock>,
+    ) -> Result<InputBundle, JournalError> {
         let (data, cutoff) = match self {
             Self::Metrics(metrics) => {
                 require_metric_table(&metrics)?;
@@ -219,14 +247,20 @@ impl LocalInput {
             }
             Self::Cutoff { boundary_unix_nano } => (None, Some(boundary_unix_nano)),
         };
-        let header = RecordBatch::try_new(
-            Arc::clone(&HEADER_SCHEMA),
-            vec![
-                Arc::new(UInt64Array::from_iter_values([ordinal.0.get()])),
-                Arc::new(UInt64Array::from_iter([cutoff])),
-            ],
-        )
-        .expect("one ordinal and one optional cutoff match the static header schema");
+        let mut columns: Vec<arrow::array::ArrayRef> = vec![
+            Arc::new(UInt64Array::from_iter_values([ordinal.0.get()])),
+            Arc::new(UInt64Array::from_iter([cutoff])),
+        ];
+        let (schema, fingerprint) = if let Some(clock) = clock {
+            for value in [clock.at, clock.timeout.get()] {
+                columns.push(Arc::new(UInt64Array::from_iter_values([value])));
+            }
+            (&*CLOCK_SCHEMA, *CLOCK_FINGERPRINT)
+        } else {
+            (&*HEADER_SCHEMA, *HEADER_FINGERPRINT)
+        };
+        let header = RecordBatch::try_new(Arc::clone(schema), columns)
+            .expect("fixed-width columns match the chosen input header schema");
         let ingestion_time = data
             .as_ref()
             .map_or_else(SystemTime::now, RecordBundle::ingestion_time);
@@ -234,6 +268,7 @@ impl LocalInput {
             data,
             header,
             ingestion_time,
+            header_fingerprint: fingerprint,
         })
     }
 
@@ -243,21 +278,33 @@ impl LocalInput {
         bundle: ReconstructedBundle,
         expected: InputOrdinal,
     ) -> Result<Self, JournalError> {
-        Self::from_tables(bundle.into_payloads(), expected)
+        Self::from_tables(bundle.into_payloads(), expected).map(|(input, _)| input)
     }
 
     fn from_tables(
         mut tables: HashMap<SlotId, RecordBatch>,
         expected: InputOrdinal,
-    ) -> Result<Self, JournalError> {
+    ) -> Result<(Self, Option<ReceiptClock>), JournalError> {
         let header = tables
             .remove(&INTEGRATOR_INPUT_SLOT)
             .ok_or(JournalError::Invalid("missing input header"))?;
-        if header.schema_ref() != &*HEADER_SCHEMA || header.num_rows() != 1 {
+        if header.num_rows() != 1 {
             return Err(JournalError::Invalid(
-                "unsupported input header schema or row count",
+                "expected one integrator input header row",
             ));
         }
+        let clock = if header.schema_ref() == &*HEADER_SCHEMA {
+            None
+        } else if header.schema_ref() == &*CLOCK_SCHEMA {
+            let timeout = header.column(3).as_primitive::<UInt64Type>().value(0);
+            Some(ReceiptClock {
+                at: header.column(2).as_primitive::<UInt64Type>().value(0),
+                timeout: NonZeroU64::new(timeout)
+                    .ok_or(JournalError::Invalid("zero inactivity timeout"))?,
+            })
+        } else {
+            return Err(JournalError::Invalid("unsupported input header schema"));
+        };
         let ordinal = header.column(0).as_primitive::<UInt64Type>();
         let found = ordinal.value(0);
         if found != expected.0.get() {
@@ -268,9 +315,12 @@ impl LocalInput {
             if !tables.is_empty() {
                 return Err(JournalError::Invalid("local cutoff contains metric tables"));
             }
-            return Ok(Self::Cutoff {
-                boundary_unix_nano: cutoff.value(0),
-            });
+            return Ok((
+                Self::Cutoff {
+                    boundary_unix_nano: cutoff.value(0),
+                },
+                clock,
+            ));
         }
         let mut metrics = Metrics::default();
         for (slot, batch) in tables {
@@ -280,7 +330,7 @@ impl LocalInput {
             metrics.set(payload, batch)?;
         }
         require_metric_table(&metrics)?;
-        Ok(Self::Metrics(metrics))
+        Ok((Self::Metrics(metrics), clock))
     }
 }
 
@@ -298,7 +348,7 @@ impl RecordBundle for InputBundle {
     fn payload(&self, slot: SlotId) -> Option<PayloadRef<'_>> {
         if slot == INTEGRATOR_INPUT_SLOT {
             return Some(PayloadRef {
-                schema_fingerprint: *HEADER_FINGERPRINT,
+                schema_fingerprint: self.header_fingerprint,
                 batch: &self.header,
             });
         }

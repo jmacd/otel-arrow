@@ -131,9 +131,8 @@ gap before its baseline intact even if an old packet arrives later.
 
 This operation replays from genesis: it requires the retained prefix and
 accepts up to 4,096 journal records, 4,096 selected observations and 256
-contributors per call. It does not publish an aggregate or infer a timeout
-from empty input. Receipt-time expiry and recovery after releasing the raw
-prefix are separate worklist items.
+contributors per call. Recovery after releasing the raw prefix is a separate
+worklist item.
 
 ## Inactivity is a gap, not retirement
 
@@ -145,6 +144,28 @@ one missing transition, retry it for push, and keep it visible to
 independent pull readers for the visibility period. A new measurement
 can make the series present again. It does not by itself resolve the
 earlier gap. See the [RFC flag rules][gaps].
+
+The embedded journal's `admit_with_inactivity` records the integrator's
+receipt clock and a positive timeout alongside each input. Use it from
+genesis, on metrics and on idle cutoffs. The ordinary journal retains its
+original untimed format. Reopening preserves the clock profile; a backwards
+clock or policy change is rejected before admission. When late packets with
+mixed starts make the live epoch ambiguous, the clock uses the same epoch
+resolver as the rates. A cut requiring more than 262,144 rows of such
+rescans returns an error rather than publishing partial evidence.
+
+At a clocked cutoff, a contributor is overdue when its deadline is reached.
+A data receipt at that exact time can refresh it first; a later receipt
+records the missed deadline even without an intervening cutoff. Each
+timeout identifies the last receipt, its deadline, the deciding ordinal and
+any subsequent receipt that rearmed it by the requested cut. Repeated idle
+cutoffs, backfill and retries do not rearm a missing series. A new valued
+observation rearms it; an explicit absence disarms it. A return in the
+same epoch preserves the measured increment and flags the edge from the
+last measured predecessor as spanning an absence. A receipt deadline is
+not an event-time endpoint for rate calculations. These decisions are
+available to the embedded reader; push/pull publication and propagation to
+grouped results remain pending.
 
 A scrape omission, a failed scrape and `up=0` do not establish an end
 of series. Defer propagation of `up` through its mapped resource. The

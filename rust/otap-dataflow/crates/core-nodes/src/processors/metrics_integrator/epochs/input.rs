@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS, metric_records};
-use super::{CounterContributor, CounterEvidence, JournalError, Sample};
+use super::super::{InputOrdinal, ReceiptClock};
+use super::{CounterContributor, CounterEvidence, JournalError, Sample, inactivity::Receipts};
 use otel_arrow_dfe_pdata::{otap::Metrics, views::otap::OtapMetricsView};
 use otel_arrow_dfe_pdata_views::views::{
     common::{AnyValueView, AttributeView, InstrumentationScopeView},
@@ -14,11 +15,18 @@ use otel_arrow_dfe_pdata_views::views::{
 };
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+struct Series {
+    samples: Vec<Sample>,
+    receipts: Option<Box<Receipts>>,
+}
+
 pub(super) struct Ledger {
     name: String,
     unit: String,
     points: usize,
-    series: BTreeMap<CounterContributor, Vec<Sample>>,
+    remaining_repartition_rows: usize,
+    series: BTreeMap<CounterContributor, Series>,
 }
 
 fn text(bytes: &[u8]) -> Result<&str, JournalError> {
@@ -90,6 +98,7 @@ impl Ledger {
             name: name.into(),
             unit: unit.into(),
             points: 0,
+            remaining_repartition_rows: 64 * MAX_SOURCE_CELLS,
             series: BTreeMap::new(),
         })
     }
@@ -185,15 +194,38 @@ impl Ledger {
                                 "cumulative contributor capacity exceeded",
                             ));
                         }
-                        self.series.entry(key).or_default().push(Sample {
+                        let series = self.series.entry(key).or_default();
+                        let sample = Sample {
                             start: (start != 0).then_some(start),
                             end,
                             value,
-                        });
+                        };
+                        series.samples.push(sample);
                         self.points += 1;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn advance_receipts(
+        &mut self,
+        clock: ReceiptClock,
+        ordinal: InputOrdinal,
+        cutoff: bool,
+    ) -> Result<(), JournalError> {
+        for series in self.series.values_mut() {
+            series
+                .receipts
+                .get_or_insert_with(Default::default)
+                .advance(
+                    clock,
+                    ordinal,
+                    cutoff,
+                    &series.samples,
+                    &mut self.remaining_repartition_rows,
+                )?;
         }
         Ok(())
     }
@@ -203,7 +235,25 @@ impl Ledger {
     ) -> Result<BTreeMap<CounterContributor, Vec<CounterEvidence>>, JournalError> {
         self.series
             .into_iter()
-            .map(|(k, s)| Ok((k, super::resolve(s)?)))
+            .map(|(k, s)| {
+                let gaps_after = s
+                    .receipts
+                    .iter()
+                    .flat_map(|r| &r.history)
+                    .filter(|gap| gap.next_valued_receipt.is_some())
+                    .map(|gap| gap.last_measurement_unix_nano)
+                    .collect();
+                let mut evidence = super::resolve(s.samples, &gaps_after)?;
+                if let Some(receipts) = s.receipts {
+                    evidence.extend(
+                        receipts
+                            .history
+                            .into_iter()
+                            .map(CounterEvidence::Inactivity),
+                    );
+                }
+                Ok((k, evidence))
+            })
             .collect()
     }
 }

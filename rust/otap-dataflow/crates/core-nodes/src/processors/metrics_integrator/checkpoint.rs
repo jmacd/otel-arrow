@@ -1325,7 +1325,7 @@ impl FirstCounter {
                         0
                     },
                     &mut through,
-                    |at, ordinal, input| {
+                    |at, ordinal, input, _clock| {
                         let newly_admitted = Some(ordinal) > previous_cut;
                         match input {
                             LocalInput::Metrics(metrics) => {

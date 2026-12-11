@@ -121,8 +121,9 @@ the same deliverables; a chapter may cover several related items.
 - [ ] **Resolve and publish gaps (C1-C2, D2-D4).** Before grouping, validate
   counter epochs in event time. The [embedded resolver][resolver] recovers
   baselines, intervals and gaps at a retained journal cut; the registered
-  rules still consume deltas. Next, record per-series receipt-time expiry
-  in the durable input cut. Publish one missing transition for push and pull. Mark
+  rules still consume deltas. The embedded clocked journal now reproduces
+  per-series receipt-time expiry and returns at the same input cut. Next,
+  publish the missing transition for push and pull. Mark
   a valued aggregate `UNCERTAIN` if a contributor's gap affects it. Start
   with timeouts; defer resource-wide `up` propagation and wire assignments
   for the proposed flags.
