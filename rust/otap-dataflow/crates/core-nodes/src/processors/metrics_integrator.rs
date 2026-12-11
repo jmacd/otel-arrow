@@ -7,6 +7,7 @@
 
 mod checkpoint;
 mod counter_pane;
+mod epochs;
 #[cfg(feature = "metrics-integrator")]
 mod factory;
 #[cfg(feature = "metrics-integrator")]
@@ -20,6 +21,7 @@ pub use checkpoint::{
     PushReaderGuard, PushReaderStatus,
 };
 pub use counter_pane::CounterRule;
+pub use epochs::{CounterContributor, CounterEvidence};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;

@@ -119,8 +119,10 @@ the same deliverables; a chapter may cover several related items.
   loopback fixture covers mixed starts, a falling counter and disappearing
   series in both whole and chunked scrapes.
 - [ ] **Resolve and publish gaps (C1-C2, D2-D4).** Before grouping, validate
-  counter epochs in event time. Record per-series receipt-time expiry in the
-  durable input cut. Publish one missing transition for push and pull. Mark
+  counter epochs in event time. The [embedded resolver][resolver] recovers
+  baselines, intervals and gaps at a retained journal cut; the registered
+  rules still consume deltas. Next, record per-series receipt-time expiry
+  in the durable input cut. Publish one missing transition for push and pull. Mark
   a valued aggregate `UNCERTAIN` if a contributor's gap affects it. Start
   with timeouts; defer resource-wide `up` propagation and wire assignments
   for the proposed flags.
@@ -138,3 +140,4 @@ the same deliverables; a chapter may cover several related items.
 [rfc]: ../rfcs/0000-query-defined-metric-rules.md
 [gaps]: ../rfcs/0000-metrics-integrator.md#gaps-and-start-time
 [timeout-fixture]: metrics-integrator/fixtures.md#contributor-timeout-and-output-epoch
+[resolver]: metrics-integrator/resolution.md#embedded-cumulative-counter-resolver

@@ -111,6 +111,30 @@ genuine start of 25s, `(25,30]` has a measured rate of `0.4/s`. If the
 explicit start was unchanged, report the inconsistency. Do not repair
 it by inventing a start or spreading the decrease over the interval.
 
+### Embedded cumulative counter resolver
+
+[`InputJournal::resolve_counter_epochs`][resolver] reads one accepted
+input prefix, including after restart. Select a cumulative monotonic Sum
+by name and unit. The result keeps `service.name`, `service.instance.id`,
+scope name/version and all string point labels separate. It supports
+nonnegative integers and finite nonnegative doubles without converting
+integers to floating point. The registered edge and regional recording
+rules still accept deltas.
+
+The result distinguishes a valued baseline, a measured interval, an
+uncovered interval, an explicit absence and an overlap diagnostic. An
+interval spanning an absence carries that evidence with its change.
+A genuine younger start clips an older crossing interval: the result
+keeps the original change and duration plus the end of the retained
+prefix for the window allocator. A missing-start decrease leaves the
+gap before its baseline intact even if an old packet arrives later.
+
+This operation replays from genesis: it requires the retained prefix and
+accepts up to 4,096 journal records, 4,096 selected observations and 256
+contributors per call. It does not publish an aggregate or infer a timeout
+from empty input. Receipt-time expiry and recovery after releasing the raw
+prefix are separate worklist items.
+
 ## Inactivity is a gap, not retirement
 
 Track time since the integrator last received a point for the contributor,
@@ -138,3 +162,4 @@ when the integrator advances its own output start.
 [scraper]: ../../crates/core-nodes/src/receivers/prometheus_receiver/mod.rs
 [mapping]: https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#timestamps
 [unknown]: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
+[resolver]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs.rs
