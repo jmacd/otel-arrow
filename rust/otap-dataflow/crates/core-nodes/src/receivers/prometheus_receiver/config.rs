@@ -53,7 +53,8 @@ pub struct Config {
     #[serde(default = "default_metrics_path")]
     pub metrics_path: String,
 
-    /// Whether explicit sample timestamps in the payload are preserved.
+    /// Whether explicit sample timestamps are preserved rather than replaced with scrape time.
+    /// This does not change a series' reported or absent start time.
     #[serde(default = "default_true")]
     pub honor_timestamps: bool,
 

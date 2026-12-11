@@ -284,33 +284,19 @@ pub(crate) fn resolve_response_format(content_type: Option<&str>) -> Format {
 // MetricsView once https://github.com/prometheus/scrape.rs/issues/28 lands.
 /// Converts a decoded [`OtapMetricRecords`] batch into [`OtapArrowRecords::Metrics`].
 ///
-/// When `honor_timestamps` is `false`, sample timestamps on metric data point tables are
-/// overwritten with `scrape_timestamp_ms` so endpoint-provided timestamps are ignored.
-#[cfg(test)]
-pub(crate) fn records_to_otap(
+/// `honor_timestamps` controls measurement times. Preserve each start as decoded,
+/// including a missing column or a null when only some series report a start.
+fn records_to_otap(
     records: &OtapMetricRecords,
     honor_timestamps: bool,
     scrape_timestamp_ms: i64,
-) -> Result<OtapArrowRecords, otel_arrow_dfe_pdata::error::Error> {
-    records_to_otap_with_resource(records, honor_timestamps, scrape_timestamp_ms, None, None)
-}
-
-/// Converts a decoded [`OtapMetricRecords`] batch into [`OtapArrowRecords::Metrics`], optionally
-/// populating missing cumulative `start_time_unix_nano` columns and target `ResourceAttrs`.
-pub(crate) fn records_to_otap_with_resource(
-    records: &OtapMetricRecords,
-    honor_timestamps: bool,
-    scrape_timestamp_ms: i64,
-    default_start_timestamp_ns: Option<i64>,
     resource_transform: Option<&AttributesTransform>,
 ) -> Result<OtapArrowRecords, otel_arrow_dfe_pdata::error::Error> {
     let mut store = Metrics::new();
     let scrape_timestamp_ns = scrape_timestamp_ms.saturating_mul(1_000_000);
-    let univariate_batch =
-        records.get(prometheus_expfmt::arrow::MetricPayloadType::UnivariateMetrics);
     for (payload_type, batch) in records.iter() {
         if let Ok(wire_type) = ArrowPayloadType::try_from(payload_type.as_i32()) {
-            let mut batch = if !honor_timestamps && is_metric_data_point_table(wire_type) {
+            let batch = if !honor_timestamps && is_metric_data_point_table(wire_type) {
                 // NOTE: `DecodeOptions::with_timestamp_ms` only populates untimestamped samples,
                 // so `honor_timestamps: false` must replace the `time_unix_nano` column while
                 // keeping `honor_timestamps: true` zero-allocation via `RecordBatch::clone`.
@@ -318,18 +304,6 @@ pub(crate) fn records_to_otap_with_resource(
             } else {
                 batch.clone()
             };
-            if let Some(start_ts_ns) = default_start_timestamp_ns
-                && is_metric_data_point_table(wire_type)
-            {
-                let clamped_start_ns =
-                    start_ts_ns.min(scrape_timestamp_ns.saturating_sub(1_000_000));
-                batch = ensure_cumulative_start_time_unix_nano(
-                    wire_type,
-                    &batch,
-                    univariate_batch,
-                    clamped_start_ns,
-                )?;
-            }
             store.set(wire_type, batch)?;
         }
     }
@@ -382,119 +356,6 @@ const fn is_metric_data_point_table(payload_type: ArrowPayloadType) -> bool {
     )
 }
 
-/// Populates `start_time_unix_nano` on cumulative metric data points when the exposition payload
-/// omits `_created` timestamps (such as Prometheus text `0.0.4`).
-fn ensure_cumulative_start_time_unix_nano(
-    payload_type: ArrowPayloadType,
-    batch: &arrow::record_batch::RecordBatch,
-    univariate_batch: Option<&arrow::record_batch::RecordBatch>,
-    start_timestamp_ns: i64,
-) -> Result<arrow::record_batch::RecordBatch, otel_arrow_dfe_pdata::error::Error> {
-    if batch.num_rows() == 0 {
-        return Ok(batch.clone());
-    }
-    let schema = batch.schema();
-    if schema
-        .index_of(otel_arrow_dfe_pdata::schema::consts::START_TIME_UNIX_NANO)
-        .is_ok()
-    {
-        return Ok(batch.clone());
-    }
-    let Ok(parent_idx) = schema.index_of(otel_arrow_dfe_pdata::schema::consts::PARENT_ID) else {
-        return Ok(batch.clone());
-    };
-    let tz: Option<Arc<str>> = schema
-        .index_of(otel_arrow_dfe_pdata::schema::consts::TIME_UNIX_NANO)
-        .ok()
-        .and_then(|idx| match schema.field(idx).data_type() {
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, tz) => {
-                tz.clone()
-            }
-            _ => None,
-        })
-        .or_else(|| Some("UTC".into()));
-
-    let (start_col, nullable): (arrow::array::ArrayRef, bool) =
-        if payload_type == ArrowPayloadType::NumberDataPoints {
-            // MetricType::Sum == 2; Gauge == 1. Only cumulative Sum rows receive a start timestamp.
-            let metric_types = univariate_batch
-                .and_then(|ub| ub.column_by_name(otel_arrow_dfe_pdata::schema::consts::METRIC_TYPE))
-                .and_then(|col| col.as_any().downcast_ref::<arrow::array::UInt8Array>());
-            let parent_ids = batch
-                .column(parent_idx)
-                .as_any()
-                .downcast_ref::<arrow::array::UInt16Array>();
-            if let (Some(metric_types), Some(parent_ids)) = (metric_types, parent_ids) {
-                let mut any_sum = false;
-                let mut all_sum = true;
-                for i in 0..parent_ids.len() {
-                    let pid = parent_ids.value(i) as usize;
-                    let is_sum = pid < metric_types.len() && metric_types.value(pid) == 2;
-                    any_sum |= is_sum;
-                    all_sum &= is_sum;
-                }
-                if !any_sum {
-                    return Ok(batch.clone());
-                }
-                if all_sum {
-                    let mut arr = arrow::array::TimestampNanosecondArray::from_value(
-                        start_timestamp_ns,
-                        batch.num_rows(),
-                    );
-                    if let Some(ref tz) = tz {
-                        arr = arr.with_timezone(Arc::clone(tz));
-                    }
-                    (Arc::new(arr), false)
-                } else {
-                    let mut arr: arrow::array::TimestampNanosecondArray = (0..parent_ids.len())
-                        .map(|i| {
-                            let pid = parent_ids.value(i) as usize;
-                            (pid < metric_types.len() && metric_types.value(pid) == 2)
-                                .then_some(start_timestamp_ns)
-                        })
-                        .collect();
-                    if let Some(ref tz) = tz {
-                        arr = arr.with_timezone(Arc::clone(tz));
-                    }
-                    (Arc::new(arr), true)
-                }
-            } else {
-                return Ok(batch.clone());
-            }
-        } else {
-            let mut arr = arrow::array::TimestampNanosecondArray::from_value(
-                start_timestamp_ns,
-                batch.num_rows(),
-            );
-            if let Some(ref tz) = tz {
-                arr = arr.with_timezone(Arc::clone(tz));
-            }
-            (Arc::new(arr), false)
-        };
-
-    let insert_idx = parent_idx + 1;
-    let mut fields: Vec<arrow::datatypes::FieldRef> = schema.fields().iter().cloned().collect();
-    fields.insert(
-        insert_idx,
-        Arc::new(arrow::datatypes::Field::new(
-            otel_arrow_dfe_pdata::schema::consts::START_TIME_UNIX_NANO,
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, tz),
-            nullable,
-        )),
-    );
-    let mut columns = batch.columns().to_vec();
-    columns.insert(insert_idx, start_col);
-    let new_schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    ));
-    arrow::record_batch::RecordBatch::try_new(new_schema, columns).map_err(|err| {
-        otel_arrow_dfe_pdata::error::Error::UnexpectedRecordBatchState {
-            reason: err.to_string(),
-        }
-    })
-}
-
 // TODO(bwplotka): Remove post-decode timestamp column replacement once
 // DecodeOptions::with_honor_timestamps lands in https://github.com/prometheus/scrape.rs/issues/33.
 fn override_time_unix_nano(
@@ -535,7 +396,6 @@ struct TargetScraper {
     accept_header: &'static str,
     honor_timestamps: bool,
     max_data_points_per_batch: usize,
-    start_timestamp_ns: i64,
     decoder: ArrowDecoder,
 }
 
@@ -551,18 +411,12 @@ impl TargetScraper {
                 error: format!("failed to build HTTP scrape client: {err}"),
                 source_detail: String::new(),
             })?;
-        // Subtract 1s from scraper creation time so the first scrape at `initial_delay = 0s`
-        // strictly satisfies `start_time_unix_nano < time_unix_nano` on cumulative metrics.
-        let start_timestamp_ns = current_timestamp_ms()
-            .saturating_sub(1_000)
-            .saturating_mul(1_000_000);
         Ok(Self {
             client,
             job_name: config.job_name.clone(),
             accept_header: build_accept_header(config.enable_open_metrics),
             honor_timestamps: config.honor_timestamps,
             max_data_points_per_batch: config.max_data_points_per_batch,
-            start_timestamp_ns,
             decoder: ArrowDecoder::new(),
         })
     }
@@ -680,8 +534,7 @@ impl TargetScraper {
                             &records,
                             self.honor_timestamps,
                             scrape_timestamp_ms,
-                            Some(self.start_timestamp_ns),
-                            Some(&resource_transform),
+                            &resource_transform,
                             &mut drain_deadline,
                             ctrl_msg_recv,
                             effect_handler,
@@ -728,8 +581,7 @@ impl TargetScraper {
                                 &records,
                                 self.honor_timestamps,
                                 scrape_timestamp_ms,
-                                Some(self.start_timestamp_ns),
-                                Some(&resource_transform),
+                                &resource_transform,
                                 &mut drain_deadline,
                                 ctrl_msg_recv,
                                 effect_handler,
@@ -923,8 +775,7 @@ async fn send_decoded_records(
     records: &OtapMetricRecords,
     honor_timestamps: bool,
     scrape_timestamp_ms: i64,
-    default_start_timestamp_ns: Option<i64>,
-    resource_transform: Option<&AttributesTransform>,
+    resource_transform: &AttributesTransform,
     drain_deadline: &mut Option<StdInstant>,
     ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
     effect_handler: &local::EffectHandler<OtapPdata>,
@@ -935,12 +786,11 @@ async fn send_decoded_records(
     {
         return SendOutcome::DrainTimedOut(deadline);
     }
-    let otap = match records_to_otap_with_resource(
+    let otap = match records_to_otap(
         records,
         honor_timestamps,
         scrape_timestamp_ms,
-        default_start_timestamp_ns,
-        resource_transform,
+        Some(resource_transform),
     ) {
         Ok(otap) => otap,
         Err(err) => {
@@ -1026,6 +876,8 @@ async fn send_decoded_records(
 
 #[cfg(test)]
 mod tests {
+    mod start_times;
+
     use super::*;
     use otel_arrow_dfe_engine::control::{RuntimeControlMsg, runtime_ctrl_msg_channel};
     use otel_arrow_dfe_engine::local::receiver::Receiver as _;
@@ -1034,6 +886,7 @@ mod tests {
         setup_test_runtime, test_node, test_pipeline_runtime_services,
     };
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+    use otel_arrow_dfe_pdata::schema::consts::START_TIME_UNIX_NANO;
     use otel_arrow_dfe_pdata::testing::round_trip::otap_to_otlp;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use std::collections::HashMap;
@@ -1047,6 +900,16 @@ mod tests {
         effect_handler: local::EffectHandler<OtapPdata>,
         out_rx: otel_arrow_dfe_channel::mpsc::Receiver<OtapPdata>,
         runtime_ctrl_rx: otel_arrow_dfe_engine::control::RuntimeCtrlMsgReceiver<OtapPdata>,
+    }
+
+    fn assert_missing_starts(otap: &OtapArrowRecords, kind: ArrowPayloadType) {
+        let points = otap.get(kind).expect("scraped data point table");
+        assert!(
+            points
+                .column_by_name(START_TIME_UNIX_NANO)
+                .is_none_or(|starts| starts.null_count() == points.num_rows()),
+            "unexpected start time in {kind:?}"
+        );
     }
 
     fn build_test_harness(channel_capacity: usize) -> TestReceiverHarness {
@@ -1286,8 +1149,8 @@ mod tests {
         assert_eq!(decoded.num_metrics(), 4);
         assert_eq!(decoded.num_data_points(), 4);
 
-        let otap =
-            records_to_otap(&decoded, true, 1_700_000_000_000).expect("records_to_otap succeeds");
+        let otap = records_to_otap(&decoded, true, 1_700_000_000_000, None)
+            .expect("records_to_otap succeeds");
         let otlp = otap_to_otlp(&otap);
         let OtlpProtoMessage::Metrics(metrics_data) = otlp else {
             panic!("expected OtlpProtoMessage::Metrics");
@@ -1304,7 +1167,7 @@ mod tests {
     /// Scenario: a target serves four metrics with `max_data_points_per_batch = 1` while the
     /// downstream channel has capacity 1 on the same single-threaded `LocalSet`.
     /// Guarantees: chunk sending awaits downstream capacity instead of dropping batches so all
-    /// four chunks arrive in full before shutdown.
+    /// four chunks arrive in full before shutdown with unreported starts still absent.
     #[test]
     fn awaits_downstream_capacity_across_streamed_chunks() {
         let (rt, local) = setup_test_runtime();
@@ -1362,6 +1225,10 @@ mod tests {
                     .await
                     .expect("chunk arrives before timeout")
                     .expect("downstream channel stays open");
+                assert_missing_starts(
+                    pdata.payload_ref().otap_ref().unwrap(),
+                    ArrowPayloadType::NumberDataPoints,
+                );
                 received_points += pdata.num_items();
             }
             assert_eq!(received_points, 4);
@@ -1487,7 +1354,7 @@ mod tests {
     /// `true` and `false` (including through `PrometheusReceiver`).
     /// Guarantees: `honor_timestamps = true` preserves the endpoint's wire timestamps, whereas
     /// `honor_timestamps = false` overwrites every metric data point timestamp with the scrape
-    /// timestamp.
+    /// timestamp. Neither setting supplies an absent start time.
     #[test]
     fn applies_honor_timestamps_setting_across_metric_types() {
         use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
@@ -1523,7 +1390,7 @@ mod tests {
             (true, (wire_ts_ms as u64) * 1_000_000),
             (false, (scrape_ts_ms as u64) * 1_000_000),
         ] {
-            let otap = records_to_otap(&decoded, honor_timestamps, scrape_ts_ms)
+            let otap = records_to_otap(&decoded, honor_timestamps, scrape_ts_ms, None)
                 .expect("records_to_otap succeeds");
             let OtlpProtoMessage::Metrics(metrics_data) = otap_to_otlp(&otap) else {
                 panic!("expected OtlpProtoMessage::Metrics");
@@ -1613,6 +1480,13 @@ mod tests {
                 .payload_ref()
                 .otap_ref()
                 .expect("OTAP arrow records");
+            for kind in [
+                ArrowPayloadType::NumberDataPoints,
+                ArrowPayloadType::HistogramDataPoints,
+                ArrowPayloadType::SummaryDataPoints,
+            ] {
+                assert_missing_starts(otap, kind);
+            }
             let OtlpProtoMessage::Metrics(metrics_data) = otap_to_otlp(otap) else {
                 panic!("expected OtlpProtoMessage::Metrics");
             };
@@ -1651,8 +1525,7 @@ mod tests {
     /// Scenario: `PrometheusReceiver` scrapes a target with `job_name = "avalanche"` and
     /// downstream pipeline processors upsert cluster and GCP resource attributes.
     /// Guarantees: `service.name`, `service.instance.id`, and downstream resource attributes are
-    /// attached to the decoded `ResourceMetrics` batch, and cumulative metrics receive a valid
-    /// `start_time_unix_nano < time_unix_nano`.
+    /// attached to the `ResourceMetrics` batch without supplying a start time for either series.
     #[test]
     fn attaches_target_resource_attributes_and_supports_downstream_resource_upserts() {
         use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value as AnyVal;
@@ -1667,7 +1540,6 @@ mod tests {
 
         let mut decoder = ArrowDecoder::new();
         let scrape_ts_ms = 1_700_000_005_000_i64;
-        let start_ts_ns = 1_700_000_000_000_000_000_i64;
         let opts = DecodeOptions::new().with_timestamp_ms(scrape_ts_ms);
         let decoded = decoder
             .decode(payload.as_bytes(), &Format::TEXT, &opts)
@@ -1675,14 +1547,8 @@ mod tests {
 
         let target_url = Url::parse("http://10.52.2.15:9001/metrics").expect("valid url");
         let target_transform = build_target_resource_transform("avalanche", &target_url);
-        let mut otap = records_to_otap_with_resource(
-            &decoded,
-            true,
-            scrape_ts_ms,
-            Some(start_ts_ns),
-            Some(&target_transform),
-        )
-        .expect("records_to_otap_with_resource succeeds");
+        let mut otap = records_to_otap(&decoded, true, scrape_ts_ms, Some(&target_transform))
+            .expect("records_to_otap succeeds");
 
         let downstream_transform =
             AttributesTransform::default().with_upsert(UpsertTransform::new(BTreeMap::from([
@@ -1743,7 +1609,7 @@ mod tests {
         {
             match metric.data.as_ref().expect("metric data") {
                 Data::Sum(sum) => {
-                    assert_eq!(sum.data_points[0].start_time_unix_nano, start_ts_ns as u64);
+                    assert_eq!(sum.data_points[0].start_time_unix_nano, 0);
                 }
                 Data::Gauge(gauge) => {
                     assert_eq!(gauge.data_points[0].start_time_unix_nano, 0);

@@ -92,7 +92,7 @@ ranges](retention.md); a projected service total cannot restore host baselines.
 
 ## Prometheus ingress and integrator-owned history
 
-The planned [scraper] forwards the target resource, descriptor, labels,
+The [scraper] forwards the target resource, descriptor, labels,
 value and any start time the target reports. Leave `start_time_unix_nano`
 absent on each row without a reported start, even alongside rows with a
 genuine OpenMetrics `_created`. `honor_timestamps` selects the measurement

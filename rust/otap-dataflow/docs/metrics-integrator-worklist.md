@@ -114,10 +114,10 @@ the same deliverables; a chapter may cover several related items.
   The [offline reader runbook](metrics-integrator/operations.md#manage-an-edge-push-reader)
   covers registration at a retained cut, forward resync and retirement.
   The lifecycle fixture reuses a retired name and rejects its old ACK.
-- [ ] **Preserve source evidence (E3).** Keep the Prometheus scraper stateless
-  across scrapes. Preserve `_created` and leave missing starts absent in
-  both whole and chunked responses. Do not ship the scraper-owned history
-  prototype as the resolver.
+- [x] **Preserve source evidence (E3).** The Prometheus scraper forwards
+  reported `_created` times and leaves unreported starts absent. Its
+  loopback fixture covers mixed starts, a falling counter and disappearing
+  series in both whole and chunked scrapes.
 - [ ] **Resolve and publish gaps (C1-C2, D2-D4).** Before grouping, validate
   counter epochs in event time. Record per-series receipt-time expiry in the
   durable input cut. Publish one missing transition for push and pull. Mark
