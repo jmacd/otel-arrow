@@ -23,19 +23,54 @@ metrics collection pipelines, including environments with mixed
 aggregation temporality. The integrator is required to perform
 safe/correct cardinality reduction for high-cardinality inputs.
 
-The OpenTelemetry Metrics SDK defines a MetricReader interface for
-SDKs to support periodic push-based readers mixed with on-demand
-pull-based readers, with independent control over what each reader
-through its Views specification. Metrics collection has the same
-demands that are placed on the SDK MetricReader and Views interfaces;
-to support multiple readers with independently varying aggregation,
-interval, and metric rename settings. SDKs are defined as
-[single-writers][SINGLEWRITER] automatically, which makes this task
-relatively simple. The integrator general has a more difficult task of
-re-establishing the single-writer property for itself after dealing
-with multiple writers.
+[OpenTelemetry SDK Views][sdk-views] let an application select instruments,
+choose an aggregation and keep the attributes that identify each output
+series. The integrator applies that idea in the collector: its inputs are
+already metric streams from many writers rather than measurements from one
+process. It must resolve each writer's contributions before projecting away
+its identity, so that the collector is the [single writer][SINGLEWRITER]
+of the resulting stream. Independent readers can then push or pull it.
+
+The [Lightstep Go metrics SDK][lightstep-sdk] illustrates how accepting
+deltas makes retirement possible. A synchronous counter accepts increments.
+At collection the SDK [merges the increments since the previous
+collection][lightstep-accumulators] into the aggregate. It can then
+[retire an idle input record][lightstep-records] while its [cumulative
+collector][lightstep-collectors] keeps the total. The next increment
+can be added without looking up the retired record's last value.
+
+**The requirement is to limit state under cardinality churn and retire
+identities without losing or double-counting accepted contributions.**
+One implementation feeds interval deltas into grouping, even for
+cumulative output. Native deltas already describe a change. For cumulative
+inputs, the resolver retains or recovers each writer's predecessor, emits
+the measured change, and reports gaps separately. Converting to deltas
+moves that state to the resolver; it does not eliminate it.
+
+A direct cumulative implementation could instead keep each live writer's
+accounted contribution and a subtotal for closed epochs. Folding a final
+contribution into that subtotal preserves the number, but does not by itself
+make the writer safe to forget: a retry must not add it again. A timeout
+leaves the epoch open. If a silent writer returns at `24`, the service total
+alone cannot tell whether it already includes `20` from that writer.
+
+**A cardinality limit controls admission; retirement makes room for new
+identities as old ones disappear.** For example, short-lived pods can
+leave a collector with one service counter but thousands of pod
+baselines. Either implementation must enforce [state limits][limits] before
+and after grouping. If no identity can be safely reclaimed at the hard
+limit, apply backpressure. To retire silent writers, the integrator needs
+an orderly reset of its own: a [durable output-epoch rollover](#cardinality-limits)
+that readers can see in the cumulative start timestamp. This is a
+requirement of the integrator, not a reset policy prescribed by SDK Views.
 
 [SINGLEWRITER]: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#single-writer
+[sdk-views]: https://opentelemetry.io/docs/specs/otel/metrics/sdk/#view
+[limits]: ../docs/metrics-integrator/limits.md
+[lightstep-sdk]: https://github.com/lightstep/otel-launcher-go/tree/9d691d16c457943809a4098fc45fdb0cd1ffac43/lightstep/sdk/metric
+[lightstep-accumulators]: https://github.com/lightstep/otel-launcher-go/blob/9d691d16c457943809a4098fc45fdb0cd1ffac43/lightstep/sdk/metric/internal/viewstate/accumulators.go
+[lightstep-records]: https://github.com/lightstep/otel-launcher-go/blob/9d691d16c457943809a4098fc45fdb0cd1ffac43/lightstep/sdk/metric/internal/syncstate/sync.go
+[lightstep-collectors]: https://github.com/lightstep/otel-launcher-go/blob/9d691d16c457943809a4098fc45fdb0cd1ffac43/lightstep/sdk/metric/internal/viewstate/collectors.go
 
 Metrics integrator is designed to solve these problems, implement
 necessary aggregation logic with every attention to the OpenTelemetry
@@ -412,12 +447,19 @@ A monotonic counter keeps every accepted contribution for the life of its
 recover its identity, epoch, last accounted value and time, and unresolved
 gaps. This need not keep every raw point in RAM: a checkpoint or retained
 input can supply the evidence. A timeout is not a safe eviction boundary.
-Once the integrator durably starts a new output epoch, it can release
-disappeared contributors' evidence when late correction, replay and retry
-no longer need it. Carry continuing writers' baselines into the new epoch
-so their old totals are not counted again. A gauge's live population can
-shrink on absence; an UpDownCounter can have a measured decrease, but
-disappearance itself is not a decrement.
+Cumulative aggregations **must support durable output-epoch rollover**.
+The rollover policy chooses a seal boundary `B`. Record that decision and
+its input cut, then publish `B` as the new output `start_time_unix_nano`.
+Recovery reuses the recorded boundary. The intended operator control is
+the rollover cadence (for example, a maximum epoch age aligned to the
+rule's seals); the configuration and default are open. Durability is
+required regardless of what triggers rollover.
+
+After publication, release a disappeared contributor's evidence only when
+late correction, replay and retry no longer need it. Carry continuing
+writers' baselines into the new epoch so their old totals are not counted
+again. A gauge's live population can shrink on absence; an UpDownCounter
+can have a measured decrease, but disappearance itself is not a decrement.
 
 ### Arrow IPC snapshot representation
 

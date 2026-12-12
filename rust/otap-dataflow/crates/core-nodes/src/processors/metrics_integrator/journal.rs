@@ -130,6 +130,7 @@ impl RecoveryStart {
 /// checkpoint can replace a released prefix.
 pub struct InputJournal {
     pub(super) engine: Arc<QuiverEngine>,
+    pub(super) incarnation: u128,
     position: Position,
 }
 
@@ -218,6 +219,7 @@ impl InputJournal {
             .await?;
         Ok(Self {
             engine,
+            incarnation,
             position: Position::Confirmed(Frontier::default()),
         })
     }
@@ -302,6 +304,7 @@ impl InputJournal {
         Ok((
             Self {
                 engine,
+                incarnation,
                 position: Position::Confirmed(frontier),
             },
             state,

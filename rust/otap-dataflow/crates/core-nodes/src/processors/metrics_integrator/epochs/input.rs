@@ -3,7 +3,9 @@
 
 use super::super::counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS, metric_records};
 use super::super::{InputOrdinal, ReceiptClock};
-use super::{CounterContributor, CounterEvidence, JournalError, Sample, inactivity::Receipts};
+use super::{
+    CounterContributor, CounterEvidence, CounterTimeout, JournalError, Sample, inactivity::Receipts,
+};
 use otel_arrow_dfe_pdata::{otap::Metrics, views::otap::OtapMetricsView};
 use otel_arrow_dfe_pdata_views::views::{
     common::{AnyValueView, AttributeView, InstrumentationScopeView},
@@ -13,12 +15,45 @@ use otel_arrow_dfe_pdata_views::views::{
     },
     resource::ResourceView,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Series {
     samples: Vec<Sample>,
     receipts: Option<Box<Receipts>>,
+}
+
+impl Series {
+    fn resolve(self) -> Result<ResolvedSeries, JournalError> {
+        Ok(ResolvedSeries {
+            epochs: super::partition(self.samples)?,
+            history: self.receipts.map(|r| r.history).unwrap_or_default(),
+        })
+    }
+}
+
+struct ResolvedSeries {
+    epochs: BTreeMap<u64, super::Epoch>,
+    history: Vec<CounterTimeout>,
+}
+
+impl ResolvedSeries {
+    fn visit(
+        self,
+        mut emit: impl FnMut(CounterEvidence) -> Result<(), JournalError>,
+    ) -> Result<(), JournalError> {
+        let gaps_after = self
+            .history
+            .iter()
+            .filter(|gap| gap.next_valued_receipt.is_some())
+            .map(|gap| gap.last_measurement_unix_nano)
+            .collect();
+        super::visit_partition(self.epochs, &gaps_after, &mut emit)?;
+        for gap in self.history {
+            emit(CounterEvidence::Inactivity(gap))?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Ledger {
@@ -236,24 +271,60 @@ impl Ledger {
         self.series
             .into_iter()
             .map(|(k, s)| {
-                let gaps_after = s
-                    .receipts
-                    .iter()
-                    .flat_map(|r| &r.history)
-                    .filter(|gap| gap.next_valued_receipt.is_some())
-                    .map(|gap| gap.last_measurement_unix_nano)
-                    .collect();
-                let mut evidence = super::resolve(s.samples, &gaps_after)?;
-                if let Some(receipts) = s.receipts {
-                    evidence.extend(
-                        receipts
-                            .history
-                            .into_iter()
-                            .map(CounterEvidence::Inactivity),
-                    );
-                }
+                let mut evidence = Vec::new();
+                s.resolve()?.visit(|e| {
+                    evidence.push(e);
+                    Ok(())
+                })?;
                 Ok((k, evidence))
             })
             .collect()
+    }
+
+    pub(super) fn visit_timeout_history(
+        self,
+        mut visit: impl FnMut(CounterContributor, Vec<CounterTimeout>),
+    ) -> Result<(), JournalError> {
+        for (key, s) in self.series {
+            // A marker-only view still rejects contradictory measurements, without
+            // allocating values or interval rows that will never reach the reader.
+            super::visit_intervals(s.samples, &BTreeSet::new(), |_| Ok(()))?;
+            if let Some(receipts) = s.receipts
+                && !receipts.history.is_empty()
+            {
+                visit(key, receipts.history);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn group_by_service(
+        self,
+        opening_cut: InputOrdinal,
+        closing_cut: InputOrdinal,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+    ) -> Result<super::ServiceCounterWindow, JournalError> {
+        let mut window = super::ServiceCounterWindow {
+            name: self.name,
+            unit: self.unit,
+            opening_cut,
+            closing_cut,
+            start_unix_nano,
+            end_unix_nano,
+            services: BTreeMap::new(),
+        };
+        for (key, series) in self.series {
+            let resolved = series.resolve()?;
+            let mut writer = super::service::WriterWindow::new(
+                start_unix_nano,
+                end_unix_nano,
+                &resolved.epochs,
+                &resolved.history,
+            );
+            resolved.visit(|e| writer.observe(e))?;
+            window.merge(key.job, writer.finish())?;
+        }
+        Ok(window)
     }
 }

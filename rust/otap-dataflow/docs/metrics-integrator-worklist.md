@@ -122,16 +122,22 @@ the same deliverables; a chapter may cover several related items.
   counter epochs in event time. The [embedded resolver][resolver] recovers
   baselines, intervals and gaps at a retained journal cut; the registered
   rules still consume deltas. The embedded clocked journal now reproduces
-  per-series receipt-time expiry and returns at the same input cut. Next,
-  publish the missing transition for push and pull. Mark
-  a valued aggregate `UNCERTAIN` if a contributor's gap affects it. Start
-  with timeouts; defer resource-wide `up` propagation and wire assignments
-  for the proposed flags.
-- [ ] **Recover and retire contributor state (C5, F3).** Exercise the
-  [timeout and rollover fixture][timeout-fixture] through restart, a
-  returning writer and a durable change of output epoch. Account for cold
-  storage and lookup cost as well as RAM. Dropping a marker from a read
-  view must not discard the only copy of a counter baseline.
+  per-series receipt-time expiry and returns at the same input cut.
+  [Embedded marker readers][marker-readers] share a non-consuming pull view
+  and a retryable batch per timeout decision. The [embedded service
+  subtotal][service-total] retains a timed-out writer's contribution
+  and reports uncertainty where the gap affects the result. A direct
+  cumulative accumulator must pass the same [fixture][timeout-fixture]
+  within the same state limits. Next, carry the grouped values and
+  coverage through durable publication and delivery. Defer resource-wide
+  `up` propagation and wire assignments for the proposed flags.
+- [ ] **Implement durable output-epoch rollover (C5, D2-D3, F3).** Plan
+  for operator-configurable cadence. Record the chosen seal and input
+  cut; publish the new cumulative start before reclaiming eligible
+  contributor state. Exercise the [timeout and rollover fixture][timeout-fixture]
+  across publication and restart, including continuing and returning writers.
+  Account for cold storage and lookup cost as well as RAM. Dropping a
+  marker from a read view must not discard the only copy of a counter baseline.
 - [ ] **Extend by capability.** Add gauge and ordinary histogram recording
   rules and broader [recording-rule front ends][rfc]. Negotiate progressive
   refinement, gauge histograms and both sampling modes separately.
@@ -142,3 +148,5 @@ the same deliverables; a chapter may cover several related items.
 [gaps]: ../rfcs/0000-metrics-integrator.md#gaps-and-start-time
 [timeout-fixture]: metrics-integrator/fixtures.md#contributor-timeout-and-output-epoch
 [resolver]: metrics-integrator/resolution.md#embedded-cumulative-counter-resolver
+[marker-readers]: metrics-integrator/readers.md#embedded-timeout-markers
+[service-total]: metrics-integrator/accumulators.md#embedded-service-counter-totals

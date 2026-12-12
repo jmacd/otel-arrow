@@ -286,8 +286,12 @@ Moving the second to -1 gives `[2,0]`; removing the first gives `[1,0]`.
 
 ### Contributor timeout and output epoch
 
-Planned acceptance case for the [resolver](resolution.md). Start with two
-cumulative counters with confirmed starts: A has contributed `100`, B `20`.
+The [marker reader fixture][marker-fixture] covers simultaneous timeouts,
+independent pulls, a lost push ACK and restart. The [grouped counter
+fixture][service-fixture] covers the timeout branch below, including a
+return, duplicate and restart. Explicit closure and durable output
+rollover remain planned. Start with two cumulative counters with confirmed
+starts: A has contributed `100`, B `20`.
 Run both branches with the same receipt clock and event-time cutoffs:
 
 | What the integrator observes | Expected result when A adds `3` |
@@ -306,11 +310,19 @@ subinterval. Separately, deliver an end marker *after* a gap: expect no
 new gaps after the end, but keep the earlier uncertainty unless evidence
 repairs it. Exercise proposed flags symbolically until assigned.
 
-Repeat with B still missing at output rollover. The old cut retains its
-accounted total and uncertainty. After the new start is durable and the
-old correction/replay/retry horizons pass, B's private evidence can be
-released. A continuing from `103` to `105` contributes `2` to the new
-output epoch. Neither a pull nor expiration of the marker triggers rollover.
+Repeat with B still missing when the rollover policy selects a seal.
+Interrupt publication before and after the new head becomes durable.
+Before publication the old cut still reports `123` with uncertainty and
+B's predecessor remains recoverable. After publication, restart uses the
+recorded seal as the new output start, even with a different wall clock.
+Only after the old correction, replay and retry horizons also pass can
+B's private evidence be released. A continuing from `103` to `105` adds
+`2` to the new epoch. If B then returns at `24` with its old start and no
+recoverable predecessor, `24` establishes a baseline; the intervening
+change is unknown. Neither a pull nor marker expiry triggers rollover.
+
+[marker-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/timeout_view.rs
+[service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
 
 ## Window split
 

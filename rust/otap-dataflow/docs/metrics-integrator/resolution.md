@@ -10,6 +10,15 @@ information needed to recognize a reset on A. In `processor:metrics_integrator`,
 `Select` retains identity, `Resolve` produces one contributor's changes or
 observations, and **only then** may the rule project away `host`.
 
+The delta-based implementation passes a counter change and its interval
+to aggregation. A direct cumulative accumulator must give the same answer.
+Suppose the last accounted reading was `20`. After a gap, `24` with the
+same confirmed start supplies `+4` over the interval between readings;
+the gap still matters to a rate within that interval. If the predecessor
+has been safely retired and the old epoch cannot be reconstructed, `24`
+is a baseline. Emit gap evidence and resume differencing from `24`.
+In neither case does the grouped sum receive `24` as an increment.
+
 ## One event-time ledger
 
 Key the ledger by the resolved [writer identity](identity.md), scoped
@@ -163,9 +172,11 @@ cutoffs, backfill and retries do not rearm a missing series. A new valued
 observation rearms it; an explicit absence disarms it. A return in the
 same epoch preserves the measured increment and flags the edge from the
 last measured predecessor as spanning an absence. A receipt deadline is
-not an event-time endpoint for rate calculations. These decisions are
-available to the embedded reader; push/pull publication and propagation to
-grouped results remain pending.
+not an event-time endpoint for rate calculations. The [embedded timeout
+view](readers.md#embedded-timeout-markers) exposes stable missing transitions
+to independent readers. The [embedded service subtotal][service-total]
+retains a missing writer's contribution and marks affected results
+uncertain. Live publication and delivery of these results remain pending.
 
 A scrape omission, a failed scrape and `up=0` do not establish an end
 of series. Defer propagation of `up` through its mapped resource. The
@@ -184,3 +195,4 @@ when the integrator advances its own output start.
 [mapping]: https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#timestamps
 [unknown]: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
 [resolver]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs.rs
+[service-total]: accumulators.md#embedded-service-counter-totals

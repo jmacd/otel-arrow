@@ -3,7 +3,9 @@
 
 //! Resolve cumulative observations before projecting away the writer or allocating windows.
 
-use super::{InputJournal, InputOrdinal, JournalError, LocalInput, journal::visit_segment};
+use super::{
+    InputJournal, InputOrdinal, JournalError, LocalInput, ReceiptClock, journal::visit_segment,
+};
 use otel_arrow_dfe_pdata_views::views::metrics::Value;
 use otel_arrow_dfe_quiver::segment::SegmentSeq;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +13,12 @@ use std::{ops::ControlFlow, sync::Arc};
 
 mod inactivity;
 mod input;
+mod service;
+mod timeout_view;
+pub use service::{ServiceCounterTotal, ServiceCounterWindow};
+pub use timeout_view::{
+    CounterTimeoutBatch, CounterTimeoutCursor, CounterTimeoutView, MissingCounter,
+};
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +44,8 @@ pub struct CounterTimeout {
     pub last_measurement_unix_nano: u64,
     /// When the contributor's receipt timeout elapsed, in Unix nanoseconds.
     pub deadline_unix_nano: u64,
+    /// Actual receipt-clock sample at `decision`, possibly later than the deadline.
+    pub detected_unix_nano: u64,
     /// First clocked input that established the timeout.
     pub decision: InputOrdinal,
     /// First subsequent receipt of new valued evidence, if any by the requested cut.
@@ -99,6 +109,13 @@ struct Sample {
     value: Option<Value>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CutTimes {
+    clock: Option<ReceiptClock>,
+    opening: Option<u64>,
+    closing: Option<u64>,
+}
+
 impl InputJournal {
     /// Resolve a cumulative counter at one accepted cut of a retained genesis prefix.
     /// This embedded operation may finalize WAL data for scanning. It does not publish
@@ -110,6 +127,17 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<BTreeMap<CounterContributor, Vec<CounterEvidence>>, JournalError> {
+        let (ledger, _) = self.scan_counters(None, cut, name, unit).await?;
+        tokio::task::spawn_blocking(move || ledger.finish()).await?
+    }
+
+    async fn scan_counters(
+        &mut self,
+        opening: Option<InputOrdinal>,
+        cut: InputOrdinal,
+        name: &str,
+        unit: &str,
+    ) -> Result<(input::Ledger, CutTimes), JournalError> {
         const MAX_INPUT_RECORDS: u64 = 4096;
         if Some(cut) > self.accepted_through()? {
             return Err(JournalError::Invalid("counter cut beyond accepted input"));
@@ -129,37 +157,46 @@ impl InputJournal {
             .replay_finalized_end()
             .expect("bookmarked input journal");
         let mut through = None;
+        let mut times = CutTimes::default();
         // Offload blocking Arrow/segment reads one segment at a time so cancelling a scan
         // does not leave the entire remaining journal queued on the blocking pool.
         for raw in 0..end.raw() {
             let store = Arc::clone(self.engine.segment_store());
-            let done;
-            (ledger, through, done) = tokio::task::spawn_blocking(move || {
+            let stop;
+            (ledger, through, times, stop) = tokio::task::spawn_blocking(move || {
                 let stop = visit_segment(
                     &store,
                     SegmentSeq::new(raw),
                     0,
                     &mut through,
                     |_, ordinal, input, clock| {
-                        let cutoff = matches!(input, LocalInput::Cutoff { .. });
-                        if let LocalInput::Metrics(metrics) = input {
-                            ledger.observe(metrics)?;
-                        }
+                        let boundary = match input {
+                            LocalInput::Metrics(metrics) => {
+                                ledger.observe(metrics)?;
+                                None
+                            }
+                            LocalInput::Cutoff { boundary_unix_nano } => Some(boundary_unix_nano),
+                        };
                         if let Some(clock) = clock {
-                            ledger.advance_receipts(clock, ordinal, cutoff)?;
+                            ledger.advance_receipts(clock, ordinal, boundary.is_some())?;
+                        }
+                        if Some(ordinal) == opening {
+                            times.opening = boundary;
                         }
                         Ok(if ordinal == cut {
+                            times.closing = boundary;
+                            times.clock = clock;
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
                         })
                     },
                 )?;
-                Ok::<_, JournalError>((ledger, through, stop.is_break()))
+                Ok::<_, JournalError>((ledger, through, times, stop))
             })
             .await??;
-            if done {
-                return tokio::task::spawn_blocking(move || ledger.finish()).await?;
+            if stop.is_break() {
+                return Ok((ledger, times));
             }
         }
         Err(JournalError::Invalid(
@@ -239,13 +276,21 @@ fn partition(mut samples: Vec<Sample>) -> Result<BTreeMap<u64, Epoch>, JournalEr
     Ok(epochs)
 }
 
-fn resolve(
+fn visit_intervals(
     samples: Vec<Sample>,
     gaps_after: &BTreeSet<u64>,
-) -> Result<Vec<CounterEvidence>, JournalError> {
-    let mut out = Vec::new();
+    emit: impl FnMut(CounterEvidence) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
+    visit_partition(partition(samples)?, gaps_after, emit)
+}
+
+fn visit_partition(
+    epochs: BTreeMap<u64, Epoch>,
+    gaps_after: &BTreeSet<u64>,
+    mut emit: impl FnMut(CounterEvidence) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
     let mut covered = None;
-    let mut groups = partition(samples)?.into_iter().peekable();
+    let mut groups = epochs.into_iter().peekable();
     while let Some((epoch, group)) = groups.next() {
         let handoff = groups
             .peek()
@@ -253,13 +298,13 @@ fn resolve(
         if let Some(from) = covered
             && from < epoch
         {
-            out.push(CounterEvidence::Gap { from, to: epoch });
+            emit(CounterEvidence::Gap { from, to: epoch })?;
         }
         let mut previous = None;
         let mut absent = false;
         for s in group.samples {
             let Some(value) = s.value else {
-                out.push(CounterEvidence::Absent { at: s.end });
+                emit(CounterEvidence::Absent { at: s.end })?;
                 absent = true;
                 continue;
             };
@@ -281,9 +326,10 @@ fn resolve(
                 None => s.end,
             };
             if s.end == epoch {
-                out.push(CounterEvidence::Baseline { at: s.end, value });
+                emit(CounterEvidence::Baseline { at: s.end, value })?;
             } else if from < retain_through {
-                out.push(CounterEvidence::Interval {
+                let spans_absence = absent || previous.is_some() && gaps_after.contains(&from);
+                emit(CounterEvidence::Interval {
                     epoch,
                     from,
                     to: s.end,
@@ -292,20 +338,20 @@ fn resolve(
                     // A return can establish a change from its measured predecessor, but
                     // not the timing inside the gap. A genuinely new known zero has no
                     // predecessor and does not inherit the previous epoch's gap.
-                    spans_absence: absent || previous.is_some() && gaps_after.contains(&from),
-                });
+                    spans_absence,
+                })?;
             }
             covered = Some(retain_through);
             if let Some((younger, _)) = overlap {
-                out.push(CounterEvidence::Overlap {
+                emit(CounterEvidence::Overlap {
                     older: epoch,
                     younger,
-                });
+                })?;
                 break;
             }
             previous = Some((s.end, value));
             absent = false;
         }
     }
-    Ok(out)
+    Ok(())
 }

@@ -10,6 +10,9 @@ use otel_arrow_dfe_pdata::{metrics, record_batch};
 use otel_arrow_dfe_quiver::QuiverConfig;
 use std::num::NonZeroU64;
 
+mod service;
+mod timeout_view;
+
 fn sample(start: Option<u64>, end: u64, n: i64) -> Sample {
     Sample {
         start,
@@ -19,7 +22,12 @@ fn sample(start: Option<u64>, end: u64, n: i64) -> Sample {
 }
 
 fn resolve(samples: Vec<Sample>) -> Result<Vec<CounterEvidence>, JournalError> {
-    super::resolve(samples, &BTreeSet::new())
+    let mut rows = Vec::new();
+    visit_intervals(samples, &BTreeSet::new(), |e| {
+        rows.push(e);
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 fn interval(epoch: u64, from: u64, to: u64, increase: Value) -> CounterEvidence {
@@ -86,7 +94,7 @@ fn overlap_retains_only_the_older_prefix() {
                 to: 40,
                 increase: Integer(20),
                 retain_through: 25,
-                spans_absence: false
+                spans_absence: false,
             },
             Overlap {
                 older: 5,
@@ -142,7 +150,7 @@ fn timeout_follows_the_resolved_epoch() {
         rows.extend(row);
         receipts
             .advance(
-                super::super::ReceiptClock {
+                ReceiptClock {
                     at,
                     timeout: NonZeroU64::new(10).unwrap(),
                 },
@@ -159,7 +167,16 @@ fn timeout_follows_the_resolved_epoch() {
     };
     assert_eq!(gap.last_measurement_unix_nano, 30);
     assert_eq!(gap.next_valued_receipt.unwrap().0.get(), 5);
-    let evidence = super::resolve(rows, &BTreeSet::from([gap.last_measurement_unix_nano])).unwrap();
+    let mut evidence = Vec::new();
+    visit_intervals(
+        rows,
+        &BTreeSet::from([gap.last_measurement_unix_nano]),
+        |e| {
+            evidence.push(e);
+            Ok(())
+        },
+    )
+    .unwrap();
     assert!(evidence.contains(&interval(35, 35, 50, Integer(3))));
 }
 
@@ -188,6 +205,18 @@ fn conflicts_are_not_inferred_resets() {
 }
 
 fn batch(instance: &str, path: &str, end: i64, value: f64, flags: u32) -> LocalInput {
+    series_batch("api", instance, path, None, end, Double(value), flags)
+}
+
+fn series_batch(
+    job: &str,
+    instance: &str,
+    path: &str,
+    start: Option<i64>,
+    end: i64,
+    value: Value,
+    flags: u32,
+) -> LocalInput {
     let string = AttributeValueType::Str as u8;
     LocalInput::Metrics(metrics!(
         (
@@ -207,14 +236,16 @@ fn batch(instance: &str, path: &str, end: i64, value: f64, flags: u32) -> LocalI
             ("parent_id", UInt16, [0, 0]),
             ("key", Utf8, ["service.name", "service.instance.id"]),
             ("type", UInt8, [string, string]),
-            ("str", Utf8, ["api", instance])
+            ("str", Utf8, [job, instance])
         ),
         (
             NumberDataPoints,
             ("id", UInt32, [0]),
             ("parent_id", UInt16, [0]),
+            ("start_time_unix_nano", TimestampNs, [start]),
             ("time_unix_nano", TimestampNs, [end]),
-            ("double_value", Float64, [value]),
+            ("double_value", Float64, [value.as_double()]),
+            ("int_value", Int64, [value.as_integer()]),
             ("flags", UInt32, [flags])
         ),
         (
@@ -375,6 +406,7 @@ async fn receipt_silence_replays_per_contributor() {
         last_receipt: first_b,
         last_measurement_unix_nano: 2000,
         deadline_unix_nano: 110,
+        detected_unix_nano: 110,
         decision: expired,
         next_valued_receipt: None,
     };
@@ -435,6 +467,7 @@ async fn receipt_silence_replays_per_contributor() {
                 last_receipt: returned,
                 last_measurement_unix_nano: 2010,
                 deadline_unix_nano: 124,
+                detected_unix_nano: 124,
                 decision: end,
                 next_valued_receipt: None
             },
@@ -446,7 +479,7 @@ async fn receipt_silence_replays_per_contributor() {
         to: 2010,
         retain_through: 2010,
         increase: Double(4.0),
-        spans_absence: true
+        spans_absence: true,
     }));
 }
 
@@ -487,8 +520,19 @@ async fn late_receipt_cannot_hide_a_deadline_or_change_the_policy() {
             last_receipt: first,
             last_measurement_unix_nano: 30,
             deadline_unix_nano: 110,
+            detected_unix_nano: 150,
             decision: next,
             next_valued_receipt: Some(next),
         }]
+    );
+    let view = journal
+        .evaluate_counter_timeouts(next, "calls", "1")
+        .await
+        .unwrap();
+    assert_eq!(view.visible(NonZeroU64::MAX).count(), 0);
+    let owed = view.next_batch(None).unwrap().unwrap();
+    assert_eq!(
+        owed.markers().map(|m| m.decision).collect::<Vec<_>>(),
+        [next]
     );
 }

@@ -37,6 +37,7 @@ impl Receipts {
                         .expect("armed by a valued observation")
                         .end,
                     deadline_unix_nano: at + clock.timeout.get(),
+                    detected_unix_nano: clock.at,
                     decision: ordinal,
                     next_valued_receipt: None,
                 });

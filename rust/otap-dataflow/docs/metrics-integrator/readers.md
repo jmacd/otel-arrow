@@ -64,6 +64,34 @@ holds this lease in the encoded body and checks a per-response byte limit.
 The [loopback listener](http-pull.md#loopback-listener) holds it through
 the socket write and releases it on completion, disconnect or deadline.
 
+## Embedded timeout markers
+
+The writer calls `InputJournal::evaluate_counter_timeouts(cut, name, unit)`
+once at a retained, receipt-clocked input cut. The resulting immutable view
+contains inferred `UNCERTAIN | NO_RECORDED_VALUE` transitions, each with
+its full contributor identity and **no numeric value**. The deadline and
+detection time are receipt-clock evidence, not sampled counter timestamps.
+This view can outlive the writer. Reading it never scans or flushes the WAL.
+
+- **Pull:** `visible(visibility_nanos)` shows each still-missing contributor
+  from detection until the visibility duration elapses. For example, a
+  deadline of 110 detected at 115 with visibility 5 remains visible at
+  119 and expires at 120. A valued return supersedes the marker in later
+  views. Two readers at the same cut see the same markers. Idle cutoffs
+  advance the live view's clock; a GET does not.
+- **Push:** `next_batch(saved_cursor)` selects the oldest unacknowledged
+  decision; `None` starts at genesis. All contributors that expired at the
+  same decision form one batch. Persist `batch.cursor()` for that store
+  and destination only after **all** markers are acknowledged. A lost ACK
+  retries the same payload after replay, even after visibility expires or
+  a contributor returns. If a late receipt both detects the timeout and
+  rearms the contributor, push still owes the transition.
+
+The cursor names an input decision in one incarnation and metric selector,
+not a published commit. The embedder owns durable ACK storage. This
+projection reserves no OTLP flag bits and does not change the registered
+HTTP routes or edge push feed.
+
 ## Pin for a read, register for delivery
 
 - **Snapshot/range.** Resolve `latest` once, acquire a bounded lease on that

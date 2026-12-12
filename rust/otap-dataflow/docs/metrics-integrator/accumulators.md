@@ -68,6 +68,35 @@ boundary readings. Checkpoint the output start, prefix and closure alongside
 the recoverable ledger. Neither a reader reconnect nor switching its
 temporality starts a new epoch.
 
+### Embedded service counter totals
+
+`InputJournal::evaluate_service_counters(opening, closing, name, unit)`
+reads a clocked journal through `closing`. Both positions must name
+recorded event-time cutoffs. The result groups whole changes in
+`(start, end]` by `service.name`, after resolving each writer and label
+set. Earlier input supplies predecessors. Select the epoch's opening
+cutoff for a cumulative subtotal or a later opening cutoff for a shorter
+interval. This evaluation neither publishes a commit nor retires state.
+
+The [timeout fixture][service-fixture] yields `123` with uncertainty while
+B is missing. B's return in its confirmed epoch raises the total to `127`
+once. Reported endpoints in the same epoch can establish a whole change
+across a gap without establishing the rate inside it. A range that starts
+before an unknown baseline or includes an unresolved gap remains uncertain.
+Receipt deadlines never serve as measurement timestamps.
+
+This evaluator uses the **strict** window policy. It omits a source
+interval that would need splitting at either boundary or an epoch
+handoff, counts it in `unallocated_intervals`, and marks the subtotal
+uncertain. A missing number is distinct from a measured zero. Integer
+addition is checked; mixed integer/double reductions and overflow are
+errors. Doubles are summed in event order per contributor and then in
+contributor-key order. For up to 4,096 nonnegative changes, use a relative
+tolerance of `1e-12` against the sum of the represented changes; an
+all-zero sum is exact.
+
+[service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
+
 ## Gauge populations
 
 Select one live value per contributor as in [resolution](resolution.md).

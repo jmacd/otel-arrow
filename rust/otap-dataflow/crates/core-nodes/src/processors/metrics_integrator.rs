@@ -21,7 +21,10 @@ pub use checkpoint::{
     PushReaderGuard, PushReaderStatus,
 };
 pub use counter_pane::CounterRule;
-pub use epochs::{CounterContributor, CounterEvidence, CounterTimeout};
+pub use epochs::{
+    CounterContributor, CounterEvidence, CounterTimeout, CounterTimeoutBatch, CounterTimeoutCursor,
+    CounterTimeoutView, MissingCounter, ServiceCounterTotal, ServiceCounterWindow,
+};
 pub use journal::InputJournal;
 
 use std::collections::HashMap;
