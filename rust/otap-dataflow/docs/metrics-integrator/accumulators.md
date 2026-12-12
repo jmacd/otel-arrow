@@ -77,6 +77,8 @@ recorded event-time cutoffs. The result groups whole changes in
 set. Earlier input supplies predecessors. Select the epoch's opening
 cutoff for a cumulative subtotal or a later opening cutoff for a shorter
 interval. This evaluation neither publishes a commit nor retires state.
+The [embedded publisher](commits.md#embedded-service-counter-publication)
+materializes a selected cumulative result for reads after restart.
 
 The [timeout fixture][service-fixture] yields `123` with uncertainty while
 B is missing. B's return in its confirmed epoch raises the total to `127`

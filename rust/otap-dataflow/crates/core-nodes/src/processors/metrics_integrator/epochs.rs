@@ -14,8 +14,10 @@ use std::{ops::ControlFlow, sync::Arc};
 mod inactivity;
 mod input;
 mod service;
+mod service_head;
 mod timeout_view;
 pub use service::{ServiceCounterTotal, ServiceCounterWindow};
+pub use service_head::{PublishedServiceCounters, ServiceCounterPublisher};
 pub use timeout_view::{
     CounterTimeoutBatch, CounterTimeoutCursor, CounterTimeoutView, MissingCounter,
 };
@@ -116,6 +118,8 @@ struct CutTimes {
     closing: Option<u64>,
 }
 
+const MAX_INPUT_RECORDS: u64 = 4096;
+
 impl InputJournal {
     /// Resolve a cumulative counter at one accepted cut of a retained genesis prefix.
     /// This embedded operation may finalize WAL data for scanning. It does not publish
@@ -138,7 +142,6 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<(input::Ledger, CutTimes), JournalError> {
-        const MAX_INPUT_RECORDS: u64 = 4096;
         if Some(cut) > self.accepted_through()? {
             return Err(JournalError::Invalid("counter cut beyond accepted input"));
         }

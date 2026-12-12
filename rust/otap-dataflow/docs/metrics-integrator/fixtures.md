@@ -289,7 +289,10 @@ Moving the second to -1 gives `[2,0]`; removing the first gives `[1,0]`.
 The [marker reader fixture][marker-fixture] covers simultaneous timeouts,
 independent pulls, a lost push ACK and restart. The [grouped counter
 fixture][service-fixture] covers the timeout branch below, including a
-return, duplicate and restart. Explicit closure and durable output
+return, duplicate and restart. The [publication fixture][service-head]
+recovers both the uncertain and the repaired result from the atomic
+head, including a cutoff accepted but not yet published at shutdown.
+Explicit closure and durable output
 rollover remain planned. Start with two cumulative counters with confirmed
 starts: A has contributed `100`, B `20`.
 Run both branches with the same receipt clock and event-time cutoffs:
@@ -323,6 +326,7 @@ change is unknown. Neither a pull nor marker expiry triggers rollover.
 
 [marker-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/timeout_view.rs
 [service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
+[service-head]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head.rs
 
 ## Window split
 

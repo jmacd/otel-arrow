@@ -23,7 +23,8 @@ pub use checkpoint::{
 pub use counter_pane::CounterRule;
 pub use epochs::{
     CounterContributor, CounterEvidence, CounterTimeout, CounterTimeoutBatch, CounterTimeoutCursor,
-    CounterTimeoutView, MissingCounter, ServiceCounterTotal, ServiceCounterWindow,
+    CounterTimeoutView, MissingCounter, PublishedServiceCounters, ServiceCounterPublisher,
+    ServiceCounterTotal, ServiceCounterWindow,
 };
 pub use journal::InputJournal;
 

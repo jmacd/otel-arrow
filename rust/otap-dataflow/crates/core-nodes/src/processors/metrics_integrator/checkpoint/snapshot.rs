@@ -88,7 +88,7 @@ pub(super) fn select_at<T>(
     Ok(history.iter().find(|s| seq(s) == requested))
 }
 
-pub(super) fn select<T>(
+pub(in crate::processors::metrics_integrator) fn select<T>(
     history: &[Arc<T>],
     incarnation: u128,
     at: Option<CounterCommit>,

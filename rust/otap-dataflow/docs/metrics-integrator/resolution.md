@@ -176,7 +176,9 @@ not an event-time endpoint for rate calculations. The [embedded timeout
 view](readers.md#embedded-timeout-markers) exposes stable missing transitions
 to independent readers. The [embedded service subtotal][service-total]
 retains a missing writer's contribution and marks affected results
-uncertain. Live publication and delivery of these results remain pending.
+uncertain. The [service publisher](commits.md#embedded-service-counter-publication)
+persists that coverage alongside the number. Registered live delivery
+remains pending.
 
 A scrape omission, a failed scrape and `up=0` do not establish an end
 of series. Defer propagation of `up` through its mapped resource. The

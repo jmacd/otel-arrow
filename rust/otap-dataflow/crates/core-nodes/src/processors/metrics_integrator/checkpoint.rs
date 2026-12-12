@@ -37,16 +37,18 @@ use publication::Publication;
 pub(super) use publication::check_spatial_id;
 use ranges::{Catalog, ReadObject, ServiceRange, Store};
 pub use reader::{CounterReadLease, CounterReader, CounterSourceConfig};
+pub(super) use snapshot::select as select_retained;
 pub use snapshot::{CounterCommit, CounterSnapshot};
 
 #[cfg(test)]
 mod tests;
 
-const CHECKPOINT_NAME: &str = "metrics";
+pub(super) const CHECKPOINT_NAME: &str = "metrics";
 const LEGACY_PROFILE: &str = "metrics_integrator.first_requests_minute.v1";
 const PROFILE: &str = "metrics_integrator.requests_minute.v2";
-const MAX_HEAD_BYTES: NonZeroU64 = NonZeroU64::new(1 << 20).expect("positive checkpoint limit");
-const RESULT: SlotId = SlotId::new(0);
+pub(super) const MAX_HEAD_BYTES: NonZeroU64 =
+    NonZeroU64::new(1 << 20).expect("positive checkpoint limit");
+pub(super) const RESULT: SlotId = SlotId::new(0);
 const LEDGER: SlotId = SlotId::new(1);
 const REGIONAL_INDEX: &str = "metrics_integrator.regional_requests_5m.v1";
 const PUSH_INDEX: &str = "metrics_integrator.requests_minute.push.v1";
@@ -181,7 +183,7 @@ impl CounterCheckpoint {
 
 // Workers own their immutable snapshots until publication and its directory sync finish.
 type History = Vec<Arc<CounterCheckpoint>>;
-const RETAINED: usize = 2;
+pub(super) const RETAINED: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -270,7 +272,7 @@ static FIELDS: LazyLock<Fields> = LazyLock::new(|| {
 static DESCRIPTOR: LazyLock<BundleDescriptor> =
     LazyLock::new(|| BundleDescriptor::new(vec![SlotDescriptor::new(RESULT, "CounterMinute")]));
 
-struct HeadBundle(RecordBatch, [u8; 32]);
+pub(super) struct HeadBundle(pub(super) RecordBatch, pub(super) [u8; 32]);
 impl RecordBundle for HeadBundle {
     fn descriptor(&self) -> &BundleDescriptor {
         &DESCRIPTOR

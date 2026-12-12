@@ -316,6 +316,10 @@ impl InputJournal {
         Ok(self.frontier()?.accepted)
     }
 
+    pub(super) fn receipt_clock(&self) -> Result<Option<ReceiptClock>, JournalError> {
+        Ok(self.frontier()?.clock)
+    }
+
     pub(super) fn has_cutoff_after(&self, cut: Option<InputOrdinal>) -> Result<bool, JournalError> {
         Ok(self.frontier()?.last_cutoff > cut)
     }

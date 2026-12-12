@@ -125,6 +125,10 @@ fn labels(
 }
 
 impl Ledger {
+    pub(super) fn into_usage(self) -> (usize, BTreeSet<CounterContributor>) {
+        (self.points, self.series.into_keys().collect())
+    }
+
     pub(super) fn new(name: &str, unit: &str) -> Result<Self, JournalError> {
         if name.is_empty() || name.len() > MAX_LABEL || unit.len() > MAX_LABEL {
             return Err(JournalError::Invalid("invalid cumulative counter selector"));

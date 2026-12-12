@@ -92,6 +92,43 @@ decisions, not today's clock. Restore each series' revision and epoch-end
 state so a retry stays a retry after restart. A [whole-publication
 follower](publication.md) also rebuilds its child acceptance index through `A`.
 
+## Embedded service-counter publication
+
+Start with a standalone receipt-clocked `InputJournal`. After admitting
+the opening cutoff, call `into_service_publisher(name, unit)` while that
+cutoff is still the latest input. This provisions a checked genesis head
+for one selector, opening boundary, receipt timeout and incarnation.
+It uses the same exclusive `metrics_checkpoints` namespace as the fixed
+rules; it cannot attach a second head to an existing publisher.
+
+`admit(inputs, receipt_unix_nano)` confirms raw admission. `publish_next()`
+materializes the [strict service subtotal][strict-services] through the
+oldest pending cutoff. Each publication gets one commit sequence, even if
+it has no service rows. For example, commit one can contain an uncertain
+`123` and commit two a recovered `127`. `snapshot(Some(token))` still
+returns the original `123` and its uncertainty; `snapshot(None)` returns
+the latest commit. Neither read scans the journal or advances the writer.
+
+The atomic Quiver head holds the last two full evaluations. Each Arrow
+row stores a service key, nullable integer and double columns, uncertainty
+and the count of unallocated intervals. A measured zero and a missing
+number survive recovery distinctly. The writer validates staged readback,
+then replaces and syncs the head before exposing the new token. An
+unresolved replacement fences reads, publication and admission until
+reopen. `ServiceCounterPublisher::resume` checks the selector, opening
+and retained commit coordinates against the pinned raw journal, rebuilds
+pending cutoff order, then cleans stale staging.
+
+The embedded profile retains its genesis input for future evaluations.
+It checks the 256-contributor and 4,096-observation limits before admitting
+a group, including identities that have timed out. The 4,096-record
+replay limit reserves the last position for a cutoff. Full as-of results
+preserve the input known at each commit: a later cut can include later
+evidence. They are not additive deltas or an ordinary sealed-only OTLP
+feed. Live delivery and reclamation across output epochs are separate work.
+
+[strict-services]: accumulators.md#embedded-service-counter-totals
+
 ## Local minute checkpoints
 
 The embedded [minute evaluator][minute-evaluator] starts at genesis and

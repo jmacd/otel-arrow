@@ -11,6 +11,7 @@ use otel_arrow_dfe_quiver::QuiverConfig;
 use std::num::NonZeroU64;
 
 mod service;
+mod service_head;
 mod timeout_view;
 
 fn sample(start: Option<u64>, end: u64, n: i64) -> Sample {
