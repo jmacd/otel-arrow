@@ -13,6 +13,7 @@ mod factory;
 #[cfg(feature = "metrics-integrator")]
 pub use factory::{METRICS_INTEGRATOR_FACTORY, METRICS_INTEGRATOR_URN};
 mod journal;
+mod leases;
 mod processor;
 mod regional;
 pub use checkpoint::{
@@ -24,7 +25,7 @@ pub use counter_pane::CounterRule;
 pub use epochs::{
     CounterContributor, CounterEvidence, CounterTimeout, CounterTimeoutBatch, CounterTimeoutCursor,
     CounterTimeoutView, MissingCounter, PublishedServiceCounters, ServiceCounterPublisher,
-    ServiceCounterTotal, ServiceCounterWindow,
+    ServiceCounterReadLease, ServiceCounterReader, ServiceCounterTotal, ServiceCounterWindow,
 };
 pub use journal::InputJournal;
 

@@ -7,6 +7,8 @@ use arrow::array::{Array, AsArray};
 use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use std::fs;
 
+mod http;
+
 const CAP: u64 = 256 << 20;
 const INC: u128 = u128::MAX - 42;
 
@@ -197,6 +199,7 @@ async fn committed_subtotals_and_coverage_reopen_together() {
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn failed_replacement_preserves_genesis_and_owed_cut() {
     let (_dir, config, mut writer) = provision().await;
+    let reader = writer.bind_reader(std::num::NonZeroU16::MIN).unwrap();
     let area = config.data_dir.join("metrics_checkpoints");
     let head = area.join("head.qseg");
     let stage = area.join("head.tmp");
@@ -204,6 +207,10 @@ async fn failed_replacement_preserves_genesis_and_owed_cut() {
     let cut = *writer.admit(vec![cutoff(20)], 110).await.unwrap().end();
     fs::create_dir(&stage).unwrap();
     assert!(writer.publish_next().await.is_err());
+    assert!(matches!(
+        reader.try_pin(None),
+        Err(JournalError::PublicationUnresolved)
+    ));
     assert!(matches!(
         writer.snapshot(None),
         Err(JournalError::PublicationUnresolved)

@@ -9,6 +9,10 @@ mod config;
 #[cfg(feature = "http-pull")]
 mod extension;
 mod listener;
+#[cfg(feature = "durable-buffer")]
+mod service_counters;
+#[cfg(feature = "durable-buffer")]
+pub use service_counters::ServiceCounterRoute;
 #[cfg(test)]
 mod tests;
 
@@ -189,22 +193,9 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
     /// Handle a GET without opening a socket. Client request errors produce
     /// HTTP responses directly. Source or codec errors retain their causes.
     pub fn respond<B>(&self, request: &Request<B>) -> Result<Response<Bytes>, SnapshotHttpError> {
-        if request.uri().path() != self.path.path() {
-            return Ok(response(StatusCode::NOT_FOUND, Bytes::new()));
-        }
-        if request.method() != Method::GET {
-            let mut denied = response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
-            let _ = denied
-                .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET"));
-            return Ok(denied);
-        }
-        if request.uri().query().is_some() {
-            return Ok(response(StatusCode::BAD_REQUEST, Bytes::new()));
-        }
-        let offer = match accept::select(request.headers(), &self.offers) {
+        let offer = match negotiate(&self.path, request, &self.offers) {
             Ok(offer) => offer,
-            Err(status) => return Ok(response(status, Bytes::new())),
+            Err(status) => return Ok(denied(status)),
         };
         let Some((mut records, lease)) = self.source.latest()? else {
             return Ok(response(StatusCode::NO_CONTENT, Bytes::new()));
@@ -225,19 +216,54 @@ impl<S: SnapshotSource> SnapshotRoute<S> {
                 }
                 Ok(output.into_bytes())
             })??;
-        // The last transport reference releases the lease, including on cancellation.
-        let mut result = response(
-            StatusCode::OK,
-            Bytes::from_owner(LeasedBytes {
-                bytes,
-                _lease: lease,
-            }),
-        );
+        Ok(leased_response(bytes, lease, &offer.content_type))
+    }
+}
+
+fn negotiate<'a, B, P>(
+    path: &PathAndQuery,
+    request: &Request<B>,
+    offers: &'a [Offer<P>],
+) -> Result<&'a Offer<P>, StatusCode> {
+    if request.uri().path() != path.path() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if request.method() != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    accept::select(request.headers(), offers)
+}
+
+fn denied(status: StatusCode) -> Response<Bytes> {
+    let mut result = response(status, Bytes::new());
+    if status == StatusCode::METHOD_NOT_ALLOWED {
         let _ = result
             .headers_mut()
-            .insert(header::CONTENT_TYPE, offer.content_type.clone());
-        Ok(result)
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
     }
+    result
+}
+
+// The last transport reference releases the lease, including on cancellation.
+fn leased_response<L: Send + 'static>(
+    bytes: Bytes,
+    lease: L,
+    content_type: &HeaderValue,
+) -> Response<Bytes> {
+    let mut result = response(
+        StatusCode::OK,
+        Bytes::from_owner(LeasedBytes {
+            bytes,
+            _lease: lease,
+        }),
+    );
+    let _ = result
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type.clone());
+    result
 }
 
 struct LeasedBytes<L> {

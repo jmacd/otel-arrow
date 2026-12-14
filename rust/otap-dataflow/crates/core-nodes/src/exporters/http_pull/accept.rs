@@ -194,10 +194,10 @@ fn weight(s: &str) -> Option<u16> {
     }
 }
 
-pub(super) fn select<'a>(
+pub(super) fn select<'a, P>(
     headers: &HeaderMap,
-    offers: &'a [Offer],
-) -> Result<&'a Offer, StatusCode> {
+    offers: &'a [Offer<P>],
+) -> Result<&'a Offer<P>, StatusCode> {
     if !headers.contains_key(header::ACCEPT) {
         return Ok(&offers[0]);
     }

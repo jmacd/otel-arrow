@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-
 use crate::exporters::http_pull::{
     SnapshotHttpError, SnapshotRoute, SnapshotRouteConfig, SnapshotSource,
 };
@@ -15,6 +13,7 @@ use otel_arrow_dfe_engine::runtime_services::{PipelineRuntimeServices, snapshot:
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use serde::Deserialize;
 
+use super::super::leases;
 use super::{
     CounterCommit, CounterSnapshot, CounterTemporality, FirstCounter, History, JournalError,
     Publication, ServiceRange, regional, snapshot,
@@ -24,17 +23,7 @@ use super::{
 /// share the same history and lease limit; none owns the storage engine.
 #[derive(Clone)]
 pub struct CounterReader {
-    incarnation: u128,
-    limit: NonZeroU16,
-    // Requests can run independently of the writer. This lock only covers
-    // commit selection, permit accounting and replacement of two Arc refs.
-    // No encoding, disk I/O or await holds it.
-    state: Arc<Mutex<ReadState>>,
-}
-
-struct ReadState {
-    view: View,
-    in_use: u16,
+    catalog: leases::Reader<ReadCut>,
 }
 
 impl SnapshotReader for CounterReader {}
@@ -74,44 +63,26 @@ impl ReadCut {
     }
 }
 
-enum View {
-    Published(Vec<Arc<ReadCut>>),
-    Unresolved,
-    Closed,
-}
-
-impl View {
-    fn published(incarnation: u128, history: &History) -> Self {
-        Self::Published(
-            history
-                .iter()
-                .map(|s| {
-                    Arc::new(ReadCut {
-                        commit: CounterCommit::of(incarnation, s),
-                        boundary: s.boundary,
-                        epoch: s.epoch_start,
-                        delta_start: s.start(CounterTemporality::Delta),
-                        ranges: s.ranges.clone(),
-                        publication: s.publication.clone(),
-                        gaps: s
-                            .regional
-                            .iter()
-                            .flat_map(regional::RegionalState::gap_masks)
-                            .map(|(w, k, m)| (w.to_owned(), k.to_owned(), m))
-                            .collect(),
-                    })
-                })
-                .collect(),
-        )
-    }
-
-    fn history(&self) -> Result<&[Arc<ReadCut>], JournalError> {
-        match self {
-            Self::Published(history) => Ok(history),
-            Self::Unresolved => Err(JournalError::PublicationUnresolved),
-            Self::Closed => Err(JournalError::ReaderClosed),
-        }
-    }
+fn published(incarnation: u128, history: &History) -> Vec<Arc<ReadCut>> {
+    history
+        .iter()
+        .map(|s| {
+            Arc::new(ReadCut {
+                commit: CounterCommit::of(incarnation, s),
+                boundary: s.boundary,
+                epoch: s.epoch_start,
+                delta_start: s.start(CounterTemporality::Delta),
+                ranges: s.ranges.clone(),
+                publication: s.publication.clone(),
+                gaps: s
+                    .regional
+                    .iter()
+                    .flat_map(regional::RegionalState::gap_masks)
+                    .map(|(w, k, m)| (w.to_owned(), k.to_owned(), m))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Select a fixed-counter instance and output temporality in an embedded pipeline.
@@ -148,11 +119,9 @@ impl CounterSourceConfig {
         }
         let reader = lookup(&self.instance)?
             .ok_or_else(|| SnapshotHttpError::UnknownSource(self.instance))?;
-        let _ = reader
-            .state
-            .lock()
-            .view
-            .history()
+        reader
+            .catalog
+            .ready()
             .map_err(|e| SnapshotHttpError::Unavailable(Box::new(e)))?;
         Ok(CounterSource {
             reader,
@@ -188,12 +157,8 @@ impl SnapshotRouteConfig<CounterSourceConfig> {
 /// response; dropping it on completion, cancellation or error frees the slot.
 pub struct CounterReadLease {
     commit: CounterCommit,
-    checkpoint: Arc<ReadCut>,
-    // Rust drops fields in order: release the checkpoint before reusing its slot.
-    _slot: ReadSlot,
+    checkpoint: leases::Lease<ReadCut>,
 }
-
-struct ReadSlot(Arc<Mutex<ReadState>>);
 
 impl CounterReadLease {
     /// The selected commit, including for a seal without metric rows.
@@ -245,12 +210,6 @@ impl CounterReadLease {
     }
 }
 
-impl Drop for ReadSlot {
-    fn drop(&mut self) {
-        self.0.lock().in_use -= 1;
-    }
-}
-
 impl CounterReader {
     /// Bind one output temporality for an HTTP pull route.
     #[must_use]
@@ -271,31 +230,19 @@ impl CounterReader {
         &self,
         at: Option<CounterCommit>,
     ) -> Result<Option<CounterReadLease>, JournalError> {
-        let mut state = self.state.lock();
-        let history = state.view.history()?;
-        let Some(checkpoint) =
-            snapshot::select(history, self.incarnation, at, |s| s.commit.sequence.get())?
-        else {
-            return Ok(None);
-        };
-        if state.in_use == self.limit.get() {
-            return Err(JournalError::ReadLimit {
-                limit: self.limit.get(),
-            });
-        }
-        let checkpoint = Arc::clone(checkpoint);
-        state.in_use += 1;
-        Ok(Some(CounterReadLease {
-            commit: checkpoint.commit,
-            checkpoint,
-            _slot: ReadSlot(Arc::clone(&self.state)),
-        }))
+        Ok(self
+            .catalog
+            .pin(at, |s| s.commit.sequence.get())?
+            .map(|checkpoint| CounterReadLease {
+                commit: checkpoint.commit,
+                checkpoint,
+            }))
     }
 }
 
 /// The sole publishing capability. Closing the writer revokes all handles
 /// and drops the catalog; previously granted leases retain only their cut.
-pub(super) struct ReaderBinding(CounterReader);
+pub(super) struct ReaderBinding(leases::Binding<ReadCut>);
 
 struct CounterSource {
     reader: CounterReader,
@@ -330,49 +277,35 @@ impl SnapshotSource for CounterSource {
 
 impl ReaderBinding {
     fn new(incarnation: u128, limit: NonZeroU16, history: &History) -> Self {
-        Self(CounterReader {
+        Self(leases::Binding::new(
             incarnation,
             limit,
-            state: Arc::new(Mutex::new(ReadState {
-                view: View::published(incarnation, history),
-                in_use: 0,
-            })),
-        })
+            published(incarnation, history),
+        ))
     }
-}
-
-impl Drop for ReaderBinding {
-    fn drop(&mut self) {
-        self.0.state.lock().view = View::Closed;
+    fn reader(&self, limit: NonZeroU16) -> Result<CounterReader, JournalError> {
+        Ok(CounterReader {
+            catalog: self.0.reader(limit)?,
+        })
     }
 }
 
 // While staging, readers can still pin the last confirmed head. Returning
 // an error or dropping the publication future fences new pins until reopen.
-pub(super) struct PendingPublication<'a>(Option<&'a ReaderBinding>);
+pub(super) struct PendingPublication<'a>(leases::Pending<'a, ReadCut>);
 
 impl<'a> PendingPublication<'a> {
-    pub(super) const fn new(binding: Option<&'a ReaderBinding>) -> Self {
-        Self(binding)
+    pub(super) fn new(binding: Option<&'a ReaderBinding>) -> Self {
+        Self(leases::Pending::new(binding.map(|b| &b.0)))
     }
 
-    pub(super) fn confirm(mut self, history: &History) {
-        if let Some(binding) = self.0.take() {
-            let view = View::published(binding.0.incarnation, history);
-            binding.0.state.lock().view = view;
-        }
+    pub(super) fn confirm(self, history: &History) {
+        self.0
+            .confirm(|incarnation| published(incarnation, history));
     }
 
-    pub(super) fn confirm_unchanged(mut self) {
-        let _ = self.0.take();
-    }
-}
-
-impl Drop for PendingPublication<'_> {
-    fn drop(&mut self) {
-        if let Some(binding) = self.0 {
-            binding.0.state.lock().view = View::Unresolved;
-        }
+    pub(super) fn confirm_unchanged(self) {
+        self.0.confirm_unchanged();
     }
 }
 
@@ -384,12 +317,7 @@ impl FirstCounter {
         let binding = self
             .reader_binding
             .get_or_insert_with(|| ReaderBinding::new(self.incarnation, max_leases, &self.head));
-        if binding.0.limit != max_leases {
-            return Err(JournalError::Invalid(
-                "snapshot routes must share one reader limit",
-            ));
-        }
-        Ok(binding.0.clone())
+        binding.reader(max_leases)
     }
 }
 
@@ -406,8 +334,8 @@ mod tests {
         let live = ReaderBinding::new(1, NonZeroU16::MIN, &Vec::new());
         let other = ReaderBinding::new(2, NonZeroU16::MIN, &Vec::new());
         let readers = BTreeMap::from([
-            ("edge".into(), live.0.clone()),
-            ("other".into(), other.0.clone()),
+            ("edge".into(), live.reader(NonZeroU16::MIN).unwrap()),
+            ("other".into(), other.reader(NonZeroU16::MIN).unwrap()),
         ]);
         let select = |name: &str| CounterSourceConfig {
             instance: name.into(),
@@ -450,7 +378,7 @@ mod tests {
             keep_from: 1,
         };
         let binding = ReaderBinding::new(31, NonZeroU16::MIN, &vec![Arc::new(previous)]);
-        let reader = binding.0.clone();
+        let reader = binding.reader(NonZeroU16::MIN).unwrap();
         let staging = PendingPublication::new(Some(&binding));
         let pinned = reader.try_pin(None).unwrap().unwrap();
         drop(staging);

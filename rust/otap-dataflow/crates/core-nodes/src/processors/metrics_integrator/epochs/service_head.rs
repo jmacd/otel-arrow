@@ -9,6 +9,7 @@ use super::super::{
     checkpoint::{CHECKPOINT_NAME, MAX_HEAD_BYTES, RETAINED, select_retained},
     counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS},
     journal::{JournalLocation, RecoveryStart},
+    leases,
 };
 use super::{
     CounterContributor, InputJournal, InputOrdinal, JournalError, MAX_INPUT_RECORDS,
@@ -23,7 +24,9 @@ use std::{
     sync::Arc,
 };
 
+mod reader;
 mod storage;
+pub use reader::{ServiceCounterReadLease, ServiceCounterReader};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +95,7 @@ impl Usage {
 pub struct ServiceCounterPublisher {
     journal: InputJournal,
     state: State,
+    reader: Option<leases::Binding<reader::ServiceCut>>,
 }
 
 struct State {
@@ -172,6 +176,7 @@ impl InputJournal {
         Ok(ServiceCounterPublisher {
             journal: self,
             state,
+            reader: None,
         })
     }
 }
@@ -289,7 +294,11 @@ impl ServiceCounterPublisher {
         }
         let files = state.files.take().expect("loaded head");
         state.files = Some(tokio::task::spawn_blocking(move || files.finish_recovery()).await??);
-        Ok(Self { journal, state })
+        Ok(Self {
+            journal,
+            state,
+            reader: None,
+        })
     }
 
     /// Durably admit clocked raw records, reserving their selected identities and work
@@ -386,6 +395,7 @@ impl ServiceCounterPublisher {
         let mut history: History = self.state.history.last().cloned().into_iter().collect();
         let profile = profile.clone();
         let files = self.state.files.take().expect("ready publisher");
+        let notify = leases::Pending::new(self.reader.as_ref());
         let (files, history) = tokio::task::spawn_blocking(move || {
             history.push(Arc::new(storage::materialize(commit, window)));
             let files = storage::publish(files, &profile, &history)?;
@@ -394,6 +404,7 @@ impl ServiceCounterPublisher {
         .await??;
         self.state.files = Some(files);
         self.state.history = history;
+        notify.confirm(|_| reader::public_cuts(&self.state.history));
         let _ = self.state.pending.pop_front();
         self.snapshot(None)
     }

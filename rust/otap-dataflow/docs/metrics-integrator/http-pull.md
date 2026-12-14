@@ -72,6 +72,38 @@ internal failures. No partial payload is returned on encoding failure.
 
 [route]: ../../crates/core-nodes/src/exporters/http_pull/mod.rs
 
+## Live service coverage over Arrow IPC
+
+An embedder can serve the [strict service publisher][service-head] while
+it continues admitting and publishing input. Bind its read handle with
+`publisher.bind_reader(max_leases)`, then construct
+`ServiceCounterRoute::bind("/coverage", reader, max_bytes)`. Pass a
+pre-opened loopback socket to `route.serve_loopback` with the connection
+limit and deadline. Binding a reader alone opens no socket.
+
+The only representation is `application/vnd.apache.arrow.stream`: one
+complete stream containing the [public service table][service-table] at
+the latest durable commit. For a host serving `/coverage` on port 9464:
+
+```sh
+curl -fsS -H 'Accept: application/vnd.apache.arrow.stream' \
+  http://127.0.0.1:9464/coverage -o coverage.arrow
+```
+
+An uncertain `123` has both its number and `uncertain=true` in the same
+row. An OTLP-only or Prometheus-only request gets `406` before it takes
+a lease. Genesis returns `204`; a published empty table returns `200`
+with its commit metadata. A complete IPC encoding can be reused across
+requests; each route still enforces its own byte limit. An oversized
+response fails without sending partial IPC. Handles for one publisher
+share a pin limit, and a response holds its pin through the final write.
+On shutdown or ambiguous publication, new GETs return `503`; after
+restart bind a new handle. The registered `http_pull` extension's YAML
+routes remain codec-backed OTAP routes; this typed route is embedded.
+
+[service-head]: commits.md#embedded-service-counter-publication
+[service-table]: readers.md#reading-committed-service-coverage
+
 ## Selecting a named reader
 
 The [example route YAML][yaml] selects instance `edge`, cumulative output,

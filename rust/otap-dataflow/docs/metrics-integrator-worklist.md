@@ -131,8 +131,9 @@ the same deliverables; a chapter may cover several related items.
   within the same state limits. The [embedded service head][service-head]
   durably publishes the subtotal and its coverage together. Its [Arrow
   reader](metrics-integrator/readers.md#reading-committed-service-coverage)
-  preserves them at one commit. Next, connect live delivery without
-  representing incomplete totals as exact on ordinary exports. Defer resource-wide
+  preserves them at one commit. An embedded [live loopback route][coverage-route]
+  serves that cut as Arrow IPC and refuses ordinary metric encodings.
+  Configured pipeline delivery and durable push remain open. Defer resource-wide
   `up` propagation and wire assignments for the proposed flags.
 - [ ] **Implement durable output-epoch rollover (C5, D2-D3, F3).** Plan
   for operator-configurable cadence. Record the chosen seal and input
@@ -154,3 +155,4 @@ the same deliverables; a chapter may cover several related items.
 [marker-readers]: metrics-integrator/readers.md#embedded-timeout-markers
 [service-total]: metrics-integrator/accumulators.md#embedded-service-counter-totals
 [service-head]: metrics-integrator/commits.md#embedded-service-counter-publication
+[coverage-route]: metrics-integrator/http-pull.md#live-service-coverage-over-arrow-ipc

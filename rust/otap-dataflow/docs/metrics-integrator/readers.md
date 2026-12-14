@@ -82,7 +82,15 @@ For example, `double_value=123` with `uncertain=true` is a valued,
 incomplete subtotal. Preserve both fields. This is a typed Arrow read,
 not an OTLP encoding or a new flag assignment.
 
+For a running writer, `publisher.bind_reader(max_leases)` returns a
+read-only handle. `try_pin(None)` or `try_pin(Some(token))` selects a
+single cut under the shared slot limit. A lease exposes `service_rows()`
+and a size-limited `ipc_stream(max_bytes)`, independently of subsequent
+commits or writer shutdown. The [live Arrow route][coverage-route] holds
+the lease until the transport releases the response.
+
 [service-head]: commits.md#embedded-service-counter-publication
+[coverage-route]: http-pull.md#live-service-coverage-over-arrow-ipc
 
 ## Embedded timeout markers
 
