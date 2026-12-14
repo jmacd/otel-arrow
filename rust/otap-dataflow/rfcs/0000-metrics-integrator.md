@@ -450,16 +450,18 @@ input can supply the evidence. A timeout is not a safe eviction boundary.
 Cumulative aggregations **must support durable output-epoch rollover**.
 The rollover policy chooses a seal boundary `B`. Record that decision and
 its input cut, then publish `B` as the new output `start_time_unix_nano`.
-Recovery reuses the recorded boundary. The intended operator control is
-the rollover cadence (for example, a maximum epoch age aligned to the
-rule's seals); the configuration and default are open. Durability is
-required regardless of what triggers rollover.
+Recovery reuses the recorded boundary. For the strict service profile,
+[`max_output_epoch_age`][rollover] selects a maximum age aligned to the
+rule's seals; omission retains one output epoch. Durability is required
+regardless of what triggers rollover.
 
 After publication, release a disappeared contributor's evidence only when
 late correction, replay and retry no longer need it. Carry continuing
 writers' baselines into the new epoch so their old totals are not counted
 again. A gauge's live population can shrink on absence; an UpDownCounter
 can have a measured decrease, but disappearance itself is not a decrement.
+
+[rollover]: ../docs/metrics-integrator/commits.md#durable-service-output-epoch-handoff
 
 ### Arrow IPC snapshot representation
 

@@ -8,6 +8,7 @@ use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use std::fs;
 
 mod http;
+mod rollover;
 
 const CAP: u64 = 256 << 20;
 const INC: u128 = u128::MAX - 42;
@@ -278,12 +279,12 @@ async fn recovery_matches_the_service_cut_to_its_journal() {
     assert_eq!(fs::read(staging).unwrap(), b"preserve until validated");
 }
 
-/// Scenario: A single service fills the contributor limit with distinct point labels and reopens after all writers have timed out.
-/// Guarantees: An extra label cannot borrow an expired slot or consume a raw ordinal; the known contributor can return and the next cutoff still publishes.
+/// Scenario: A single service fills the contributor limit, times out and rolls its output epoch while the raw genesis prefix remains pinned.
+/// Guarantees: Neither timeout nor rollover releases reserved keys prematurely. Refusal consumes no ordinal and a continuing key contributes only its new change after restart.
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn recovered_admission_keeps_inactive_identities_reserved() {
-    let (_dir, config, mut writer) = provision().await;
+    let (_dir, config, mut writer) = rollover::rolling(10, 25).await;
     for base in (0..256).step_by(32) {
         let group = (base..base + 32)
             .map(|id| series_batch("api", "a", &id.to_string(), Some(10), 20, Integer(1), 0))
@@ -302,7 +303,7 @@ async fn recovered_admission_keeps_inactive_identities_reserved() {
         result(Some(Integer(256)), true, 0)
     );
     drop(writer);
-    let mut writer = ServiceCounterPublisher::resume(config, INC, CAP, "calls", "1")
+    let mut writer = ServiceCounterPublisher::resume(config.clone(), INC, CAP, "calls", "1")
         .await
         .unwrap();
     let extra = series_batch("api", "a", "new", Some(10), 35, Integer(7), 0);
@@ -310,14 +311,39 @@ async fn recovered_admission_keeps_inactive_identities_reserved() {
     let known = series_batch("api", "a", "0", Some(10), 35, Integer(2), 0);
     let range = writer.admit(vec![known, cutoff(35)], 115).await.unwrap();
     assert_eq!(Some(*range.start()), old.next());
+    let rolled = writer.publish_next().await.unwrap().unwrap();
+    assert!(rolled.opens_next_epoch);
     assert_eq!(
-        writer
-            .publish_next()
-            .await
-            .unwrap()
-            .unwrap()
-            .window
-            .services["api"],
+        rolled.window.services["api"],
         result(Some(Integer(257)), true, 0)
+    );
+    drop(writer);
+    let mut writer = ServiceCounterPublisher::resume(config, INC, CAP, "calls", "1")
+        .await
+        .unwrap();
+    assert!(
+        writer
+            .admit(
+                vec![series_batch("api", "a", "new", Some(10), 40, Integer(8), 0)],
+                116
+            )
+            .await
+            .is_err()
+    );
+    let _ = writer
+        .admit(
+            vec![
+                series_batch("api", "a", "0", Some(10), 40, Integer(3), 0),
+                cutoff(40),
+            ],
+            116,
+        )
+        .await
+        .unwrap();
+    let next = writer.publish_next().await.unwrap().unwrap();
+    assert_eq!(next.window.start_unix_nano, 35);
+    assert_eq!(
+        next.window.services["api"],
+        result(Some(Integer(1)), true, 0)
     );
 }

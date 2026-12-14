@@ -137,13 +137,18 @@ the same deliverables; a chapter may cover several related items.
   publisher and binds the route by reader name. Durable push delivery for
   service coverage remains open. Defer resource-wide
   `up` propagation and wire assignments for the proposed flags.
-- [ ] **Implement durable output-epoch rollover (C5, D2-D3, F3).** Plan
-  for operator-configurable cadence. Record the chosen seal and input
-  cut; publish the new cumulative start before reclaiming eligible
-  contributor state. Exercise the [timeout and rollover fixture][timeout-fixture]
-  across publication and restart, including continuing and returning writers.
-  Account for cold storage and lookup cost as well as RAM. Dropping a
-  marker from a read view must not discard the only copy of a counter baseline.
+- [x] **Publish durable output-epoch rollover for strict service counters
+  (D2-D3, F3).** The optional maximum epoch age selects an actual cutoff.
+  The WAL records the handoff and the atomic head preserves the old
+  result and identifies the next start. The [rollover fixture][timeout-fixture]
+  covers queued handoffs, failed publication, restart and a continuing
+  writer contributing only its new change.
+- [ ] **Reclaim eligible contributor state after rollover (C5, F3).**
+  Checkpoint the predecessors, future observations and gap evidence
+  still needed at the new start. Advance retention only after the old
+  correction, replay and retry obligations pass. Prove a retired slot
+  can be reused safely when a writer returns. The current writer keeps
+  the genesis pin and charges old identities against its admission limits.
 - [ ] **Extend by capability.** Add gauge and ordinary histogram recording
   rules and broader [recording-rule front ends][rfc]. Negotiate progressive
   refinement, gauge histograms and both sampling modes separately.

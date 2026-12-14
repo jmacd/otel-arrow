@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::ReceiptClock;
 use super::*;
 use CounterEvidence::{Absent, Baseline, Gap, Interval, Overlap};
 use Value::{Double, Integer};

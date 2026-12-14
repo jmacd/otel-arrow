@@ -195,7 +195,7 @@ static HEADER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
 });
 static HEADER_FINGERPRINT: LazyLock<SchemaFingerprint> =
     LazyLock::new(|| *blake3::hash(b"metrics_integrator.local_input.v1").as_bytes());
-static CLOCK_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
+fn clock_schema(version: &str) -> Arc<Schema> {
     let mut fields = HEADER_SCHEMA.fields().to_vec();
     fields.extend(
         ["receipt_unix_nano", "inactivity_timeout_nano"]
@@ -203,11 +203,16 @@ static CLOCK_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
     );
     Arc::new(Schema::new_with_metadata(
         fields,
-        HashMap::from([("metrics_integrator.input.version".into(), "2".into())]),
+        HashMap::from([("metrics_integrator.input.version".into(), version.into())]),
     ))
-});
+}
+static CLOCK_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| clock_schema("2"));
 static CLOCK_FINGERPRINT: LazyLock<SchemaFingerprint> =
     LazyLock::new(|| *blake3::hash(b"metrics_integrator.local_input.v2").as_bytes());
+// A v3 header is exclusively a clocked cutoff that also opens the next output epoch.
+static ROLLOVER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| clock_schema("3"));
+static ROLLOVER_FINGERPRINT: LazyLock<SchemaFingerprint> =
+    LazyLock::new(|| *blake3::hash(b"metrics_integrator.rollover_cutoff.v3").as_bytes());
 static CUTOFF_DESCRIPTOR: LazyLock<BundleDescriptor> =
     LazyLock::new(|| BundleDescriptor::new(vec![header_slot()]));
 
@@ -238,6 +243,12 @@ struct ReceiptClock {
     timeout: NonZeroU64,
 }
 
+#[derive(Clone, Copy)]
+struct ClockedRecord {
+    receipt: ReceiptClock,
+    rollover: bool,
+}
+
 impl LocalInput {
     /// Attach the writer-assigned ordinal. All metric slots and the header
     /// travel in the same WAL frame and segment manifest entry.
@@ -248,7 +259,7 @@ impl LocalInput {
     fn into_bundle_with_clock(
         self,
         ordinal: InputOrdinal,
-        clock: Option<ReceiptClock>,
+        stamp: Option<ClockedRecord>,
     ) -> Result<InputBundle, JournalError> {
         let (data, cutoff) = match self {
             Self::Metrics(metrics) => {
@@ -262,11 +273,21 @@ impl LocalInput {
             Arc::new(UInt64Array::from_iter_values([ordinal.0.get()])),
             Arc::new(UInt64Array::from_iter([cutoff])),
         ];
-        let (schema, fingerprint) = if let Some(clock) = clock {
+        let (schema, fingerprint) = if let Some(stamp) = stamp {
+            let clock = stamp.receipt;
             for value in [clock.at, clock.timeout.get()] {
                 columns.push(Arc::new(UInt64Array::from_iter_values([value])));
             }
-            (&*CLOCK_SCHEMA, *CLOCK_FINGERPRINT)
+            if stamp.rollover {
+                if cutoff.is_none() {
+                    return Err(JournalError::Invalid(
+                        "rollover requires an evaluation cutoff",
+                    ));
+                }
+                (&*ROLLOVER_SCHEMA, *ROLLOVER_FINGERPRINT)
+            } else {
+                (&*CLOCK_SCHEMA, *CLOCK_FINGERPRINT)
+            }
         } else {
             (&*HEADER_SCHEMA, *HEADER_FINGERPRINT)
         };
@@ -295,7 +316,7 @@ impl LocalInput {
     fn from_tables(
         mut tables: HashMap<SlotId, RecordBatch>,
         expected: InputOrdinal,
-    ) -> Result<(Self, Option<ReceiptClock>), JournalError> {
+    ) -> Result<(Self, Option<ClockedRecord>), JournalError> {
         let header = tables
             .remove(&INTEGRATOR_INPUT_SLOT)
             .ok_or(JournalError::Invalid("missing input header"))?;
@@ -304,17 +325,25 @@ impl LocalInput {
                 "expected one integrator input header row",
             ));
         }
-        let clock = if header.schema_ref() == &*HEADER_SCHEMA {
+        let stamp = if header.schema_ref() == &*HEADER_SCHEMA {
             None
-        } else if header.schema_ref() == &*CLOCK_SCHEMA {
-            let timeout = header.column(3).as_primitive::<UInt64Type>().value(0);
-            Some(ReceiptClock {
-                at: header.column(2).as_primitive::<UInt64Type>().value(0),
-                timeout: NonZeroU64::new(timeout)
-                    .ok_or(JournalError::Invalid("zero inactivity timeout"))?,
-            })
         } else {
-            return Err(JournalError::Invalid("unsupported input header schema"));
+            let rollover = if header.schema_ref() == &*CLOCK_SCHEMA {
+                false
+            } else if header.schema_ref() == &*ROLLOVER_SCHEMA {
+                true
+            } else {
+                return Err(JournalError::Invalid("unsupported input header schema"));
+            };
+            let timeout = header.column(3).as_primitive::<UInt64Type>().value(0);
+            Some(ClockedRecord {
+                receipt: ReceiptClock {
+                    at: header.column(2).as_primitive::<UInt64Type>().value(0),
+                    timeout: NonZeroU64::new(timeout)
+                        .ok_or(JournalError::Invalid("zero inactivity timeout"))?,
+                },
+                rollover,
+            })
         };
         let ordinal = header.column(0).as_primitive::<UInt64Type>();
         let found = ordinal.value(0);
@@ -330,7 +359,12 @@ impl LocalInput {
                 Self::Cutoff {
                     boundary_unix_nano: cutoff.value(0),
                 },
-                clock,
+                stamp,
+            ));
+        }
+        if stamp.is_some_and(|s| s.rollover) {
+            return Err(JournalError::Invalid(
+                "rollover requires an evaluation cutoff",
             ));
         }
         let mut metrics = Metrics::default();
@@ -341,7 +375,7 @@ impl LocalInput {
             metrics.set(payload, batch)?;
         }
         require_metric_table(&metrics)?;
-        Ok((Self::Metrics(metrics), clock))
+        Ok((Self::Metrics(metrics), stamp))
     }
 }
 

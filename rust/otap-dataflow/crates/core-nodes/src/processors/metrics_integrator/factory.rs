@@ -129,14 +129,15 @@ impl Config {
             super::checkpoint::check_spatial_id(id)?;
         }
         if let Some(strict) = &self.strict_service {
-            let _ = strict.validate()?;
+            let _ = strict.validate(self.epoch_start_unix_nano)?;
             if self.rule.is_some() || self.spatial_id.is_some() || self.push_reader.is_some() {
                 return Err(JournalError::Invalid(
                     "strict_service cannot bind opl_query, spatial_id or push_reader",
                 ));
             }
+        } else {
+            self.fixed_rule().check_epoch(self.epoch_start_unix_nano)?;
         }
-        self.fixed_rule().check_epoch(self.epoch_start_unix_nano)?;
         if let Some(push) = &self.push_reader {
             check_instance(&push.output)?;
             if self.fixed_rule() != CounterRule::RequestsByService {
@@ -463,6 +464,9 @@ mod tests {
             ("unit", json!("x".repeat(129))),
             ("inactivity_timeout", json!("0s")),
             ("inactivity_timeout", json!("60000000000s")),
+            ("max_output_epoch_age", json!("0s")),
+            ("max_output_epoch_age", json!("90s")),
+            ("max_output_epoch_age", json!("60000000000s")),
         ] {
             let mut other = cfg.clone();
             other["strict_service"][key] = value;

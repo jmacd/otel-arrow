@@ -19,6 +19,7 @@ use std::{
 };
 
 const FORMAT: &str = "metrics_integrator.strict_service_asof.v1";
+const ROLLING_FORMAT: &str = "metrics_integrator.strict_service_asof.v2";
 static FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     vec![
         Field::new("service", DataType::Utf8, false),
@@ -49,6 +50,15 @@ struct Cut {
     sequence: NonZeroU64,
     closing: NonZeroU64,
     end: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<OutputEpoch>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputEpoch {
+    opening: Seal,
+    opens_next: bool,
 }
 
 fn bundle(
@@ -62,14 +72,26 @@ fn bundle(
                 sequence: s.commit.sequence,
                 closing: s.window.closing_cut.0,
                 end: s.window.end_unix_nano,
+                epoch: profile.max_output_epoch_age_ns.map(|_| OutputEpoch {
+                    opening: Seal {
+                        ordinal: s.window.opening_cut.0,
+                        boundary: s.window.start_unix_nano,
+                    },
+                    opens_next: s.opens_next_epoch,
+                }),
             })
         }),
     })?;
     // Schema metadata distinguishes two versions of the same services in one segment.
     let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
+    let format = if profile.max_output_epoch_age_ns.is_some() {
+        ROLLING_FORMAT
+    } else {
+        FORMAT
+    };
     let schema = Arc::new(Schema::new_with_metadata(
         FIELDS.clone(),
-        HashMap::from([(FORMAT.into(), manifest)]),
+        HashMap::from([(format.into(), manifest)]),
     ));
     let batch = match snapshot {
         None => RecordBatch::new_empty(schema),
@@ -83,8 +105,9 @@ fn public_cut(
     commit: CounterCommit,
     window: ServiceCounterWindow,
     columns: Vec<ArrayRef>,
+    opens_next_epoch: bool,
 ) -> PublishedServiceCounters {
-    let metadata = HashMap::from([
+    let mut metadata = HashMap::from([
         ("metrics_integrator.service_rows.version".into(), "1".into()),
         ("incarnation".into(), commit.incarnation.to_string()),
         ("commit_sequence".into(), commit.sequence.to_string()),
@@ -96,6 +119,12 @@ fn public_cut(
         ),
         ("time_unix_nano".into(), window.end_unix_nano.to_string()),
     ]);
+    if opens_next_epoch {
+        let _ = metadata.insert(
+            "next_start_time_unix_nano".into(),
+            window.end_unix_nano.to_string(),
+        );
+    }
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(FIELDS.clone(), metadata)),
         columns,
@@ -104,6 +133,7 @@ fn public_cut(
     PublishedServiceCounters {
         commit,
         window,
+        opens_next_epoch,
         rows: batch,
     }
 }
@@ -111,6 +141,7 @@ fn public_cut(
 pub(super) fn materialize(
     commit: CounterCommit,
     window: ServiceCounterWindow,
+    opens_next_epoch: bool,
 ) -> PublishedServiceCounters {
     let rows = &window.services;
     let columns: Vec<ArrayRef> = vec![
@@ -128,7 +159,7 @@ pub(super) fn materialize(
             u32::try_from(s.unallocated_intervals).expect("bounded observation count")
         }))),
     ];
-    public_cut(commit, window, columns)
+    public_cut(commit, window, columns, opens_next_epoch)
 }
 
 pub(super) fn publish(
@@ -224,9 +255,10 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             .filter(|b| b.num_rows() <= MAX_SERVICES)
             .ok_or(JournalError::Invalid("invalid service checkpoint tables"))?;
         let schema = batch.schema_ref();
+        let rolling = schema.metadata().contains_key(ROLLING_FORMAT);
         let json = schema
             .metadata()
-            .get(FORMAT)
+            .get(if rolling { ROLLING_FORMAT } else { FORMAT })
             .filter(|_| schema.metadata().len() == 1 && schema.fields() == &*FIELDS)
             .ok_or(JournalError::Invalid(
                 "incompatible service checkpoint profile",
@@ -238,10 +270,12 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             || p.start == 0
             || p.start > i64::MAX as u64
             || p.opening.get() >= MAX_INPUT_RECORDS
+            || rolling != p.max_output_epoch_age_ns.is_some()
             || profile.as_ref().is_some_and(|first| first != &p)
         {
             return Err(JournalError::Invalid("invalid service checkpoint metadata"));
         }
+        check_age(p.start, p.max_output_epoch_age_ns)?;
         let p = profile.insert(p);
         let Position::Evaluated(cut) = cut else {
             if reader.bundle_count() != 1 || batch.num_rows() != 0 {
@@ -249,15 +283,30 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             }
             continue;
         };
-        if cut.closing <= p.opening
+        let (opening, opens_next) = match (rolling, cut.epoch) {
+            (false, None) => (p.initial(), false),
+            (true, Some(epoch)) => (epoch.opening, epoch.opens_next),
+            _ => {
+                return Err(JournalError::Invalid(
+                    "missing or unexpected service output epoch",
+                ));
+            }
+        };
+        if opening.ordinal < p.opening
+            || opening.boundary < p.start
+            || (opening.ordinal == p.opening) != (opening.boundary == p.start)
+            || cut.sequence == NonZeroU64::MIN && opening != p.initial()
+            || opens_next != p.rolls_at(opening, cut.end)
+            || cut.closing <= opening.ordinal
             || cut.closing.get() > MAX_INPUT_RECORDS
-            || cut.end <= p.start
+            || cut.end <= opening.boundary
             || cut.end > i64::MAX as u64
             || cut.sequence.get() > cut.closing.get() - p.opening.get()
             || history.last().is_some_and(|prev| {
                 prev.commit.sequence.get() + 1 != cut.sequence.get()
                     || prev.window.closing_cut.0 >= cut.closing
                     || prev.window.end_unix_nano >= cut.end
+                    || prev.following_opening() != opening
             })
             || reader.bundle_count() == 1 && cut.sequence != NonZeroU64::MIN
         {
@@ -273,13 +322,14 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             ServiceCounterWindow {
                 name: p.name.clone(),
                 unit: p.unit.clone(),
-                opening_cut: InputOrdinal(p.opening),
+                opening_cut: InputOrdinal(opening.ordinal),
                 closing_cut: InputOrdinal(cut.closing),
-                start_unix_nano: p.start,
+                start_unix_nano: opening.boundary,
                 end_unix_nano: cut.end,
                 services: services(batch)?,
             },
             batch.columns().to_vec(),
+            opens_next,
         )));
     }
     Ok((profile.expect("nonempty head"), history))

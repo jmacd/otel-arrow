@@ -127,7 +127,38 @@ preserve the input known at each commit: a later cut can include later
 evidence. They are not additive deltas or an ordinary sealed-only OTLP
 feed. The [configured pipeline](examples.md#run-the-strict-service-pipeline)
 resumes the same profile relative to `engine.state_dir` and exports a
-typed reader only after recovery. Reclamation across epochs remains open.
+typed reader only after recovery.
+
+### Durable service output-epoch handoff
+
+By default all service cuts use the provisioned opening. With
+`strict_service.max_output_epoch_age`, the first recorded cutoff at or
+beyond that event-time age closes the current epoch. The WAL marks the
+decision in the cutoff itself, at its own ordinal. Several cutoffs can be
+admitted together: each uses the last admitted handoff when deciding
+whether it rolls. Publication advances independently, in cutoff order.
+
+The closing commit still describes `(old_start, B]` and carries its
+original value and uncertainty. The same atomic head declares `B` as the
+next opening. The next commit uses `(B, end]`, with genuine input
+predecessors recovered from the pinned journal. If `103` was accounted
+at `B`, a continuing reading of `105` contributes `2`. An interval
+straddling `B` still follows the strict allocation policy. No synthetic
+zero, writer reset or change of commit sequence is needed.
+
+Recovery verifies the marked cutoffs, their ordinals and the openings
+of retained commits against the provisioned policy. After interrupted
+staging, replay uses the recorded decision, not today's clock or YAML.
+An unmarked required handoff, an unexpected mark, or a head naming a
+different opening stops recovery. Unconfigured stores keep their existing
+formats. Rolling stores use a distinct head profile and rollover cutoff
+format; older binaries cannot resume them.
+
+This handoff changes **output accounting**, not the raw bookmark or
+cardinality budget. Reclaiming inactive writers still requires recoverable
+boundary state and completion of the old [retention obligations][retire].
+
+[retire]: limits.md#retire-by-event-time-not-by-scrape-activity
 
 [strict-services]: accumulators.md#embedded-service-counter-totals
 

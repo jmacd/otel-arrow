@@ -82,6 +82,12 @@ For example, `double_value=123` with `uncertain=true` is a valued,
 incomplete subtotal. Preserve both fields. This is a typed Arrow read,
 not an OTLP encoding or a new flag assignment.
 
+On the closing cut of a rolling output epoch, optional schema metadata
+`next_start_time_unix_nano` equals `time_unix_nano`. Read this cut using
+its original `start_time_unix_nano`. The following commit uses the
+announced boundary as its start; never difference cumulative values
+across that change. Reader pins and GETs do not trigger the handoff.
+
 For a running writer, `publisher.bind_reader(max_leases)` returns a
 read-only handle. `try_pin(None)` or `try_pin(Some(token))` selects a
 single cut under the shared slot limit. A lease exposes `service_rows()`

@@ -41,23 +41,36 @@ pub struct StrictServiceConfig {
     /// Receipt-clock silence required for an inferred no-value transition.
     #[serde(with = "humantime_serde")]
     pub inactivity_timeout: Duration,
+    /// Optional maximum output epoch age, in whole UTC minutes. Omission keeps one epoch.
+    #[serde(default, with = "humantime_serde")]
+    pub max_output_epoch_age: Option<Duration>,
 }
 
 impl StrictServiceConfig {
     pub(in crate::processors::metrics_integrator) fn validate(
         &self,
-    ) -> Result<NonZeroU64, JournalError> {
+        epoch: u64,
+    ) -> Result<(NonZeroU64, Option<NonZeroU64>), JournalError> {
+        CounterRule::RequestsByService.check_epoch(epoch)?;
         if self.name.is_empty() || self.name.len() > MAX_LABEL || self.unit.len() > MAX_LABEL {
             return Err(JournalError::Invalid("invalid cumulative counter selector"));
         }
-        self.inactivity_timeout
+        let timeout = self
+            .inactivity_timeout
             .as_nanos()
             .try_into()
             .ok()
             .and_then(NonZeroU64::new)
             .ok_or(JournalError::Invalid(
                 "inactivity_timeout must fit positive nanoseconds",
-            ))
+            ))?;
+        let age = self.max_output_epoch_age.map(|d| {
+            u64::try_from(d.as_nanos()).ok().and_then(NonZeroU64::new)
+                .filter(|n| n.get() <= i64::MAX as u64 && n.get().is_multiple_of(MINUTE))
+                .ok_or(JournalError::Invalid("max_output_epoch_age must be a positive whole number of minutes in the timestamp range"))
+        }).transpose()?;
+        check_age(epoch, age)?;
+        Ok((timeout, age))
     }
 
     /// Provision a fresh named instance under the held engine root. The opening UTC
@@ -71,8 +84,7 @@ impl StrictServiceConfig {
         epoch: u64,
         receipt_unix_nano: u64,
     ) -> Result<ServiceCounterPublisher, JournalError> {
-        let timeout = self.validate()?;
-        CounterRule::RequestsByService.check_epoch(epoch)?;
+        let (timeout, age) = self.validate(epoch)?;
         let mut journal = InputJournal::create_at(
             JournalLocation::Instance(root, instance),
             incarnation,
@@ -89,7 +101,7 @@ impl StrictServiceConfig {
             )
             .await?;
         let mut writer = journal
-            .into_service_publisher(&self.name, &self.unit)
+            .into_service_publisher_at(&self.name, &self.unit, age)
             .await?;
         writer.state.minute_grid = true;
         Ok(writer)
@@ -105,15 +117,14 @@ impl StrictServiceConfig {
         capacity: u64,
         epoch: u64,
     ) -> Result<ServiceCounterPublisher, JournalError> {
-        let timeout = self.validate()?;
-        CounterRule::RequestsByService.check_epoch(epoch)?;
+        let (timeout, age) = self.validate(epoch)?;
         ServiceCounterPublisher::resume_at(
             JournalLocation::Instance(root, instance),
             incarnation,
             capacity,
             &self.name,
             &self.unit,
-            Some((epoch, timeout)),
+            Some((epoch, timeout, age)),
         )
         .await
     }
@@ -128,6 +139,48 @@ struct Profile {
     opening: NonZeroU64,
     start: u64,
     timeout: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_epoch_age_ns: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seal {
+    ordinal: NonZeroU64,
+    boundary: u64,
+}
+
+impl Profile {
+    fn initial(&self) -> Seal {
+        Seal {
+            ordinal: self.opening,
+            boundary: self.start,
+        }
+    }
+
+    fn rolls_at(&self, opening: Seal, boundary: u64) -> bool {
+        self.max_output_epoch_age_ns
+            .is_some_and(|age| boundary.saturating_sub(opening.boundary) >= age.get())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Decision {
+    seal: Seal,
+    rollover: bool,
+}
+
+fn check_age(start: u64, age: Option<NonZeroU64>) -> Result<(), JournalError> {
+    if age.is_some_and(|n| {
+        start
+            .checked_add(n.get())
+            .is_none_or(|b| b > i64::MAX as u64)
+    }) {
+        return Err(JournalError::Invalid(
+            "first service rollover outside the timestamp range",
+        ));
+    }
+    Ok(())
 }
 
 /// One full typed result: the commit token is distinct from either raw input cutoff.
@@ -137,10 +190,26 @@ pub struct PublishedServiceCounters {
     pub commit: CounterCommit,
     /// Measured subtotals and coverage at exactly the same cut.
     pub window: ServiceCounterWindow,
+    /// This closing cutoff is also the durable opening of the next output epoch.
+    pub opens_next_epoch: bool,
     rows: arrow::record_batch::RecordBatch,
 }
 
 impl PublishedServiceCounters {
+    fn following_opening(&self) -> Seal {
+        if self.opens_next_epoch {
+            Seal {
+                ordinal: self.window.closing_cut.0,
+                boundary: self.window.end_unix_nano,
+            }
+        } else {
+            Seal {
+                ordinal: self.window.opening_cut.0,
+                boundary: self.window.start_unix_nano,
+            }
+        }
+    }
+
     /// Borrow the public Arrow projection with its commit, selector and interval in
     /// schema metadata. A shallow batch clone owns its buffers beyond writer closure.
     #[must_use]
@@ -201,7 +270,9 @@ struct State {
     // The blocking publisher owns this lock-holding capability until directory sync.
     // Cancellation or ambiguous failure leaves the instance fenced until reopen.
     files: Option<ReplayCheckpoint>,
-    pending: VecDeque<InputOrdinal>,
+    pending: VecDeque<Decision>,
+    // Admission may be several cutoffs ahead of the published head.
+    admitted_opening: Seal,
     last_boundary: u64,
     minute_grid: bool,
     last_data_receipt: Option<u64>,
@@ -210,6 +281,26 @@ struct State {
 }
 
 impl State {
+    fn published_opening(&self) -> Seal {
+        self.history
+            .last()
+            .map_or_else(|| self.profile.initial(), |s| s.following_opening())
+    }
+
+    fn idle_roll_boundary(&self) -> Option<u64> {
+        let previous = self.history.last()?;
+        if previous.opens_next_epoch || previous.window.services.is_empty() {
+            return None;
+        }
+        let due = self
+            .admitted_opening
+            .boundary
+            .checked_add(self.profile.max_output_epoch_age_ns?.get())?;
+        due.div_ceil(MINUTE)
+            .checked_mul(MINUTE)
+            .filter(|n| *n <= i64::MAX as u64)
+    }
+
     fn needs_tick(&self) -> bool {
         self.history.is_empty()
             || self.usage.max_end > self.last_boundary
@@ -244,9 +335,30 @@ impl InputJournal {
     /// Provision a service-publication head on this writer. Its latest accepted record
     /// must be the clocked opening cutoff. Existing heads are never replaced by genesis.
     pub async fn into_service_publisher(
+        self,
+        name: &str,
+        unit: &str,
+    ) -> Result<ServiceCounterPublisher, JournalError> {
+        self.into_service_publisher_at(name, unit, None).await
+    }
+
+    /// Bind an immutable event-time rollover policy when provisioning a standalone
+    /// publisher. The first recorded cutoff at or beyond this age closes its epoch.
+    pub async fn into_rolling_service_publisher(
+        self,
+        name: &str,
+        unit: &str,
+        max_age_ns: NonZeroU64,
+    ) -> Result<ServiceCounterPublisher, JournalError> {
+        self.into_service_publisher_at(name, unit, Some(max_age_ns))
+            .await
+    }
+
+    async fn into_service_publisher_at(
         mut self,
         name: &str,
         unit: &str,
+        age: Option<NonZeroU64>,
     ) -> Result<ServiceCounterPublisher, JournalError> {
         let opening = self
             .accepted_through()?
@@ -257,12 +369,19 @@ impl InputJournal {
             ));
         }
         let (ledger, times) = self.scan_counters(None, opening, name, unit).await?;
-        let (Some(clock), Some(start)) = (times.clock, times.closing) else {
+        let (Some(stamp), Some(start)) = (times.stamp, times.closing) else {
             return Err(JournalError::Invalid(
                 "service publication requires a clocked opening cutoff",
             ));
         };
+        let clock = stamp.receipt;
+        if stamp.rollover {
+            return Err(JournalError::Invalid(
+                "initial service cutoff already declares a rollover",
+            ));
+        }
         check_boundary(0, start, false)?;
+        check_age(start, age)?;
         let profile = Profile {
             incarnation: self.incarnation,
             name: name.into(),
@@ -270,6 +389,7 @@ impl InputJournal {
             opening: opening.0,
             start,
             timeout: clock.timeout,
+            max_output_epoch_age_ns: age,
         };
         let engine = Arc::clone(&self.engine);
         let state = tokio::task::spawn_blocking(move || {
@@ -278,6 +398,7 @@ impl InputJournal {
             let files = storage::publish(files, &profile, &[])?;
             Ok::<_, JournalError>(State {
                 files: Some(files),
+                admitted_opening: profile.initial(),
                 profile,
                 history: Vec::new(),
                 pending: VecDeque::new(),
@@ -324,7 +445,7 @@ impl ServiceCounterPublisher {
         raw_capacity: u64,
         name: &str,
         unit: &str,
-        pipeline: Option<(u64, NonZeroU64)>,
+        pipeline: Option<(u64, NonZeroU64, Option<NonZeroU64>)>,
     ) -> Result<Self, JournalError> {
         if name.is_empty() || name.len() > MAX_LABEL || unit.len() > MAX_LABEL {
             return Err(JournalError::Invalid("invalid cumulative counter selector"));
@@ -345,8 +466,8 @@ impl ServiceCounterPublisher {
                         "service publication identity or selector mismatch",
                     ));
                 }
-                if pipeline.is_some_and(|expected| expected != (profile.start, profile.timeout)) {
-                    return Err(JournalError::Invalid("configured service epoch or inactivity timeout differs from the published profile"));
+                if pipeline.is_some_and(|expected| expected != (profile.start, profile.timeout, profile.max_output_epoch_age_ns)) {
+                    return Err(JournalError::Invalid("configured service epoch, inactivity timeout or rollover age differs from the published profile"));
                 }
                 let start = profile.start;
                 Ok((
@@ -354,6 +475,7 @@ impl ServiceCounterPublisher {
                     (
                         State {
                             files: Some(files),
+                            admitted_opening: profile.initial(),
                             profile,
                             history,
                             pending: VecDeque::new(),
@@ -367,14 +489,18 @@ impl ServiceCounterPublisher {
                     ),
                 ))
             },
-            move |(state, count), ordinal, input, clock| {
-                let clock = clock.filter(|c| c.timeout == state.profile.timeout).ok_or(
+            move |(state, count), ordinal, input, stamp| {
+                let stamp = stamp.filter(|s| s.receipt.timeout == state.profile.timeout).ok_or(
                     JournalError::Invalid("service publication receipt policy mismatch"),
                 )?;
                 if ordinal.0.get() > MAX_INPUT_RECORDS {
                     return Err(JournalError::Invalid(
                         "service publication replay limit exceeded",
                     ));
+                }
+                let clock = stamp.receipt;
+                if stamp.rollover && ordinal.0 <= state.profile.opening {
+                    return Err(JournalError::Invalid("service rollover before the initial output epoch"));
                 }
                 if ordinal.0 == state.profile.opening
                     && input
@@ -401,6 +527,11 @@ impl ServiceCounterPublisher {
                         if ordinal.0 > state.profile.opening =>
                     {
                         check_boundary(state.last_boundary, boundary_unix_nano, state.minute_grid)?;
+                        let opening = state.admitted_opening;
+                        if stamp.rollover != state.profile.rolls_at(opening, boundary_unix_nano) {
+                            return Err(JournalError::Invalid("raw rollover decision does not match the provisioned policy"));
+                        }
+                        let seal = Seal { ordinal: ordinal.0, boundary: boundary_unix_nano };
                         state.last_boundary = boundary_unix_nano;
                         state.cutoff_receipt = clock.at;
                         *count += 1;
@@ -409,7 +540,9 @@ impl ServiceCounterPublisher {
                             .iter()
                             .find(|s| s.commit.sequence.get() == *count)
                             && (s.window.closing_cut != ordinal
-                                || s.window.end_unix_nano != boundary_unix_nano)
+                                || s.window.end_unix_nano != boundary_unix_nano
+                                || s.window.opening_cut.0 != opening.ordinal || s.window.start_unix_nano != opening.boundary
+                                || s.opens_next_epoch != stamp.rollover)
                         {
                             return Err(JournalError::Invalid(
                                 "service publication does not match raw cutoff",
@@ -420,8 +553,9 @@ impl ServiceCounterPublisher {
                             .last()
                             .is_none_or(|s| *count > s.commit.sequence.get())
                         {
-                            state.pending.push_back(ordinal);
+                            state.pending.push_back(Decision { seal, rollover: stamp.rollover });
                         }
+                        if stamp.rollover { state.admitted_opening = seal; }
                     }
                     LocalInput::Cutoff { .. } if ordinal.0 == state.profile.opening => {
                         state.cutoff_receipt = clock.at;
@@ -479,13 +613,22 @@ impl ServiceCounterPublisher {
         }
         let mut last_boundary = self.state.last_boundary;
         let mut cutoffs = Vec::new();
+        let mut rollovers = Vec::new();
+        let mut opening = self.state.admitted_opening;
         for (i, input) in inputs.iter().enumerate() {
             if let LocalInput::Cutoff { boundary_unix_nano } = input {
                 check_boundary(last_boundary, *boundary_unix_nano, self.state.minute_grid)?;
                 last_boundary = *boundary_unix_nano;
-                cutoffs.push(InputOrdinal(
-                    NonZeroU64::new(accepted + 1 + i as u64).expect("positive ordinal"),
-                ));
+                let seal = Seal {
+                    ordinal: NonZeroU64::new(accepted + 1 + i as u64).expect("positive ordinal"),
+                    boundary: last_boundary,
+                };
+                let rollover = self.state.profile.rolls_at(opening, last_boundary);
+                if rollover {
+                    rollovers.push(InputOrdinal(seal.ordinal));
+                    opening = seal;
+                }
+                cutoffs.push(Decision { seal, rollover });
             }
         }
         let (inputs, usage) = if inputs.iter().any(|i| matches!(i, LocalInput::Metrics(_))) {
@@ -512,7 +655,12 @@ impl ServiceCounterPublisher {
             .map_err(|e| JournalError::RejectedServiceInput(Box::new(e)))?;
         let admitted = self
             .journal
-            .admit_with_inactivity(inputs, receipt_unix_nano, self.state.profile.timeout)
+            .admit_service_group(
+                inputs,
+                receipt_unix_nano,
+                self.state.profile.timeout,
+                &rollovers,
+            )
             .await?;
         if usage.points != 0 {
             self.state.last_data_receipt = Some(receipt_unix_nano);
@@ -522,6 +670,7 @@ impl ServiceCounterPublisher {
         }
         self.state.usage.include(usage);
         self.state.pending.extend(cutoffs);
+        self.state.admitted_opening = opening;
         self.state.last_boundary = last_boundary;
         Ok(admitted)
     }
@@ -545,8 +694,14 @@ impl ServiceCounterPublisher {
         if !self.state.pending.is_empty() {
             return Ok(Some(Duration::ZERO));
         }
-        if self.remaining_records()? == 0 || (!pressured && !self.state.needs_tick()) {
+        if self.remaining_records()? == 0 {
             return Ok(None);
+        }
+        if !pressured && !self.state.needs_tick() {
+            return Ok(self
+                .state
+                .idle_roll_boundary()
+                .map(|b| Duration::from_nanos(b.saturating_sub(horizon))));
         }
         let last_minute = self.state.last_boundary - self.state.last_boundary % MINUTE;
         let next = last_minute
@@ -568,7 +723,12 @@ impl ServiceCounterPublisher {
             let boundary = horizon - horizon % MINUTE;
             if boundary <= self.state.last_boundary
                 || self.remaining_records()? == 0
-                || (!pressured && !self.state.needs_tick())
+                || (!pressured
+                    && !self.state.needs_tick()
+                    && self
+                        .state
+                        .idle_roll_boundary()
+                        .is_none_or(|due| boundary < due))
             {
                 return Ok(false);
             }
@@ -595,15 +755,26 @@ impl ServiceCounterPublisher {
             return Ok(None);
         };
         let profile = &self.state.profile;
-        let window = self
+        let opening = self.state.published_opening();
+        let (window, stamp) = self
             .journal
-            .evaluate_service_counters(
-                InputOrdinal(profile.opening),
-                cut,
+            .service_window_at(
+                InputOrdinal(opening.ordinal),
+                InputOrdinal(cut.seal.ordinal),
                 &profile.name,
                 &profile.unit,
             )
             .await?;
+        if window.start_unix_nano != opening.boundary
+            || window.end_unix_nano != cut.seal.boundary
+            || stamp.rollover != cut.rollover
+            || stamp.receipt.timeout != profile.timeout
+            || profile.rolls_at(opening, cut.seal.boundary) != cut.rollover
+        {
+            return Err(JournalError::Invalid(
+                "service evaluation disagrees with recorded epoch decision",
+            ));
+        }
         let sequence = self
             .state
             .history
@@ -618,7 +789,7 @@ impl ServiceCounterPublisher {
         let files = self.state.files.take().expect("ready publisher");
         let notify = leases::Pending::new(self.reader.as_ref());
         let (files, history) = tokio::task::spawn_blocking(move || {
-            history.push(Arc::new(storage::materialize(commit, window)));
+            history.push(Arc::new(storage::materialize(commit, window, cut.rollover)));
             let files = storage::publish(files, &profile, &history)?;
             Ok::<_, JournalError>((files, history))
         })

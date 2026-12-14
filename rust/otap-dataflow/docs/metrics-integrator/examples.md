@@ -124,8 +124,14 @@ export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 60 * 60000000000 ))
 ./target/debug/df_engine --config configs/otlp-service-coverage.yaml
 ```
 
-The final provision argument is the inactivity timeout in nanoseconds
-(`30s` in YAML). Send a cumulative monotonic Sum named `calls`, unit `1`,
+Here `30000000000` is the inactivity timeout in nanoseconds (`30s` in
+YAML). To enable output rollover on a **fresh** instance, add
+`max_output_epoch_age: 1h` under `strict_service` and append
+`3600000000000` to `provision-service`. Use the same age and original
+`INTEGRATOR_EPOCH_NS` on every restart; leave the age out of both places
+for one cumulative epoch. Rollover does not yet free journal space.
+
+Send a cumulative monotonic Sum named `calls`, unit `1`,
 with string `service.name` and `service.instance.id` resource attributes.
 Use string point labels and an unadorned scope (name/version only; no
 resource or scope schema URL). Supply the writer's actual start when

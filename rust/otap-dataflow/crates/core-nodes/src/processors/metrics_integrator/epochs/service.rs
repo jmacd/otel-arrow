@@ -5,7 +5,8 @@
 
 use super::super::counter_pane::MAX_SERVICES;
 use super::{
-    CounterEvidence, CounterTimeout, Epoch, InputJournal, InputOrdinal, JournalError, Value,
+    ClockedRecord, CounterEvidence, CounterTimeout, Epoch, InputJournal, InputOrdinal,
+    JournalError, Value,
 };
 use std::collections::BTreeMap;
 
@@ -77,6 +78,18 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<ServiceCounterWindow, JournalError> {
+        self.service_window_at(opening, closing, name, unit)
+            .await
+            .map(|(window, _)| window)
+    }
+
+    pub(super) async fn service_window_at(
+        &mut self,
+        opening: InputOrdinal,
+        closing: InputOrdinal,
+        name: &str,
+        unit: &str,
+    ) -> Result<(ServiceCounterWindow, ClockedRecord), JournalError> {
         if opening >= closing {
             return Err(JournalError::Invalid(
                 "expected ordered service counter cuts",
@@ -90,14 +103,20 @@ impl InputJournal {
                 "service counter range requires two recorded cutoffs",
             ));
         };
-        if start == 0 || start >= end || end > i64::MAX as u64 || times.clock.is_none() {
+        if start == 0 || start >= end || end > i64::MAX as u64 {
             return Err(JournalError::Invalid(
-                "expected a clocked service counter range with increasing positive boundaries",
+                "expected increasing positive service counter boundaries",
             ));
         }
+        let stamp = times.stamp.ok_or(JournalError::Invalid(
+            "service counter range needs a receipt-clocked cutoff",
+        ))?;
         // Keep the event-time partition, validation and reduction off the pipeline thread.
-        tokio::task::spawn_blocking(move || ledger.group_by_service(opening, closing, start, end))
-            .await?
+        let window = tokio::task::spawn_blocking(move || {
+            ledger.group_by_service(opening, closing, start, end)
+        })
+        .await??;
+        Ok((window, stamp))
     }
 }
 

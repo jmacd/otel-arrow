@@ -13,7 +13,7 @@ use otel_arrow_dfe_quiver::{
     QuiverEngineBuilder, ReplayRecovery, RetentionPolicy, SegmentProvider, SegmentStore,
 };
 
-use super::{InputOrdinal, JournalError, LocalInput, ReceiptClock};
+use super::{ClockedRecord, InputOrdinal, JournalError, LocalInput, ReceiptClock};
 
 const OWNER: &str = "metrics_integrator";
 // The v1 cutoff has only the fixed-width header table; the cap includes WAL framing.
@@ -176,16 +176,16 @@ pub(super) fn visit_segment<B>(
         BundleRef,
         InputOrdinal,
         LocalInput,
-        Option<ReceiptClock>,
+        Option<ClockedRecord>,
     ) -> Result<ControlFlow<B>, JournalError>,
 ) -> Result<ControlFlow<B>, JournalError> {
     for index in first_index..store.bundle_count(seq)? {
         let ordinal = successor(*accepted)?;
         let location = BundleRef::new(seq, BundleIndex::new(index));
-        let (input, clock) =
+        let (input, stamp) =
             LocalInput::from_tables(store.read_bundle(location)?.into_payloads(), ordinal)?;
         *accepted = Some(ordinal);
-        if let stop @ ControlFlow::Break(_) = visit(location, ordinal, input, clock)? {
+        if let stop @ ControlFlow::Break(_) = visit(location, ordinal, input, stamp)? {
             return Ok(stop);
         }
     }
@@ -254,7 +254,7 @@ impl InputJournal {
             &mut T,
             InputOrdinal,
             LocalInput,
-            Option<ReceiptClock>,
+            Option<ClockedRecord>,
         ) -> Result<(), JournalError>
         + Copy
         + Send
@@ -292,13 +292,14 @@ impl InputJournal {
                     SegmentSeq::new(raw),
                     0,
                     &mut frontier.accepted,
-                    |_, ordinal, input, clock| {
+                    |_, ordinal, input, stamp| {
+                        let clock = stamp.map(|s| s.receipt);
                         check_clock(frontier.clock, clock, ordinal)?;
                         frontier.clock = clock;
                         if matches!(input, LocalInput::Cutoff { .. }) {
                             frontier.last_cutoff = Some(ordinal);
                         }
-                        replay(&mut state, ordinal, input, clock)?;
+                        replay(&mut state, ordinal, input, stamp)?;
                         Ok(ControlFlow::<()>::Continue(()))
                     },
                 )?;
@@ -344,7 +345,7 @@ impl InputJournal {
         &mut self,
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
-        self.admit_group(inputs, None).await
+        self.admit_group(inputs, None, &[]).await
     }
 
     /// Admit a group with the integrator's sampled receipt clock, independent of measurement
@@ -356,12 +357,24 @@ impl InputJournal {
         receipt_unix_nano: u64,
         timeout_nanos: NonZeroU64,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
+        self.admit_service_group(inputs, receipt_unix_nano, timeout_nanos, &[])
+            .await
+    }
+
+    pub(super) async fn admit_service_group(
+        &mut self,
+        inputs: Vec<LocalInput>,
+        receipt_unix_nano: u64,
+        timeout_nanos: NonZeroU64,
+        rollovers: &[InputOrdinal],
+    ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         self.admit_group(
             inputs,
             Some(ReceiptClock {
                 at: receipt_unix_nano,
                 timeout: timeout_nanos,
             }),
+            rollovers,
         )
         .await
     }
@@ -370,6 +383,7 @@ impl InputJournal {
         &mut self,
         inputs: Vec<LocalInput>,
         clock: Option<ReceiptClock>,
+        rollovers: &[InputOrdinal],
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         let current = self.frontier()?;
         if inputs.is_empty() || inputs.len() > QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
@@ -382,6 +396,7 @@ impl InputJournal {
         let control = matches!(inputs.as_slice(), [LocalInput::Cutoff { .. }]);
         let mut last = first;
         let mut last_cutoff = current.last_cutoff;
+        let mut marks = rollovers.iter().peekable();
         let mut bundles = Vec::with_capacity(inputs.len());
         for input in inputs {
             if !bundles.is_empty() {
@@ -390,7 +405,14 @@ impl InputJournal {
             if matches!(input, LocalInput::Cutoff { .. }) {
                 last_cutoff = Some(last);
             }
-            bundles.push(input.into_bundle_with_clock(last, clock)?);
+            let rollover = marks.next_if_eq(&&last).is_some();
+            let stamp = clock.map(|receipt| ClockedRecord { receipt, rollover });
+            bundles.push(input.into_bundle_with_clock(last, stamp)?);
+        }
+        if marks.next().is_some() {
+            return Err(JournalError::Invalid(
+                "rollover position outside ordered admission",
+            ));
         }
         let before = self.engine.replay_wal_accepted_end()?;
         // No await between fencing this writer and submitting. Dropping

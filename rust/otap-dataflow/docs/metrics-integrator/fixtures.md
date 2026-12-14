@@ -292,8 +292,9 @@ fixture][service-fixture] covers the timeout branch below, including a
 return, duplicate and restart. The [publication fixture][service-head]
 recovers both the uncertain and the repaired result from the atomic
 head, including a cutoff accepted but not yet published at shutdown.
-Explicit closure and durable output
-rollover remain planned. Start with two cumulative counters with confirmed
+The [rollover fixture][rollover] reopens the writer before and after a
+marked handoff. Explicit input closure remains planned.
+Start with two cumulative counters with confirmed
 starts: A has contributed `100`, B `20`.
 Run both branches with the same receipt clock and event-time cutoffs:
 
@@ -318,15 +319,22 @@ Interrupt publication before and after the new head becomes durable.
 Before publication the old cut still reports `123` with uncertainty and
 B's predecessor remains recoverable. After publication, restart uses the
 recorded seal as the new output start, even with a different wall clock.
-Only after the old correction, replay and retry horizons also pass can
-B's private evidence be released. A continuing from `103` to `105` adds
-`2` to the new epoch. If B then returns at `24` with its old start and no
-recoverable predecessor, `24` establishes a baseline; the intervening
-change is unknown. Neither a pull nor marker expiry triggers rollover.
+A continuing from `103` to `105` adds `2` to the new epoch. The older
+cut remains unchanged and restart continues the same commit sequence.
+With B's predecessor still retained, a return spanning the new opening
+is reported as an unallocated interval under the strict policy. Neither a
+pull nor marker expiry triggers rollover.
+
+The remaining reclamation case requires the old correction, replay and
+retry horizons to pass before releasing B's evidence. If B then returns
+at `24` with its old start and no recoverable predecessor, `24` establishes
+a baseline; the intervening change is unknown. Until then, the current
+writer refuses to give B's reserved slot to an unrelated contributor.
 
 [marker-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/timeout_view.rs
 [service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
 [service-head]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head.rs
+[rollover]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head/rollover.rs
 
 ## Window split
 

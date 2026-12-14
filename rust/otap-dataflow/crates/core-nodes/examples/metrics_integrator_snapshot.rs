@@ -29,7 +29,7 @@ const USAGE: &str = "\
 seed|seed-udp NEW_DIRECTORY INCARNATION
 serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]
 provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS
-provision-service STATE_ROOT INCARNATION INSTANCE EPOCH_NS NAME UNIT INACTIVITY_NS
+provision-service STATE_ROOT INCARNATION INSTANCE EPOCH_NS NAME UNIT INACTIVITY_NS [MAX_OUTPUT_EPOCH_AGE_NS]
 serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml
 push-status STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES
 push-register STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD genesis|CUT
@@ -267,11 +267,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 "Provisioned {instance} at genesis (epoch_ns={epoch})"
             )?;
         }
-        ("provision-service", [instance, epoch, name, unit, timeout]) => {
+        ("provision-service", [instance, epoch, name, unit, timeout, age @ ..])
+            if age.len() <= 1 =>
+        {
             let spec = StrictServiceConfig {
                 name: name.clone(),
                 unit: unit.clone(),
                 inactivity_timeout: Duration::from_nanos(timeout.parse()?),
+                max_output_epoch_age: age
+                    .first()
+                    .map(|s| s.parse().map(Duration::from_nanos))
+                    .transpose()?,
             };
             let epoch = epoch.parse()?;
             let root = StateDirectory::provision(Path::new(directory))?;

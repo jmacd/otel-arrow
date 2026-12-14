@@ -4,7 +4,7 @@
 //! Resolve cumulative observations before projecting away the writer or allocating windows.
 
 use super::{
-    InputJournal, InputOrdinal, JournalError, LocalInput, ReceiptClock, journal::visit_segment,
+    ClockedRecord, InputJournal, InputOrdinal, JournalError, LocalInput, journal::visit_segment,
 };
 use otel_arrow_dfe_pdata_views::views::metrics::Value;
 use otel_arrow_dfe_quiver::segment::SegmentSeq;
@@ -116,7 +116,7 @@ struct Sample {
 
 #[derive(Clone, Copy, Default)]
 struct CutTimes {
-    clock: Option<ReceiptClock>,
+    stamp: Option<ClockedRecord>,
     opening: Option<u64>,
     closing: Option<u64>,
 }
@@ -175,7 +175,7 @@ impl InputJournal {
                     SegmentSeq::new(raw),
                     0,
                     &mut through,
-                    |_, ordinal, input, clock| {
+                    |_, ordinal, input, stamp| {
                         let boundary = match input {
                             LocalInput::Metrics(metrics) => {
                                 ledger.observe(metrics)?;
@@ -183,15 +183,15 @@ impl InputJournal {
                             }
                             LocalInput::Cutoff { boundary_unix_nano } => Some(boundary_unix_nano),
                         };
-                        if let Some(clock) = clock {
-                            ledger.advance_receipts(clock, ordinal, boundary.is_some())?;
+                        if let Some(stamp) = stamp {
+                            ledger.advance_receipts(stamp.receipt, ordinal, boundary.is_some())?;
                         }
                         if Some(ordinal) == opening {
                             times.opening = boundary;
                         }
                         Ok(if ordinal == cut {
                             times.closing = boundary;
-                            times.clock = clock;
+                            times.stamp = stamp;
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())

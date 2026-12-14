@@ -31,6 +31,7 @@ even after the last packet.
 | `push_reader` | Optional on the edge rule only. `output` names one connected port and its durable reader. `retry_delay_ms` and `ack_timeout_ms` are positive milliseconds (defaults `1000` and `30000`). |
 | `opl_query` | Optional recording rule, at most 4096 bytes. Omitting both `opl_query` and `strict_service` selects the one-minute edge counter. |
 | `strict_service` | Optional `{name, unit, inactivity_timeout}` selector for a provisioned cumulative service writer. The timeout must fit a positive number of nanoseconds. Incompatible with `opl_query`, `spatial_id` and `push_reader`. |
+| `strict_service.max_output_epoch_age` | Optional positive whole-minute duration, for example `1h`. The first cutoff reaching this age becomes the next cumulative opening. Omit for a single output epoch; set the policy at provisioning. |
 
 ```yaml
 opl_query: |
@@ -118,10 +119,14 @@ After lateness, a service wakeup uses the latest elapsed UTC minute. It
 publishes recorded cutoffs first and does not invent a backlog of missed
 minutes after downtime. Once the current boundary covers the selected
 measurements and a cutoff has checked the last selected receipt's timeout,
-the timer goes idle; new selected data rearms it. At the hard prefix limit,
+the timer can go idle. With an epoch age configured, a nonempty quiet
+epoch still schedules its handoff; continued silence alone does not
+produce a succession of empty epochs. New selected data rearms the timer.
+At the hard prefix limit,
 intake pauses and the last confirmed head remains readable. A full store
-that cannot admit a reserved cutoff requires operator intervention. No
-automatic output rollover or raw-prefix reclamation is implemented here.
+that cannot admit a reserved cutoff requires operator intervention.
+Rollover preserves continuing baselines and changes the start visible to
+readers. It does not release the pinned raw prefix or recycle identities.
 
 ## Related Docs
 

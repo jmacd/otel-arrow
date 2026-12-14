@@ -74,10 +74,11 @@ impl InputJournal {
     ) -> Result<CounterTimeoutView, JournalError> {
         let (ledger, times) = self.scan_counters(None, cut, name, unit).await?;
         let clock = times
-            .clock
+            .stamp
             .ok_or(JournalError::Invalid(
                 "timeout view requires a receipt-clocked journal",
             ))?
+            .receipt
             .at;
         let feed = Feed {
             incarnation: self.incarnation,
