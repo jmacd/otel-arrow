@@ -43,6 +43,16 @@ pub struct PublishedServiceCounters {
     pub commit: CounterCommit,
     /// Measured subtotals and coverage at exactly the same cut.
     pub window: ServiceCounterWindow,
+    rows: arrow::record_batch::RecordBatch,
+}
+
+impl PublishedServiceCounters {
+    /// Borrow the public Arrow projection with its commit, selector and interval in
+    /// schema metadata. A shallow batch clone owns its buffers beyond writer closure.
+    #[must_use]
+    pub const fn service_rows(&self) -> &arrow::record_batch::RecordBatch {
+        &self.rows
+    }
 }
 
 type History = Vec<Arc<PublishedServiceCounters>>;
@@ -374,10 +384,10 @@ impl ServiceCounterPublisher {
             sequence: NonZeroU64::new(sequence).expect("limited by retained prefix"),
         };
         let mut history: History = self.state.history.last().cloned().into_iter().collect();
-        history.push(Arc::new(PublishedServiceCounters { commit, window }));
         let profile = profile.clone();
         let files = self.state.files.take().expect("ready publisher");
         let (files, history) = tokio::task::spawn_blocking(move || {
+            history.push(Arc::new(storage::materialize(commit, window)));
             let files = storage::publish(files, &profile, &history)?;
             Ok::<_, JournalError>((files, history))
         })

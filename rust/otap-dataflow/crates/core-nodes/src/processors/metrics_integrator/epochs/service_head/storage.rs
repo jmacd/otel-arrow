@@ -7,7 +7,8 @@ use crate::processors::metrics_integrator::{
     checkpoint::{HeadBundle, RESULT},
 };
 use arrow::array::{
-    Array, AsArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Fields, Float64Type, Int64Type, Schema, UInt32Type};
 use otel_arrow_dfe_pdata_views::views::metrics::Value;
@@ -66,30 +67,68 @@ fn bundle(
     })?;
     // Schema metadata distinguishes two versions of the same services in one segment.
     let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
-    let schema =
-        Schema::new_with_metadata(FIELDS.clone(), HashMap::from([(FORMAT.into(), manifest)]));
-    let empty = BTreeMap::new();
-    let rows = snapshot.map_or(&empty, |s| &s.window.services);
+    let schema = Arc::new(Schema::new_with_metadata(
+        FIELDS.clone(),
+        HashMap::from([(FORMAT.into(), manifest)]),
+    ));
+    let batch = match snapshot {
+        None => RecordBatch::new_empty(schema),
+        Some(s) => RecordBatch::try_new(schema, s.service_rows().columns().to_vec())
+            .expect("checkpoint and public service fields match"),
+    };
+    Ok(HeadBundle(batch, fingerprint))
+}
+
+fn public_cut(
+    commit: CounterCommit,
+    window: ServiceCounterWindow,
+    columns: Vec<ArrayRef>,
+) -> PublishedServiceCounters {
+    let metadata = HashMap::from([
+        ("metrics_integrator.service_rows.version".into(), "1".into()),
+        ("incarnation".into(), commit.incarnation.to_string()),
+        ("commit_sequence".into(), commit.sequence.to_string()),
+        ("metric_name".into(), window.name.clone()),
+        ("unit".into(), window.unit.clone()),
+        (
+            "start_time_unix_nano".into(),
+            window.start_unix_nano.to_string(),
+        ),
+        ("time_unix_nano".into(), window.end_unix_nano.to_string()),
+    ]);
     let batch = RecordBatch::try_new(
-        Arc::new(schema),
-        vec![
-            Arc::new(StringArray::from_iter_values(rows.keys())),
-            Arc::new(Int64Array::from_iter(
-                rows.values().map(|s| s.value.and_then(|v| v.as_integer())),
-            )),
-            Arc::new(Float64Array::from_iter(
-                rows.values().map(|s| s.value.and_then(|v| v.as_double())),
-            )),
-            Arc::new(BooleanArray::from_iter(
-                rows.values().map(|s| Some(s.uncertain)),
-            )),
-            Arc::new(UInt32Array::from_iter_values(rows.values().map(|s| {
-                u32::try_from(s.unallocated_intervals).expect("bounded observation count")
-            }))),
-        ],
+        Arc::new(Schema::new_with_metadata(FIELDS.clone(), metadata)),
+        columns,
     )
     .expect("typed service columns have the same row count");
-    Ok(HeadBundle(batch, fingerprint))
+    PublishedServiceCounters {
+        commit,
+        window,
+        rows: batch,
+    }
+}
+
+pub(super) fn materialize(
+    commit: CounterCommit,
+    window: ServiceCounterWindow,
+) -> PublishedServiceCounters {
+    let rows = &window.services;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(rows.keys())),
+        Arc::new(Int64Array::from_iter(
+            rows.values().map(|s| s.value.and_then(|v| v.as_integer())),
+        )),
+        Arc::new(Float64Array::from_iter(
+            rows.values().map(|s| s.value.and_then(|v| v.as_double())),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.values().map(|s| Some(s.uncertain)),
+        )),
+        Arc::new(UInt32Array::from_iter_values(rows.values().map(|s| {
+            u32::try_from(s.unallocated_intervals).expect("bounded observation count")
+        }))),
+    ];
+    public_cut(commit, window, columns)
 }
 
 pub(super) fn publish(
@@ -226,12 +265,12 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
                 "discontinuous service checkpoint cuts",
             ));
         }
-        history.push(Arc::new(PublishedServiceCounters {
-            commit: CounterCommit {
+        history.push(Arc::new(public_cut(
+            CounterCommit {
                 incarnation: p.incarnation,
                 sequence: cut.sequence,
             },
-            window: ServiceCounterWindow {
+            ServiceCounterWindow {
                 name: p.name.clone(),
                 unit: p.unit.clone(),
                 opening_cut: InputOrdinal(p.opening),
@@ -240,7 +279,8 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
                 end_unix_nano: cut.end,
                 services: services(batch)?,
             },
-        }));
+            batch.columns().to_vec(),
+        )));
     }
     Ok((profile.expect("nonempty head"), history))
 }

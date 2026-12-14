@@ -129,9 +129,10 @@ the same deliverables; a chapter may cover several related items.
   and reports uncertainty where the gap affects the result. A direct
   cumulative accumulator must pass the same [fixture][timeout-fixture]
   within the same state limits. The [embedded service head][service-head]
-  durably publishes the subtotal and its coverage together. Next, connect
-  committed results to readers that can preserve uncertainty, keeping
-  ordinary exports from claiming incomplete totals are exact. Defer resource-wide
+  durably publishes the subtotal and its coverage together. Its [Arrow
+  reader](metrics-integrator/readers.md#reading-committed-service-coverage)
+  preserves them at one commit. Next, connect live delivery without
+  representing incomplete totals as exact on ordinary exports. Defer resource-wide
   `up` propagation and wire assignments for the proposed flags.
 - [ ] **Implement durable output-epoch rollover (C5, D2-D3, F3).** Plan
   for operator-configurable cadence. Record the chosen seal and input

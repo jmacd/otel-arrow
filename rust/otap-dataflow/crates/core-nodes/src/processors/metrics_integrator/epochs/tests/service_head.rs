@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::processors::metrics_integrator::CounterCommit;
+use arrow::array::{Array, AsArray};
+use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use std::fs;
 
 const CAP: u64 = 256 << 20;
@@ -74,6 +76,7 @@ async fn committed_subtotals_and_coverage_reopen_together() {
     assert_eq!(first.window.closing_cut, missing);
     let token = first.commit;
     let old = first.window.services.clone();
+    let rows = first.service_rows().clone();
     assert_eq!(old["api"], result(Some(Double(123.0)), true, 0));
     assert_eq!(old["large"], result(Some(Integer(big)), true, 0));
     assert_eq!(old["zero"], result(Some(Integer(0)), false, 0));
@@ -94,6 +97,10 @@ async fn committed_subtotals_and_coverage_reopen_together() {
         .await
         .unwrap();
     assert_eq!(writer.snapshot(None).unwrap().unwrap().window.services, old);
+    assert_eq!(
+        writer.snapshot(None).unwrap().unwrap().service_rows(),
+        &rows
+    );
     let second = writer.publish_next().await.unwrap().unwrap();
     assert_eq!(second.commit.sequence.get(), 2);
     assert_eq!(
@@ -143,6 +150,45 @@ async fn committed_subtotals_and_coverage_reopen_together() {
             earliest: 2
         })
     ));
+    drop(writer);
+    // The exported cut owns its buffers, not a catalog lease or the private head schema.
+    let meta = rows.schema_ref().metadata();
+    assert_eq!(meta["metrics_integrator.service_rows.version"], "1");
+    assert_eq!(meta["incarnation"], INC.to_string());
+    assert_eq!(
+        (
+            meta["commit_sequence"].as_str(),
+            meta["metric_name"].as_str(),
+            meta["unit"].as_str(),
+            meta["start_time_unix_nano"].as_str(),
+            meta["time_unix_nano"].as_str()
+        ),
+        ("1", "calls", "1", "10", "30")
+    );
+    assert_eq!(meta.len(), 7);
+    let keys = rows.column_by_name("service").unwrap().as_string::<i32>();
+    let ints = rows
+        .column_by_name("int_value")
+        .unwrap()
+        .as_primitive::<Int64Type>();
+    let doubles = rows
+        .column_by_name("double_value")
+        .unwrap()
+        .as_primitive::<Float64Type>();
+    let uncertain = rows.column_by_name("uncertain").unwrap().as_boolean();
+    let skipped = rows
+        .column_by_name("unallocated_intervals")
+        .unwrap()
+        .as_primitive::<UInt32Type>();
+    let i = |key| keys.iter().position(|k| k == Some(key)).unwrap();
+    assert_eq!(
+        (doubles.value(i("api")), uncertain.value(i("api"))),
+        (123.0, true)
+    );
+    assert_eq!(ints.value(i("large")), big);
+    assert!(ints.is_valid(i("zero")) && ints.value(i("zero")) == 0 && !uncertain.value(i("zero")));
+    assert!(ints.is_null(i("none")) && doubles.is_null(i("none")) && uncertain.value(i("none")));
+    assert_eq!(skipped.value(i("crossing")), 1);
 }
 
 /// Scenario: A staging collision interrupts publishing the first, empty service cut after its raw cutoff is durable.

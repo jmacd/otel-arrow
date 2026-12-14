@@ -64,6 +64,26 @@ holds this lease in the encoded body and checks a per-response byte limit.
 The [loopback listener](http-pull.md#loopback-listener) holds it through
 the socket write and releases it on completion, disconnect or deadline.
 
+## Reading committed service coverage
+
+For the [strict service publisher][service-head], select the latest or a
+retained token with `snapshot(at)`, then borrow `service_rows()` from that
+commit. Cloning the Arrow batch shares its immutable buffers. It still
+describes the selected cut after eviction, writer shutdown or restart.
+No reader replays inputs or rebuilds the service map.
+
+The public schema metadata carries `metrics_integrator.service_rows.version`
+(`1`), `incarnation`, `commit_sequence`, `metric_name`, `unit`,
+`start_time_unix_nano` and `time_unix_nano`; numeric coordinates are
+decimal strings. The sorted rows contain `service`, nullable `int_value`
+and `double_value`, `uncertain` and `unallocated_intervals`. Both numeric
+columns null means no measured number; a valid zero is a measurement.
+For example, `double_value=123` with `uncertain=true` is a valued,
+incomplete subtotal. Preserve both fields. This is a typed Arrow read,
+not an OTLP encoding or a new flag assignment.
+
+[service-head]: commits.md#embedded-service-counter-publication
+
 ## Embedded timeout markers
 
 The writer calls `InputJournal::evaluate_counter_timeouts(cut, name, unit)`
