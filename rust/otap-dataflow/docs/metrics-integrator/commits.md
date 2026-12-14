@@ -125,7 +125,9 @@ a group, including identities that have timed out. The 4,096-record
 replay limit reserves the last position for a cutoff. Full as-of results
 preserve the input known at each commit: a later cut can include later
 evidence. They are not additive deltas or an ordinary sealed-only OTLP
-feed. Live delivery and reclamation across output epochs are separate work.
+feed. The [configured pipeline](examples.md#run-the-strict-service-pipeline)
+resumes the same profile relative to `engine.state_dir` and exports a
+typed reader only after recovery. Reclamation across epochs remains open.
 
 [strict-services]: accumulators.md#embedded-service-counter-totals
 

@@ -35,6 +35,8 @@ pub(super) fn public_cuts(history: &History) -> Vec<Arc<ServiceCut>> {
 #[derive(Clone)]
 pub struct ServiceCounterReader(leases::Reader<ServiceCut>);
 
+impl otel_arrow_dfe_engine::runtime_services::snapshot::SnapshotReader for ServiceCounterReader {}
+
 /// A selected service cut and a slot in the writer's shared reader budget.
 pub struct ServiceCounterReadLease(leases::Lease<ServiceCut>);
 

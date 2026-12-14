@@ -120,8 +120,8 @@ the same deliverables; a chapter may cover several related items.
   series in both whole and chunked scrapes.
 - [ ] **Resolve and publish gaps (C1-C2, D2-D4).** Before grouping, validate
   counter epochs in event time. The [embedded resolver][resolver] recovers
-  baselines, intervals and gaps at a retained journal cut; the registered
-  rules still consume deltas. The embedded clocked journal now reproduces
+  baselines, intervals and gaps at a retained journal cut; the existing
+  edge and regional rules still consume deltas. The clocked journal reproduces
   per-series receipt-time expiry and returns at the same input cut.
   [Embedded marker readers][marker-readers] share a non-consuming pull view
   and a retryable batch per timeout decision. The [embedded service
@@ -133,7 +133,9 @@ the same deliverables; a chapter may cover several related items.
   reader](metrics-integrator/readers.md#reading-committed-service-coverage)
   preserves them at one commit. An embedded [live loopback route][coverage-route]
   serves that cut as Arrow IPC and refuses ordinary metric encodings.
-  Configured pipeline delivery and durable push remain open. Defer resource-wide
+  The [configured service pipeline][service-pipeline] now recovers this
+  publisher and binds the route by reader name. Durable push delivery for
+  service coverage remains open. Defer resource-wide
   `up` propagation and wire assignments for the proposed flags.
 - [ ] **Implement durable output-epoch rollover (C5, D2-D3, F3).** Plan
   for operator-configurable cadence. Record the chosen seal and input
@@ -156,3 +158,4 @@ the same deliverables; a chapter may cover several related items.
 [service-total]: metrics-integrator/accumulators.md#embedded-service-counter-totals
 [service-head]: metrics-integrator/commits.md#embedded-service-counter-publication
 [coverage-route]: metrics-integrator/http-pull.md#live-service-coverage-over-arrow-ipc
+[service-pipeline]: metrics-integrator/examples.md#run-the-strict-service-pipeline

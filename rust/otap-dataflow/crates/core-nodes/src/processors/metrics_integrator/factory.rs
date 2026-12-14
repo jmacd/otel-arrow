@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::counter_pane::{GROUP_KEY, METRIC, MINUTE};
-use super::processor::{CounterProcessor, PushConfig, REQUIREMENTS, with_clock};
-use super::{CounterRule, JournalError, journal::check_instance};
+use super::processor::{
+    CounterProcessor, PushConfig, REQUIREMENTS, Writer, with_clock, with_service_clock,
+};
+use super::{CounterRule, JournalError, StrictServiceConfig, journal::check_instance};
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{error::Error as ConfigError, validation::deserialize_typed_config};
@@ -50,15 +52,16 @@ struct Config {
     #[serde(default = "default_timeout")]
     startup_timeout_ms: NonZeroU32,
     max_snapshot_leases: Option<NonZeroU16>,
+    strict_service: Option<StrictServiceConfig>,
     #[serde(
         default,
         rename = "opl_query",
         deserialize_with = "bind_recording_query"
     )]
-    rule: CounterRule,
+    rule: Option<CounterRule>,
 }
 
-fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<CounterRule, D::Error> {
+fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CounterRule>, D::Error> {
     let query = String::deserialize(d)?;
     let plan = RecordingSum::parse(&query).map_err(D::Error::custom)?;
     let unsupported = if plan.metric.value != METRIC {
@@ -85,11 +88,11 @@ fn bind_recording_query<'de, D: Deserializer<'de>>(d: D) -> Result<CounterRule, 
         let (line, col) = span.start_pos().line_col();
         return Err(D::Error::custom(format!("at {line}:{col}: {message}")));
     }
-    Ok(if plan.period.value == Duration::from_nanos(MINUTE) {
+    Ok(Some(if plan.period.value == Duration::from_nanos(MINUTE) {
         CounterRule::RequestsByService
     } else {
         CounterRule::RegionalRequestsByService
-    })
+    }))
 }
 
 fn incarnation<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
@@ -108,6 +111,10 @@ const fn default_timeout() -> NonZeroU32 {
 }
 
 impl Config {
+    fn fixed_rule(&self) -> CounterRule {
+        self.rule.unwrap_or_default()
+    }
+
     fn parse(value: &serde_json::Value) -> Result<Self, ConfigError> {
         let c: Self = deserialize_typed_config(value)?;
         c.validate().map_err(|e| ConfigError::InvalidUserConfig {
@@ -121,10 +128,18 @@ impl Config {
         if let Some(id) = &self.spatial_id {
             super::checkpoint::check_spatial_id(id)?;
         }
-        self.rule.check_epoch(self.epoch_start_unix_nano)?;
+        if let Some(strict) = &self.strict_service {
+            let _ = strict.validate()?;
+            if self.rule.is_some() || self.spatial_id.is_some() || self.push_reader.is_some() {
+                return Err(JournalError::Invalid(
+                    "strict_service cannot bind opl_query, spatial_id or push_reader",
+                ));
+            }
+        }
+        self.fixed_rule().check_epoch(self.epoch_start_unix_nano)?;
         if let Some(push) = &self.push_reader {
             check_instance(&push.output)?;
-            if self.rule != CounterRule::RequestsByService {
+            if self.fixed_rule() != CounterRule::RequestsByService {
                 return Err(JournalError::Invalid(
                     "push reader requires the one-minute edge rule",
                 ));
@@ -236,53 +251,74 @@ impl Processor<OtapPdata> for Registered {
                     ),
                     source_detail: format_error_sources(&e),
                 };
-                let mut counter = config
-                    .rule
-                    .resume_in(
-                        root,
-                        &config.instance,
-                        config.incarnation,
-                        config.raw_capacity_bytes,
-                        config.epoch_start_unix_nano,
-                    )
-                    .await
-                    .map_err(failed)?;
-                if let Some(id) = &config.spatial_id {
-                    counter.set_spatial_id(id).map_err(failed)?;
+                let clock = SystemTime::now as fn() -> SystemTime;
+                let mut processor = if let Some(strict) = &config.strict_service {
+                    let publisher = strict
+                        .resume_in(
+                            root,
+                            &config.instance,
+                            config.incarnation,
+                            config.raw_capacity_bytes,
+                            config.epoch_start_unix_nano,
+                        )
+                        .await
+                        .map_err(failed)?;
+                    with_service_clock(publisher, config.lateness, clock)
+                } else {
+                    let mut counter = config
+                        .fixed_rule()
+                        .resume_in(
+                            root,
+                            &config.instance,
+                            config.incarnation,
+                            config.raw_capacity_bytes,
+                            config.epoch_start_unix_nano,
+                        )
+                        .await
+                        .map_err(failed)?;
+                    if let Some(id) = &config.spatial_id {
+                        counter.set_spatial_id(id).map_err(failed)?;
+                    }
+                    counter
+                        .configure_push(config.push_reader.as_ref().map(|p| p.output.as_ref()))
+                        .await
+                        .map_err(failed)?;
+                    with_clock(counter, config.lateness, clock, config.push_reader.clone())
                 }
-                counter
-                    .configure_push(config.push_reader.as_ref().map(|p| p.output.as_ref()))
-                    .await
-                    .map_err(failed)?;
-                let mut processor = with_clock(
-                    counter,
-                    config.lateness,
-                    SystemTime::now as fn() -> SystemTime,
-                    config.push_reader.clone(),
-                )
                 .map_err(failed)?;
                 if let Some(limit) = config.max_snapshot_leases {
-                    let reader = processor.counter.bind_reader(limit).map_err(failed)?;
-                    self.reader_registration = Some(
-                        services
-                            .snapshot_readers()
-                            .register(config.instance.clone(), reader)
-                            .map_err(|e| Error::ProcessorError {
-                                processor: self.node.clone(),
-                                kind: ProcessorErrorKind::Configuration,
-                                error: e.to_string(),
-                                source_detail: format_error_sources(&e),
-                            })?,
+                    let readers = services.snapshot_readers();
+                    let registration = match &mut processor.counter {
+                        Writer::Fixed(p) => readers.register(
+                            config.instance.clone(),
+                            p.bind_reader(limit).map_err(failed)?,
+                        ),
+                        Writer::Service(p) => readers.register(
+                            config.instance.clone(),
+                            p.bind_reader(limit).map_err(failed)?,
+                        ),
+                    };
+                    self.reader_registration =
+                        Some(registration.map_err(|e| Error::ProcessorError {
+                            processor: self.node.clone(),
+                            kind: ProcessorErrorKind::Configuration,
+                            error: e.to_string(),
+                            source_detail: format_error_sources(&e),
+                        })?);
+                }
+                if let Some(strict) = &config.strict_service {
+                    otel_info!("metrics_integrator.strict_service.ready", instance = %config.instance,
+                        metric = %strict.name, unit = %strict.unit, group_by_resource_attribute = "service.name", period_ns = MINUTE);
+                } else {
+                    otel_info!(
+                        "metrics_integrator.rule.ready",
+                        instance = %config.instance,
+                        plan = ?config.fixed_rule(),
+                        metric = METRIC,
+                        group_by_point_attribute = GROUP_KEY,
+                        period_ns = config.fixed_rule().period()
                     );
                 }
-                otel_info!(
-                    "metrics_integrator.rule.ready",
-                    instance = %config.instance,
-                    plan = ?config.rule,
-                    metric = METRIC,
-                    group_by_point_attribute = GROUP_KEY,
-                    period_ns = config.rule.period()
-                );
                 self.state = State::Running(Box::new(processor));
                 Ok(())
             }),
@@ -314,30 +350,34 @@ impl Processor<OtapPdata> for Registered {
             mut metrics_reporter,
         }) = msg
         {
-            if let Some(through) = p
-                .counter
-                .push_progress()
-                .map_err(|e| Error::ProcessorError {
-                    processor: self.node.clone(),
-                    kind: ProcessorErrorKind::Other,
-                    error: e.to_string(),
-                    source_detail: format_error_sources(&e),
-                })?
-            {
-                self.metrics.push_reader_sequence.set(through);
-            }
-            // Unresolved publication must not advance reported progress.
-            if let Some(head) = p.counter.checkpoint().map_err(|e| Error::ProcessorError {
+            let failed = |e: JournalError| Error::ProcessorError {
                 processor: self.node.clone(),
                 kind: ProcessorErrorKind::Other,
                 error: e.to_string(),
                 source_detail: format_error_sources(&e),
-            })? {
-                self.metrics.published_sequence.set(head.sequence);
-                self.metrics.sealed_unix_nano.set(head.boundary);
-                self.metrics
-                    .missing_edge_minutes
-                    .set(head.regional_gaps().count() as u64);
+            };
+            // Unresolved publication must not advance reported progress.
+            match &p.counter {
+                Writer::Fixed(counter) => {
+                    if let Some(through) = counter.push_progress().map_err(failed)? {
+                        self.metrics.push_reader_sequence.set(through);
+                    }
+                    if let Some(head) = counter.checkpoint().map_err(failed)? {
+                        self.metrics.published_sequence.set(head.sequence);
+                        self.metrics.sealed_unix_nano.set(head.boundary);
+                        self.metrics
+                            .missing_edge_minutes
+                            .set(head.regional_gaps().count() as u64);
+                    }
+                }
+                Writer::Service(publisher) => {
+                    if let Some(head) = publisher.snapshot(None).map_err(failed)? {
+                        self.metrics
+                            .published_sequence
+                            .set(head.commit.sequence.get());
+                        self.metrics.sealed_unix_nano.set(head.window.end_unix_nano);
+                    }
+                }
             }
             if let Err(e) = metrics_reporter.report(&mut self.metrics) {
                 otel_warn!("metrics_integrator.telemetry_failed", error = %e);
@@ -395,6 +435,39 @@ mod tests {
     fn declaration() -> Value {
         json!({"instance": "edge", "incarnation": u128::MAX.to_string(),
                 "epoch_start_unix_nano": MINUTE, "raw_capacity_bytes": 256 << 20, "lateness": "2s"})
+    }
+
+    /// Scenario: A strict service configuration selects a metric and clock policy, or mixes them with an edge query, publication identity, invalid timeout or push port.
+    /// Guarantees: Only an unambiguous bounded selector can start the service profile, without changing the existing recording-query grammar.
+    #[test]
+    fn validates_strict_service_profile() {
+        let doc: Value = serde_yaml::from_str(include_str!(
+            "../../../../../configs/otlp-service-coverage.yaml"
+        ))
+        .unwrap();
+        let mut cfg =
+            doc["groups"]["default"]["pipelines"]["main"]["nodes"]["record"]["config"].clone();
+        cfg["epoch_start_unix_nano"] = json!(MINUTE);
+        let _ = Config::parse(&cfg).unwrap();
+        for (key, value) in [
+            ("opl_query", json!(example_query())),
+            ("spatial_id", json!("edge")),
+            ("push_reader", json!({"output":"region"})),
+        ] {
+            let mut other = cfg.clone();
+            other[key] = value;
+            assert!(Config::parse(&other).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("name", json!("")),
+            ("unit", json!("x".repeat(129))),
+            ("inactivity_timeout", json!("0s")),
+            ("inactivity_timeout", json!("60000000000s")),
+        ] {
+            let mut other = cfg.clone();
+            other["strict_service"][key] = value;
+            assert!(Config::parse(&other).is_err(), "{key}");
+        }
     }
 
     /// Scenario: A configured edge push reader is wired to one exporter, left disconnected, fanned out, or removed while its edge is still present.
@@ -478,10 +551,10 @@ mod tests {
         let parse = |q: &str| {
             let mut cfg = declaration();
             cfg["opl_query"] = json!(q);
-            Config::parse(&cfg).map(|c| c.rule)
+            Config::parse(&cfg).map(|c| c.fixed_rule())
         };
         let query = example_query();
-        assert_eq!(parse(&query).unwrap(), fixed.rule);
+        assert_eq!(parse(&query).unwrap(), fixed.fixed_rule());
         let doc: Value = serde_yaml::from_str(include_str!(
             "../../../../../configs/otap-regional-integrator.yaml"
         ))
@@ -490,7 +563,7 @@ mod tests {
             doc["groups"]["default"]["pipelines"]["main"]["nodes"]["record"]["config"].clone();
         regional["epoch_start_unix_nano"] = json!(5 * MINUTE);
         assert_eq!(
-            Config::parse(&regional).unwrap().rule,
+            Config::parse(&regional).unwrap().fixed_rule(),
             CounterRule::RegionalRequestsByService
         );
         regional["epoch_start_unix_nano"] = json!(MINUTE);
@@ -500,7 +573,7 @@ mod tests {
         );
         assert_eq!(
             parse("sums | where /* select */ name == 'requests' | aggregate every 60s by point.attributes['service']").unwrap(),
-            fixed.rule
+            fixed.fixed_rule()
         );
         for (from, to, why) in [
             ("requests", "errors", "at 2:17: expected the requests sum"),

@@ -6,7 +6,7 @@
 use otel_arrow_dfe_core_nodes::exporters::http_pull::SnapshotRouteConfig;
 use otel_arrow_dfe_core_nodes::processors::metrics_integrator::{
     CounterCommit, CounterRule, CounterSourceConfig, CounterTemporality, FirstCounter, LocalInput,
-    PushReaderEdit, PushReaderGuard,
+    PushReaderEdit, PushReaderGuard, StrictServiceConfig,
 };
 use otel_arrow_dfe_core_nodes::receivers::statsd_receiver::{CounterIngress, Dialect, LineCounts};
 use otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices;
@@ -29,6 +29,7 @@ const USAGE: &str = "\
 seed|seed-udp NEW_DIRECTORY INCARNATION
 serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]
 provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS
+provision-service STATE_ROOT INCARNATION INSTANCE EPOCH_NS NAME UNIT INACTIVITY_NS
 serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml
 push-status STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES
 push-register STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD genesis|CUT
@@ -264,6 +265,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             writeln!(
                 io::stdout().lock(),
                 "Provisioned {instance} at genesis (epoch_ns={epoch})"
+            )?;
+        }
+        ("provision-service", [instance, epoch, name, unit, timeout]) => {
+            let spec = StrictServiceConfig {
+                name: name.clone(),
+                unit: unit.clone(),
+                inactivity_timeout: Duration::from_nanos(timeout.parse()?),
+            };
+            let epoch = epoch.parse()?;
+            let root = StateDirectory::provision(Path::new(directory))?;
+            let _writer = spec
+                .provision_in(
+                    &root,
+                    instance,
+                    incarnation,
+                    RAW_CAPACITY,
+                    epoch,
+                    utc_now()?,
+                )
+                .await?;
+            writeln!(
+                io::stdout().lock(),
+                "Provisioned strict service counter {instance} at genesis (epoch_ns={epoch})"
             )?;
         }
         ("serve-instance", [instance, epoch, route_file]) => {

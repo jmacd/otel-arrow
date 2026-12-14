@@ -127,8 +127,8 @@ input prefix, including after restart. Select a cumulative monotonic Sum
 by name and unit. The result keeps `service.name`, `service.instance.id`,
 scope name/version and all string point labels separate. It supports
 nonnegative integers and finite nonnegative doubles without converting
-integers to floating point. The registered edge and regional recording
-rules still accept deltas.
+integers to floating point. The registered `strict_service` profile uses
+this resolver; the edge and regional rules still accept deltas.
 
 The result distinguishes a valued baseline, a measured interval, an
 uncovered interval, an explicit absence and an overlap diagnostic. An
@@ -177,8 +177,9 @@ view](readers.md#embedded-timeout-markers) exposes stable missing transitions
 to independent readers. The [embedded service subtotal][service-total]
 retains a missing writer's contribution and marks affected results
 uncertain. The [service publisher](commits.md#embedded-service-counter-publication)
-persists that coverage alongside the number. Registered live delivery
-remains pending.
+persists that coverage alongside the number. The [strict service
+pipeline](examples.md#run-the-strict-service-pipeline) delivers both in
+Arrow IPC.
 
 A scrape omission, a failed scrape and `up=0` do not establish an end
 of series. Defer propagation of `up` through its mapped resource. The

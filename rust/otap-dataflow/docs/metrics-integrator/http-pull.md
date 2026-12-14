@@ -98,8 +98,12 @@ requests; each route still enforces its own byte limit. An oversized
 response fails without sending partial IPC. Handles for one publisher
 share a pin limit, and a response holds its pin through the final write.
 On shutdown or ambiguous publication, new GETs return `503`; after
-restart bind a new handle. The registered `http_pull` extension's YAML
-routes remain codec-backed OTAP routes; this typed route is embedded.
+restart bind a new handle. To use the same route in pipeline YAML, set
+`source: {service_coverage: services}` on an `http_pull` route and set
+`max_snapshot_leases` on the strict writer named `services`. Omit
+`offers` and `temporality`: this source selects one typed representation.
+It can share a listener with codec-backed routes on other paths. See
+the [runnable configuration](examples.md#run-the-strict-service-pipeline).
 
 [service-head]: commits.md#embedded-service-counter-publication
 [service-table]: readers.md#reading-committed-service-coverage

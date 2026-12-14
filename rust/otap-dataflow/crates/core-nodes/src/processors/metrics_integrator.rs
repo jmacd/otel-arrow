@@ -26,8 +26,11 @@ pub use epochs::{
     CounterContributor, CounterEvidence, CounterTimeout, CounterTimeoutBatch, CounterTimeoutCursor,
     CounterTimeoutView, MissingCounter, PublishedServiceCounters, ServiceCounterPublisher,
     ServiceCounterReadLease, ServiceCounterReader, ServiceCounterTotal, ServiceCounterWindow,
+    StrictServiceConfig,
 };
 pub use journal::InputJournal;
+#[cfg(feature = "http-pull")]
+pub(crate) use journal::check_instance;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -84,6 +87,9 @@ pub enum JournalError {
     /// limits. No part of it was submitted to Quiver.
     #[error("regional input refused: {0}")]
     RejectedRegionalInput(#[source] Box<JournalError>),
+    /// Selected cumulative input was refused before raw admission.
+    #[error("service input refused: {0}")]
+    RejectedServiceInput(#[source] Box<JournalError>),
     /// Missing, repeated or reordered logical input.
     #[error("expected integrator input ordinal {expected:?}, found {found}")]
     Ordinal {

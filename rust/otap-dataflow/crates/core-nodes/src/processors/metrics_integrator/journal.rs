@@ -24,7 +24,7 @@ pub(super) enum JournalLocation<'a> {
     Instance(&'a StateDirectory, &'a str),
 }
 
-pub(super) fn check_instance(instance: &str) -> Result<(), JournalError> {
+pub(crate) fn check_instance(instance: &str) -> Result<(), JournalError> {
     if instance.is_empty()
         || instance.len() > 64
         || !instance
@@ -237,7 +237,7 @@ impl InputJournal {
             incarnation,
             raw_capacity,
             |_| Ok((RecoveryStart::GENESIS, ())),
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(()),
         )
         .await
         .map(|(journal, ())| journal)
@@ -250,7 +250,12 @@ impl InputJournal {
         load: impl FnOnce(ReplayRecovery<'_>) -> Result<(RecoveryStart, T), JournalError>
         + Send
         + 'static,
-        replay: impl Fn(&mut T, InputOrdinal, LocalInput) -> Result<(), JournalError>
+        replay: impl Fn(
+            &mut T,
+            InputOrdinal,
+            LocalInput,
+            Option<ReceiptClock>,
+        ) -> Result<(), JournalError>
         + Copy
         + Send
         + 'static,
@@ -293,7 +298,7 @@ impl InputJournal {
                         if matches!(input, LocalInput::Cutoff { .. }) {
                             frontier.last_cutoff = Some(ordinal);
                         }
-                        replay(&mut state, ordinal, input)?;
+                        replay(&mut state, ordinal, input, clock)?;
                         Ok(ControlFlow::<()>::Continue(()))
                     },
                 )?;

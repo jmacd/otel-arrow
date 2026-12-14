@@ -7,7 +7,7 @@
 use super::super::{
     CounterCommit, LocalInput,
     checkpoint::{CHECKPOINT_NAME, MAX_HEAD_BYTES, RETAINED, select_retained},
-    counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS},
+    counter_pane::{CounterRule, MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS, MINUTE},
     journal::{JournalLocation, RecoveryStart},
     leases,
 };
@@ -15,6 +15,7 @@ use super::{
     CounterContributor, InputJournal, InputOrdinal, JournalError, MAX_INPUT_RECORDS,
     ServiceCounterWindow, input::Ledger,
 };
+use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_quiver::{QuiverConfig, QuiverEngine, ReplayCheckpoint};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,11 +23,101 @@ use std::{
     num::NonZeroU64,
     ops::RangeInclusive,
     sync::Arc,
+    time::Duration,
 };
 
 mod reader;
 mod storage;
 pub use reader::{ServiceCounterReadLease, ServiceCounterReader};
+
+/// One cumulative monotonic metric grouped by `service.name` on the strict service profile.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictServiceConfig {
+    /// Exact input metric name.
+    pub name: String,
+    /// Exact input metric unit (possibly empty).
+    pub unit: String,
+    /// Receipt-clock silence required for an inferred no-value transition.
+    #[serde(with = "humantime_serde")]
+    pub inactivity_timeout: Duration,
+}
+
+impl StrictServiceConfig {
+    pub(in crate::processors::metrics_integrator) fn validate(
+        &self,
+    ) -> Result<NonZeroU64, JournalError> {
+        if self.name.is_empty() || self.name.len() > MAX_LABEL || self.unit.len() > MAX_LABEL {
+            return Err(JournalError::Invalid("invalid cumulative counter selector"));
+        }
+        self.inactivity_timeout
+            .as_nanos()
+            .try_into()
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or(JournalError::Invalid(
+                "inactivity_timeout must fit positive nanoseconds",
+            ))
+    }
+
+    /// Provision a fresh named instance under the held engine root. The opening UTC
+    /// boundary and the provisioner's actual receipt clock are independent coordinates.
+    pub async fn provision_in(
+        &self,
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        capacity: u64,
+        epoch: u64,
+        receipt_unix_nano: u64,
+    ) -> Result<ServiceCounterPublisher, JournalError> {
+        let timeout = self.validate()?;
+        CounterRule::RequestsByService.check_epoch(epoch)?;
+        let mut journal = InputJournal::create_at(
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            capacity,
+        )
+        .await?;
+        let _ = journal
+            .admit_with_inactivity(
+                vec![LocalInput::Cutoff {
+                    boundary_unix_nano: epoch,
+                }],
+                receipt_unix_nano,
+                timeout,
+            )
+            .await?;
+        let mut writer = journal
+            .into_service_publisher(&self.name, &self.unit)
+            .await?;
+        writer.state.minute_grid = true;
+        Ok(writer)
+    }
+
+    /// Open an existing named writer. Refuse changes to the provisioned selector,
+    /// opening epoch or timeout and require pipeline cutoffs to lie on the UTC minute grid.
+    pub async fn resume_in(
+        &self,
+        root: &StateDirectory,
+        instance: &str,
+        incarnation: u128,
+        capacity: u64,
+        epoch: u64,
+    ) -> Result<ServiceCounterPublisher, JournalError> {
+        let timeout = self.validate()?;
+        CounterRule::RequestsByService.check_epoch(epoch)?;
+        ServiceCounterPublisher::resume_at(
+            JournalLocation::Instance(root, instance),
+            incarnation,
+            capacity,
+            &self.name,
+            &self.unit,
+            Some((epoch, timeout)),
+        )
+        .await
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,12 +155,17 @@ type History = Vec<Arc<PublishedServiceCounters>>;
 struct Usage {
     points: usize,
     keys: BTreeSet<CounterContributor>,
+    max_end: u64,
 }
 
 impl Usage {
     fn from_ledger(ledger: Ledger) -> Self {
-        let (points, keys) = ledger.into_usage();
-        Self { points, keys }
+        let (points, keys, max_end) = ledger.into_usage();
+        Self {
+            points,
+            keys,
+            max_end,
+        }
     }
 
     fn check(&self, next: &Self) -> Result<(), JournalError> {
@@ -87,6 +183,7 @@ impl Usage {
     fn include(&mut self, next: Self) {
         self.points += next.points;
         self.keys.extend(next.keys);
+        self.max_end = self.max_end.max(next.max_end);
     }
 }
 
@@ -106,10 +203,21 @@ struct State {
     files: Option<ReplayCheckpoint>,
     pending: VecDeque<InputOrdinal>,
     last_boundary: u64,
+    minute_grid: bool,
+    last_data_receipt: Option<u64>,
+    cutoff_receipt: u64,
     usage: Usage,
 }
 
 impl State {
+    fn needs_tick(&self) -> bool {
+        self.history.is_empty()
+            || self.usage.max_end > self.last_boundary
+            || self.last_data_receipt.is_some_and(|at| {
+                self.cutoff_receipt.saturating_sub(at) < self.profile.timeout.get()
+            })
+    }
+
     fn ready(&self) -> Result<(), JournalError> {
         self.files
             .as_ref()
@@ -118,10 +226,15 @@ impl State {
     }
 }
 
-fn check_boundary(previous: u64, next: u64) -> Result<(), JournalError> {
+fn check_boundary(previous: u64, next: u64, minute_grid: bool) -> Result<(), JournalError> {
     if next <= previous || next > i64::MAX as u64 {
         return Err(JournalError::Invalid(
             "service publication cutoffs must advance in event time",
+        ));
+    }
+    if minute_grid && !next.is_multiple_of(MINUTE) {
+        return Err(JournalError::Invalid(
+            "service pipeline cutoff is not minute-aligned",
         ));
     }
     Ok(())
@@ -149,7 +262,7 @@ impl InputJournal {
                 "service publication requires a clocked opening cutoff",
             ));
         };
-        check_boundary(0, start)?;
+        check_boundary(0, start, false)?;
         let profile = Profile {
             incarnation: self.incarnation,
             name: name.into(),
@@ -169,6 +282,9 @@ impl InputJournal {
                 history: Vec::new(),
                 pending: VecDeque::new(),
                 last_boundary: start,
+                minute_grid: false,
+                last_data_receipt: (usage.points != 0).then_some(clock.at),
+                cutoff_receipt: clock.at,
                 usage,
             })
         })
@@ -191,12 +307,31 @@ impl ServiceCounterPublisher {
         name: &str,
         unit: &str,
     ) -> Result<Self, JournalError> {
+        Self::resume_at(
+            JournalLocation::Standalone(config),
+            incarnation,
+            raw_capacity,
+            name,
+            unit,
+            None,
+        )
+        .await
+    }
+
+    async fn resume_at(
+        location: JournalLocation<'_>,
+        incarnation: u128,
+        raw_capacity: u64,
+        name: &str,
+        unit: &str,
+        pipeline: Option<(u64, NonZeroU64)>,
+    ) -> Result<Self, JournalError> {
         if name.is_empty() || name.len() > MAX_LABEL || unit.len() > MAX_LABEL {
             return Err(JournalError::Invalid("invalid cumulative counter selector"));
         }
         let (name, unit) = (name.to_owned(), unit.to_owned());
         let (journal, (mut state, count)) = InputJournal::resume_with_checkpoint(
-            JournalLocation::Standalone(config),
+            location,
             incarnation,
             raw_capacity,
             move |recovery| {
@@ -210,6 +345,9 @@ impl ServiceCounterPublisher {
                         "service publication identity or selector mismatch",
                     ));
                 }
+                if pipeline.is_some_and(|expected| expected != (profile.start, profile.timeout)) {
+                    return Err(JournalError::Invalid("configured service epoch or inactivity timeout differs from the published profile"));
+                }
                 let start = profile.start;
                 Ok((
                     RecoveryStart::GENESIS,
@@ -220,13 +358,19 @@ impl ServiceCounterPublisher {
                             history,
                             pending: VecDeque::new(),
                             last_boundary: start,
+                            minute_grid: pipeline.is_some(),
+                            last_data_receipt: None,
+                            cutoff_receipt: 0,
                             usage: Usage::default(),
                         },
                         0u64,
                     ),
                 ))
             },
-            |(state, count), ordinal, input| {
+            move |(state, count), ordinal, input, clock| {
+                let clock = clock.filter(|c| c.timeout == state.profile.timeout).ok_or(
+                    JournalError::Invalid("service publication receipt policy mismatch"),
+                )?;
                 if ordinal.0.get() > MAX_INPUT_RECORDS {
                     return Err(JournalError::Invalid(
                         "service publication replay limit exceeded",
@@ -248,13 +392,17 @@ impl ServiceCounterPublisher {
                         ledger.observe(metrics)?;
                         let next = Usage::from_ledger(ledger);
                         state.usage.check(&next)?;
+                        if next.points != 0 {
+                            state.last_data_receipt = Some(clock.at);
+                        }
                         state.usage.include(next);
                     }
                     LocalInput::Cutoff { boundary_unix_nano }
                         if ordinal.0 > state.profile.opening =>
                     {
-                        check_boundary(state.last_boundary, boundary_unix_nano)?;
+                        check_boundary(state.last_boundary, boundary_unix_nano, state.minute_grid)?;
                         state.last_boundary = boundary_unix_nano;
+                        state.cutoff_receipt = clock.at;
                         *count += 1;
                         if let Some(s) = state
                             .history
@@ -274,6 +422,10 @@ impl ServiceCounterPublisher {
                         {
                             state.pending.push_back(ordinal);
                         }
+                    }
+                    LocalInput::Cutoff { .. } if ordinal.0 == state.profile.opening => {
+                        state.cutoff_receipt = clock.at;
+                        state.last_data_receipt = (state.usage.points != 0).then_some(clock.at);
                     }
                     LocalInput::Cutoff { .. } => (),
                 }
@@ -329,7 +481,7 @@ impl ServiceCounterPublisher {
         let mut cutoffs = Vec::new();
         for (i, input) in inputs.iter().enumerate() {
             if let LocalInput::Cutoff { boundary_unix_nano } = input {
-                check_boundary(last_boundary, *boundary_unix_nano)?;
+                check_boundary(last_boundary, *boundary_unix_nano, self.state.minute_grid)?;
                 last_boundary = *boundary_unix_nano;
                 cutoffs.push(InputOrdinal(
                     NonZeroU64::new(accepted + 1 + i as u64).expect("positive ordinal"),
@@ -343,7 +495,9 @@ impl ServiceCounterPublisher {
             tokio::task::spawn_blocking(move || {
                 for input in &inputs {
                     if let LocalInput::Metrics(metrics) = input {
-                        probe.observe(metrics.clone())?;
+                        probe
+                            .observe(metrics.clone())
+                            .map_err(|e| JournalError::RejectedServiceInput(Box::new(e)))?;
                     }
                 }
                 Ok::<_, JournalError>((inputs, Usage::from_ledger(probe)))
@@ -352,15 +506,82 @@ impl ServiceCounterPublisher {
         } else {
             (inputs, Usage::default())
         };
-        self.state.usage.check(&usage)?;
+        self.state
+            .usage
+            .check(&usage)
+            .map_err(|e| JournalError::RejectedServiceInput(Box::new(e)))?;
         let admitted = self
             .journal
             .admit_with_inactivity(inputs, receipt_unix_nano, self.state.profile.timeout)
             .await?;
+        if usage.points != 0 {
+            self.state.last_data_receipt = Some(receipt_unix_nano);
+        }
+        if !cutoffs.is_empty() {
+            self.state.cutoff_receipt = receipt_unix_nano;
+        }
         self.state.usage.include(usage);
         self.state.pending.extend(cutoffs);
         self.state.last_boundary = last_boundary;
         Ok(admitted)
+    }
+
+    pub(in crate::processors::metrics_integrator) fn remaining_records(
+        &self,
+    ) -> Result<u64, JournalError> {
+        self.state.ready()?;
+        let through = self
+            .journal
+            .accepted_through()?
+            .expect("durable opening cutoff");
+        Ok(MAX_INPUT_RECORDS - through.0.get())
+    }
+
+    pub(in crate::processors::metrics_integrator) fn wakeup_delay(
+        &self,
+        horizon: u64,
+        pressured: bool,
+    ) -> Result<Option<Duration>, JournalError> {
+        if !self.state.pending.is_empty() {
+            return Ok(Some(Duration::ZERO));
+        }
+        if self.remaining_records()? == 0 || (!pressured && !self.state.needs_tick()) {
+            return Ok(None);
+        }
+        let last_minute = self.state.last_boundary - self.state.last_boundary % MINUTE;
+        let next = last_minute
+            .checked_add(MINUTE)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(JournalError::Invalid(
+                "service cutoff timestamp space exhausted",
+            ))?;
+        Ok(Some(Duration::from_nanos(next.saturating_sub(horizon))))
+    }
+
+    pub(in crate::processors::metrics_integrator) async fn on_wakeup(
+        &mut self,
+        horizon: u64,
+        receipt: u64,
+        pressured: bool,
+    ) -> Result<bool, JournalError> {
+        if self.state.pending.is_empty() {
+            let boundary = horizon - horizon % MINUTE;
+            if boundary <= self.state.last_boundary
+                || self.remaining_records()? == 0
+                || (!pressured && !self.state.needs_tick())
+            {
+                return Ok(false);
+            }
+            let _ = self
+                .admit(
+                    vec![LocalInput::Cutoff {
+                        boundary_unix_nano: boundary,
+                    }],
+                    receipt,
+                )
+                .await?;
+        }
+        self.publish_next().await.map(|s| s.is_some())
     }
 
     /// Materialize the next recorded cutoff. Readers see the new sequence only after

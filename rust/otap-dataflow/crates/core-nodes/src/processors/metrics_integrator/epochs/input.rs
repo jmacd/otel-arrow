@@ -125,8 +125,19 @@ fn labels(
 }
 
 impl Ledger {
-    pub(super) fn into_usage(self) -> (usize, BTreeSet<CounterContributor>) {
-        (self.points, self.series.into_keys().collect())
+    pub(super) fn into_usage(self) -> (usize, BTreeSet<CounterContributor>, u64) {
+        let mut max_end = 0;
+        let keys = self
+            .series
+            .into_iter()
+            .map(|(key, series)| {
+                for sample in series.samples {
+                    max_end = max_end.max(sample.end);
+                }
+                key
+            })
+            .collect();
+        (self.points, keys, max_end)
     }
 
     pub(super) fn new(name: &str, unit: &str) -> Result<Self, JournalError> {

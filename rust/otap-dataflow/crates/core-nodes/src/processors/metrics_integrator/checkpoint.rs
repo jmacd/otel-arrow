@@ -987,7 +987,7 @@ impl FirstCounter {
                 };
                 Ok((start, (store, head, admission)))
             },
-            move |(_, head, admission), ordinal, input| {
+            move |(_, head, admission), ordinal, input, _clock| {
                 if let Some(admission) = admission {
                     let deferred = head.last().is_some_and(|s| ordinal <= s.processed_through);
                     if deferred

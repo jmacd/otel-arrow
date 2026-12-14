@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{FirstCounter, JournalError, LocalInput};
+use super::{FirstCounter, JournalError, LocalInput, ServiceCounterPublisher};
 use async_trait::async_trait;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg, WakeupRevision, WakeupSlot};
@@ -28,12 +28,19 @@ pub(super) const REQUIREMENTS: ProcessorRuntimeRequirements = ProcessorRuntimeRe
 };
 
 pub(super) struct CounterProcessor<C> {
-    pub(super) counter: FirstCounter,
+    pub(super) counter: Writer,
     clock: C,
     lag_ns: u64,
     revision: Option<WakeupRevision>,
     pressured: bool,
+    cutoff_reserved: bool,
+    idle: bool,
     push: Option<Push>,
+}
+
+pub(super) enum Writer {
+    Fixed(FirstCounter),
+    Service(ServiceCounterPublisher),
 }
 
 impl FirstCounter {
@@ -46,6 +53,24 @@ impl FirstCounter {
     ) -> Result<impl Processor<OtapPdata>, JournalError> {
         with_clock(self, lateness, SystemTime::now, None)
     }
+}
+
+impl ServiceCounterPublisher {
+    /// Drive a clocked service writer as a local sink, independently of HTTP reads.
+    pub fn into_processor(
+        self,
+        lateness: Duration,
+    ) -> Result<impl Processor<OtapPdata>, JournalError> {
+        with_service_clock(self, lateness, SystemTime::now)
+    }
+}
+
+pub(super) fn with_service_clock<C: Fn() -> SystemTime>(
+    counter: ServiceCounterPublisher,
+    lateness: Duration,
+    clock: C,
+) -> Result<CounterProcessor<C>, JournalError> {
+    processor(Writer::Service(counter), lateness, clock, None)
 }
 
 pub(super) fn with_clock<C: Fn() -> SystemTime>(
@@ -65,7 +90,16 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
             ));
         }
     };
-    Ok(CounterProcessor {
+    processor(Writer::Fixed(counter), lateness, clock, push)
+}
+
+fn processor<C: Fn() -> SystemTime>(
+    counter: Writer,
+    lateness: Duration,
+    clock: C,
+    push: Option<Push>,
+) -> Result<CounterProcessor<C>, JournalError> {
+    let mut p = CounterProcessor {
         counter,
         clock,
         lag_ns: lateness
@@ -74,8 +108,12 @@ pub(super) fn with_clock<C: Fn() -> SystemTime>(
             .map_err(|_| JournalError::Invalid("lateness exceeds the timestamp range"))?,
         revision: None,
         pressured: false,
+        cutoff_reserved: false,
+        idle: false,
         push,
-    })
+    };
+    p.check_service_limit()?;
+    Ok(p)
 }
 
 fn fatal(handler: &EffectHandler<OtapPdata>, error: JournalError) -> Error {
@@ -88,13 +126,26 @@ fn fatal(handler: &EffectHandler<OtapPdata>, error: JournalError) -> Error {
 }
 
 impl<C: Fn() -> SystemTime> CounterProcessor<C> {
-    fn horizon(&self) -> Result<u64, JournalError> {
-        let now: u64 = (self.clock)()
+    fn receipt_time(&self) -> Result<u64, JournalError> {
+        (self.clock)()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| d.as_nanos().try_into().ok())
-            .ok_or(JournalError::Invalid("invalid integrator UTC horizon"))?;
-        Ok(now.saturating_sub(self.lag_ns))
+            .ok_or(JournalError::Invalid("invalid integrator UTC clock"))
+    }
+
+    fn check_service_limit(&mut self) -> Result<(), JournalError> {
+        if let Writer::Service(p) = &self.counter
+            && !self.cutoff_reserved
+            && p.remaining_records()? <= 1
+        {
+            self.cutoff_reserved = true;
+            otel_arrow_dfe_telemetry::otel_warn!(
+                "metrics_integrator.service_prefix_limit",
+                message = "service input paused; retained prefix has at most one cutoff slot left"
+            );
+        }
+        Ok(())
     }
 
     async fn wake(
@@ -102,20 +153,37 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
         handler: &EffectHandler<OtapPdata>,
         due: Instant,
     ) -> Result<(), Error> {
-        let horizon = self.horizon().map_err(|e| fatal(handler, e))?;
-        if !self.counter.push_at_limit()
-            && self
-                .counter
-                .on_wakeup(horizon)
-                .await
-                .map_err(|e| fatal(handler, e))?
-                .is_some()
-        {
-            self.pressured = false;
-        }
-        if let Some(push) = &mut self.push {
-            push.tick(&mut self.counter, handler, Instant::now().max(due))
-                .await?;
+        let now = self.receipt_time().map_err(|e| fatal(handler, e))?;
+        let horizon = now.saturating_sub(self.lag_ns);
+        match &mut self.counter {
+            Writer::Fixed(p) => {
+                if !p.push_at_limit()
+                    && p.on_wakeup(horizon)
+                        .await
+                        .map_err(|e| fatal(handler, e))?
+                        .is_some()
+                {
+                    self.pressured = false;
+                }
+                if let Some(push) = &mut self.push {
+                    push.tick(p, handler, Instant::now().max(due)).await?;
+                }
+            }
+            Writer::Service(p) => {
+                match p.on_wakeup(horizon, now, self.pressured).await {
+                    Ok(true) => self.pressured = false,
+                    Ok(false) => (),
+                    Err(JournalError::Storage(e)) if e.is_at_capacity() => {
+                        // This profile pins genesis. No automatic GC can unblock even a
+                        // reserved cutoff now; keep the confirmed head available to GET.
+                        self.pressured = true;
+                        otel_arrow_dfe_telemetry::otel_warn!("metrics_integrator.service_storage_limit", error = %e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(fatal(handler, e)),
+                }
+                self.check_service_limit().map_err(|e| fatal(handler, e))?;
+            }
         }
         self.arm(handler)
     }
@@ -124,27 +192,40 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
         // Disk work or a wall-clock adjustment may have changed the horizon.
         // Recheck at least once per minute even after a backward clock step.
         let now = Instant::now();
-        let cutoff = if self.counter.push_at_limit() {
-            None
-        } else {
-            let delay = self
-                .horizon()
-                .and_then(|now| self.counter.wakeup_delay(now))
-                .map_err(|e| fatal(handler, e))?;
-            Some(now + delay.min(Duration::from_secs(60)))
+        let horizon = || {
+            self.receipt_time()
+                .map(|now| now.saturating_sub(self.lag_ns))
+                .map_err(|e| fatal(handler, e))
         };
-        let delivery = self
-            .push
-            .as_ref()
-            .map(|p| p.deadline(&self.counter, now))
-            .transpose()
-            .map_err(|e| fatal(handler, e))?
-            .flatten();
-        let when = cutoff
+        let delay = match &self.counter {
+            Writer::Fixed(p) if p.push_at_limit() => None,
+            Writer::Fixed(p) => Some(p.wakeup_delay(horizon()?).map_err(|e| fatal(handler, e))?),
+            Writer::Service(p) => p
+                .wakeup_delay(horizon()?, self.pressured)
+                .map_err(|e| fatal(handler, e))?,
+        };
+        let delivery = match (&self.push, &self.counter) {
+            (Some(push), Writer::Fixed(p)) => {
+                push.deadline(p, now).map_err(|e| fatal(handler, e))?
+            }
+            _ => None,
+        };
+        let Some(when) = delay
+            .map(|d| now + d.min(Duration::from_secs(60)))
             .into_iter()
             .chain(delivery)
             .min()
-            .expect("a bound reader or the cutoff can make progress");
+        else {
+            if matches!(self.counter, Writer::Fixed(_)) {
+                return Err(fatal(
+                    handler,
+                    JournalError::Invalid("writer has no cutoff or delivery deadline"),
+                ));
+            }
+            self.idle = true;
+            return Ok(());
+        };
+        self.idle = false;
         match handler.set_wakeup(CUTOFF, when) {
             Ok(set) => self.revision = Some(set.revision()),
             Err(WakeupError::ShuttingDown) => {}
@@ -173,6 +254,11 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                 ))
                 .await;
         }
+        let receipt = if matches!(self.counter, Writer::Service(_)) {
+            Some(self.receipt_time().map_err(|e| fatal(handler, e))?)
+        } else {
+            None
+        };
         let (delivery, records) = match handler.prepare_otap_work(data).await {
             Ok(work) => work,
             Err(err) => {
@@ -190,19 +276,40 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                 ))
                 .await;
         };
-        if let Err(e) = self.counter.validate_metrics(&metrics) {
-            return handler
-                .notify_nack(NackMsg::new_permanent(e.to_string(), delivery.into_pdata()))
-                .await;
-        }
-        match self.counter.admit(vec![LocalInput::Metrics(metrics)]).await {
+        let admitted = match &mut self.counter {
+            Writer::Fixed(p) => {
+                if let Err(e) = p.validate_metrics(&metrics) {
+                    return handler
+                        .notify_nack(NackMsg::new_permanent(e.to_string(), delivery.into_pdata()))
+                        .await;
+                }
+                p.admit(vec![LocalInput::Metrics(metrics)]).await
+            }
+            Writer::Service(p) => {
+                p.admit(
+                    vec![LocalInput::Metrics(metrics)],
+                    receipt.expect("sampled service receipt"),
+                )
+                .await
+            }
+        };
+        match admitted {
             Ok(_) => {
+                self.check_service_limit().map_err(|e| fatal(handler, e))?;
+                if self.idle {
+                    self.arm(handler)?;
+                }
                 let mut ack = delivery.into_pdata();
                 ack.complete_processor_without_output(handler);
                 handler.notify_ack(AckMsg::new(ack)).await
             }
             Err(JournalError::Storage(e)) if e.is_at_capacity() => {
                 self.pressured = true;
+                // A quiescent service can still spend its reserved cutoff to finalize
+                // the WAL. Keep data paused until that control turn completes.
+                if self.idle {
+                    self.arm(handler)?;
+                }
                 handler
                     .notify_nack(NackMsg::new(e.to_string(), delivery.into_pdata()))
                     .await
@@ -212,7 +319,10 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                     .notify_nack(NackMsg::new(e.to_string(), delivery.into_pdata()))
                     .await
             }
-            Err(e @ JournalError::RejectedRegionalInput(_)) => {
+            Err(
+                e
+                @ (JournalError::RejectedRegionalInput(_) | JournalError::RejectedServiceInput(_)),
+            ) => {
                 handler
                     .notify_nack(NackMsg::new_permanent(e.to_string(), delivery.into_pdata()))
                     .await
@@ -231,7 +341,9 @@ impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
     }
 
     fn accept_pdata(&self) -> bool {
-        !self.pressured && !self.counter.push_at_limit()
+        !self.pressured
+            && !self.cutoff_reserved
+            && !matches!(&self.counter, Writer::Fixed(p) if p.push_at_limit())
     }
 
     async fn process(
@@ -249,10 +361,10 @@ impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
                 self.wake(handler, when).await
             }
             Message::Control(NodeControlMsg::Ack(ack)) => {
-                if let Some(push) = &mut self.push
+                if let (Some(push), Writer::Fixed(p)) = (&mut self.push, &mut self.counter)
                     && let Some(seq) = push.matches(&ack.unwind.route.calldata)
                 {
-                    push.ack(&mut self.counter, seq, handler).await?;
+                    push.ack(p, seq, handler).await?;
                     self.arm(handler)?;
                 }
                 Ok(())

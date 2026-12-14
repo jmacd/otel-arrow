@@ -19,7 +19,7 @@ mod timeout_view;
 pub use service::{ServiceCounterTotal, ServiceCounterWindow};
 pub use service_head::{
     PublishedServiceCounters, ServiceCounterPublisher, ServiceCounterReadLease,
-    ServiceCounterReader,
+    ServiceCounterReader, StrictServiceConfig,
 };
 pub use timeout_view::{
     CounterTimeoutBatch, CounterTimeoutCursor, CounterTimeoutView, MissingCounter,

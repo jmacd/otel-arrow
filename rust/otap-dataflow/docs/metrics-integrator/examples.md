@@ -105,6 +105,68 @@ For offline inspection only, stop the engine and run:
 
 This tool takes the writer lock; stop it before restarting the engine.
 
+### Run the strict service pipeline
+
+The [strict example][strict-config] accepts OTLP/gRPC on `127.0.0.1:4317`
+and serves service totals on `127.0.0.1:9466/coverage`. From the Rust
+workspace on Linux, build the writer and provision a **fresh** instance:
+
+```sh
+cargo build --locked --bin df_engine --no-default-features \
+  --features otlp,metrics-integrator,http-pull,crypto-ring
+cargo build --locked -p otel-arrow-dfe-core-nodes --example metrics_integrator_snapshot \
+  --no-default-features --features durable-buffer
+snapshot=./target/debug/examples/metrics_integrator_snapshot
+export INTEGRATOR_STATE_DIR="$HOME/service-counter-state"
+export INTEGRATOR_EPOCH_NS=$(( $(date +%s) / 60 * 60000000000 ))
+"$snapshot" provision-service "$INTEGRATOR_STATE_DIR" 44 services \
+  "$INTEGRATOR_EPOCH_NS" calls 1 30000000000
+./target/debug/df_engine --config configs/otlp-service-coverage.yaml
+```
+
+The final provision argument is the inactivity timeout in nanoseconds
+(`30s` in YAML). Send a cumulative monotonic Sum named `calls`, unit `1`,
+with string `service.name` and `service.instance.id` resource attributes.
+Use string point labels and an unadorned scope (name/version only; no
+resource or scope schema URL). Supply the writer's actual start when
+known. For a first reading of `7` since the opening boundary, the first
+cut containing the entire measurement interval has a measured total of `7`.
+A first reading without a start is a baseline instead. With `grpcurl` and
+the repository's proto submodule, send the known-start example from
+another shell using the **same** `INTEGRATOR_EPOCH_NS`:
+
+```sh
+grpcurl -plaintext -import-path ../../proto/opentelemetry-proto \
+  -proto opentelemetry/proto/collector/metrics/v1/metrics_service.proto \
+  -d @ 127.0.0.1:4317 opentelemetry.proto.collector.metrics.v1.MetricsService/Export <<EOF
+{"resourceMetrics":[{"resource":{"attributes":[
+  {"key":"service.name","value":{"stringValue":"api"}},
+  {"key":"service.instance.id","value":{"stringValue":"host-a"}}
+]},"scopeMetrics":[{"metrics":[{"name":"calls","unit":"1","sum":{
+  "aggregationTemporality":"AGGREGATION_TEMPORALITY_CUMULATIVE","isMonotonic":true,
+  "dataPoints":[{"startTimeUnixNano":"$INTEGRATOR_EPOCH_NS","timeUnixNano":"$(date +%s%N)","asInt":"7"}]
+}}]}]}]}
+EOF
+```
+
+After the publication boundary, fetch the table:
+
+```sh
+curl -fsS -H 'Accept: application/vnd.apache.arrow.stream' \
+  http://127.0.0.1:9466/coverage -o coverage.arrow
+```
+
+`204` means no commit yet. A `200` stream retains the commit metadata,
+numeric type, uncertainty and unallocated interval count. An idle check
+can mark a timed-out contributor without removing its contribution.
+Restart with the same environment and config, **without provisioning
+again**. The first wakeups publish any recorded cutoffs in order before
+choosing a new cutoff from the clock. See the [limits][strict-writer]
+before using this bounded profile for a long-running stream.
+
+[strict-config]: ../../configs/otlp-service-coverage.yaml
+[strict-writer]: ../../crates/core-nodes/src/processors/metrics_integrator/README.md#limits
+
 ### Serve a sealed fixture by name
 
 The [embedded example][embedded] parses the literal DogStatsD datagram

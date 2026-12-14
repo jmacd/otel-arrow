@@ -25,7 +25,18 @@ Set `max_snapshot_leases` on the [writer][writer] to export its instance
 name. Use `route` for one path, or `routes` for a list of 1-16 distinct
 exact paths on the same socket. Each selects its own reader, temporality,
 offers and response-byte limit. All paths share the connection limit and
-deadline policy. The first supported source is a fixed counter.
+deadline policy. For a strict service writer, use this route instead:
+
+```yaml
+route:
+  path: /coverage
+  source: {service_coverage: services}
+  max_response_bytes: 131072
+```
+
+This source has one representation, `application/vnd.apache.arrow.stream`;
+omit `temporality` and `offers`. It carries uncertainty alongside the
+subtotal. A codec route cannot bind a strict service reader, or vice versa.
 After recovery, the service resolves the source and encoder, then opens the
 listener. A missing reader, incompatible codec or occupied port fails
 startup before receivers accept data.

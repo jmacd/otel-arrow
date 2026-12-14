@@ -1,11 +1,14 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::ServiceCounterRoute;
 use super::{
     SnapshotHttpError, SnapshotRoute, SnapshotRouteConfig, SnapshotSource,
     listener::ListenerRoutes, response,
 };
-use crate::processors::metrics_integrator::CounterSourceConfig;
+use crate::processors::metrics_integrator::{
+    CounterSourceConfig, ServiceCounterReader, check_instance,
+};
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::{error::Error as ConfigError, validation::deserialize_typed_config};
 use otel_arrow_dfe_engine::{
@@ -17,7 +20,7 @@ use serde::{Deserialize, Deserializer, de};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use tokio::net::TcpSocket;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,10 +43,34 @@ struct Config {
     max_connections: NonZeroU16,
     connection_timeout_ms: NonZeroU32,
     #[serde(alias = "route", deserialize_with = "route_list")]
-    routes: Vec<SnapshotRouteConfig<CounterSourceConfig>>,
+    routes: Vec<Declaration>,
 }
 
-type Declaration = SnapshotRouteConfig<CounterSourceConfig>;
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Declaration {
+    Codec(SnapshotRouteConfig<CounterSourceConfig>),
+    Coverage(CoverageRoute),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageRoute {
+    path: String,
+    source: CoverageSource,
+    max_response_bytes: NonZeroUsize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageSource {
+    service_coverage: String,
+}
+
+enum Route<S> {
+    Codec(SnapshotRoute<S>),
+    Coverage(ServiceCounterRoute),
+}
 const MAX_ROUTES: usize = 16;
 
 fn route_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Declaration>, D::Error> {
@@ -78,13 +105,14 @@ fn route_list<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Declaration>, D
     input.deserialize_any(Routes)
 }
 
-impl<S: SnapshotSource> ListenerRoutes for BTreeMap<String, SnapshotRoute<S>> {
+impl<S: SnapshotSource> ListenerRoutes for BTreeMap<String, Route<S>> {
     fn dispatch<B>(
         &self,
         request: &http::Request<B>,
     ) -> Result<http::Response<bytes::Bytes>, SnapshotHttpError> {
         match self.get(request.uri().path()) {
-            Some(route) => route.respond(request),
+            Some(Route::Codec(route)) => route.respond(request),
+            Some(Route::Coverage(route)) => route.respond(request),
             None => Ok(response(http::StatusCode::NOT_FOUND, bytes::Bytes::new())),
         }
     }
@@ -104,11 +132,21 @@ impl Config {
         }
         let mut paths = BTreeSet::new();
         for route in &config.routes {
-            let (path, source) = route.validate().map_err(invalid)?;
+            let path = match route {
+                Declaration::Codec(route) => {
+                    let (path, source) = route.validate().map_err(invalid)?;
+                    source.validate_instance().map_err(invalid)?;
+                    path
+                }
+                Declaration::Coverage(route) => {
+                    let _ = super::exact_path(&route.path).map_err(invalid)?;
+                    check_instance(&route.source.service_coverage).map_err(invalid)?;
+                    &route.path
+                }
+            };
             if !paths.insert(path) {
                 return Err(invalid(format!("duplicate snapshot path {path:?}")));
             }
-            source.validate_instance().map_err(invalid)?;
         }
         Ok(config)
     }
@@ -119,15 +157,33 @@ impl Config {
         name: otel_arrow_dfe_config::ExtensionId,
     ) -> Result<(SocketAddr, impl Future<Output = Result<(), Error>> + use<>), Error> {
         let mut routes = BTreeMap::new();
+        let failed = |source: SnapshotHttpError| Error::ExtensionService {
+            extension: name.clone(),
+            source: Box::new(source),
+        };
         for declaration in self.routes {
-            let route =
-                declaration
-                    .bind_pipeline(services)
-                    .map_err(|source| Error::ExtensionService {
-                        extension: name.clone(),
-                        source: Box::new(source),
-                    })?;
-            let _ = routes.insert(route.path.path().to_owned(), route);
+            let (path, route) = match declaration {
+                Declaration::Codec(declaration) => {
+                    let route = declaration.bind_pipeline(services).map_err(failed)?;
+                    (route.path.path().to_owned(), Route::Codec(route))
+                }
+                Declaration::Coverage(c) => {
+                    let instance = c.source.service_coverage;
+                    let reader = services
+                        .snapshot_readers()
+                        .resolve::<ServiceCounterReader>(&instance)
+                        .map_err(|e| failed(e.into()))?
+                        .ok_or_else(|| failed(SnapshotHttpError::UnknownSource(instance)))?;
+                    let route = ServiceCounterRoute::bind(
+                        &c.path,
+                        reader.as_ref().clone(),
+                        c.max_response_bytes,
+                    )
+                    .map_err(failed)?;
+                    (c.path, Route::Coverage(route))
+                }
+            };
+            let _ = routes.insert(path, route);
         }
         let addr = self.listening_addr;
         let listen = || -> io::Result<_> {
@@ -186,6 +242,47 @@ pub static HTTP_PULL_EXTENSION: ExtensionFactory = ExtensionFactory {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[cfg(all(target_os = "linux", feature = "metrics-integrator"))]
+    mod strict;
+
+    fn coverage_pipeline() -> Value {
+        let doc: Value = serde_yaml::from_str(include_str!(
+            "../../../../../configs/otlp-service-coverage.yaml"
+        ))
+        .unwrap();
+        doc["groups"]["default"]["pipelines"]["main"].clone()
+    }
+
+    /// Scenario: A listener mixes distinct codec and coverage paths or tries to add ordinary offers, temporality or a duplicate path to a typed route.
+    /// Guarantees: Typed service routes have one representation and share the listener's existing namespace and validation limits.
+    #[test]
+    fn coverage_route_is_not_an_otap_offer() {
+        let route = coverage_pipeline()["extensions"]["snapshot"]["config"]["route"].clone();
+        let mut config = declaration();
+        config["routes"].as_array_mut().unwrap().push(route.clone());
+        let _ = Config::parse(&config).unwrap();
+        for (key, v) in [
+            (
+                "offers",
+                json!([{"media_type":"text/plain", "encoding":"prometheus-text-0.0.4"}]),
+            ),
+            ("path", json!("/metrics")),
+            ("source", json!({"service_coverage":"../outside"})),
+            (
+                "source",
+                json!({"service_coverage":"services","temporality":"cumulative"}),
+            ),
+        ] {
+            let mut invalid = config.clone();
+            invalid["routes"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap()[key] = v;
+            assert!(Config::parse(&invalid).is_err(), "{key}");
+        }
+    }
 
     fn declaration() -> Value {
         let doc: Value = serde_yaml::from_str(include_str!(

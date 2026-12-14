@@ -11,6 +11,8 @@
 On one Linux pipeline core, this processor records `requests` by
 `service`. The edge rule rolls ten-second StatsD cells into UTC minutes.
 The regional rule rolls versioned one-minute edge deltas into five minutes.
+The optional strict service profile resolves cumulative counters by writer
+and publishes typed subtotals by resource `service.name`.
 An input ACK confirms durable admission. The timer publishes at a cutoff
 even after the last packet.
 
@@ -27,7 +29,8 @@ even after the last packet.
 | `startup_timeout_ms` | Positive recovery timeout in milliseconds; default `30000`. |
 | `max_snapshot_leases` | Optional limit from 1 to 65535 on concurrently pinned snapshots across all live routes. Omit to keep the reader private. |
 | `push_reader` | Optional on the edge rule only. `output` names one connected port and its durable reader. `retry_delay_ms` and `ack_timeout_ms` are positive milliseconds (defaults `1000` and `30000`). |
-| `opl_query` | Optional recording rule, at most 4096 bytes. Omission selects the one-minute edge counter. |
+| `opl_query` | Optional recording rule, at most 4096 bytes. Omitting both `opl_query` and `strict_service` selects the one-minute edge counter. |
+| `strict_service` | Optional `{name, unit, inactivity_timeout}` selector for a provisioned cumulative service writer. The timeout must fit a positive number of nanoseconds. Incompatible with `opl_query`, `spatial_id` and `push_reader`. |
 
 ```yaml
 opl_query: |
@@ -74,6 +77,8 @@ OpenMetrics) and `/snapshot/metrics` (cumulative OTLP) on `127.0.0.1:9464`.
 See the [walkthrough][run] to provision, scrape and restart the writer.
 The [regional configuration][region] accepts OTAP on `127.0.0.1:4327`
 and serves the latest sealed delta at `127.0.0.1:9465/snapshot/delta`.
+The [strict service walkthrough][strict] provisions a cumulative `calls`
+writer and binds its Arrow coverage route by name.
 
 ## Telemetry
 
@@ -102,6 +107,22 @@ cuts. The current wire profile accepts ordinary values and
 `NO_RECORDED_VALUE`; the RFC's proposed end and uncertainty flags have no
 wire assignments here.
 
+The strict service profile retains the raw prefix: at most 256 contributors,
+4,096 selected observations and 4,096 raw records, with a slot reserved
+for a closing cutoff. Selected malformed batches or excess identities are
+refused before WAL submission. An ACK confirms raw admission, not a
+validated window: contradictory cross-input evidence or numeric overflow
+can still stop publication. Reads are full as-of results, not deltas.
+
+After lateness, a service wakeup uses the latest elapsed UTC minute. It
+publishes recorded cutoffs first and does not invent a backlog of missed
+minutes after downtime. Once the current boundary covers the selected
+measurements and a cutoff has checked the last selected receipt's timeout,
+the timer goes idle; new selected data rearms it. At the hard prefix limit,
+intake pauses and the last confirmed head remains readable. A full store
+that cannot admit a reserved cutoff requires operator intervention. No
+automatic output rollover or raw-prefix reclamation is implemented here.
+
 ## Related Docs
 
 - [Admission, recovery and sealing](../../../../../docs/metrics-integrator/runtime.md)
@@ -114,3 +135,4 @@ wire assignments here.
 [rule]: ../../../../../docs/metrics-integrator/queries.md
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer
+[strict]: ../../../../../docs/metrics-integrator/examples.md#run-the-strict-service-pipeline
