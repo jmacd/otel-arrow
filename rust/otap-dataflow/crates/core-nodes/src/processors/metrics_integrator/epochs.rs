@@ -4,13 +4,15 @@
 //! Resolve cumulative observations before projecting away the writer or allocating windows.
 
 use super::{
-    ClockedRecord, InputJournal, InputOrdinal, JournalError, LocalInput, journal::visit_segment,
+    ClockedRecord, InputJournal, InputOrdinal, JournalError, LocalInput,
+    journal::{RecoveryStart, visit_segment},
 };
 use otel_arrow_dfe_pdata_views::views::metrics::Value;
 use otel_arrow_dfe_quiver::segment::SegmentSeq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{ops::ControlFlow, sync::Arc};
 
+mod carry;
 mod inactivity;
 mod input;
 mod service;
@@ -28,7 +30,8 @@ pub use timeout_view::{
 mod tests;
 
 /// One writer and series within a selected cumulative monotonic metric name and unit.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CounterContributor {
     /// Designated resource attribute `service.name` (the Prometheus scrape job).
     pub job: String,
@@ -119,6 +122,7 @@ struct CutTimes {
     stamp: Option<ClockedRecord>,
     opening: Option<u64>,
     closing: Option<u64>,
+    location: Option<otel_arrow_dfe_quiver::BundleRef>,
 }
 
 const MAX_INPUT_RECORDS: u64 = 4096;
@@ -145,13 +149,26 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<(input::Ledger, CutTimes), JournalError> {
+        self.scan_from(None, opening, cut, name, unit).await
+    }
+
+    async fn scan_from(
+        &mut self,
+        mut base: Option<Arc<carry::Carry>>,
+        opening: Option<InputOrdinal>,
+        cut: InputOrdinal,
+        name: &str,
+        unit: &str,
+    ) -> Result<(input::Ledger, CutTimes), JournalError> {
         if Some(cut) > self.accepted_through()? {
             return Err(JournalError::Invalid("counter cut beyond accepted input"));
         }
-        if cut.0.get() > MAX_INPUT_RECORDS {
+        let start = base.as_ref().map_or(RecoveryStart::GENESIS, |b| b.start());
+        let before = start.before.map_or(0, |n| n.0.get());
+        if cut.0.get() <= before || cut.0.get() - before > MAX_INPUT_RECORDS {
             return Err(JournalError::Invalid("counter cut exceeds replay limit"));
         }
-        if self.engine.replay_keep_from() != Some(SegmentSeq::new(0)) {
+        if self.engine.replay_keep_from() != Some(start.segment) {
             return Err(JournalError::Invalid(
                 "counter resolution requires retained predecessors",
             ));
@@ -162,20 +179,34 @@ impl InputJournal {
             .engine
             .replay_finalized_end()
             .expect("bookmarked input journal");
-        let mut through = None;
+        let mut through = start.before;
         let mut times = CutTimes::default();
         // Offload blocking Arrow/segment reads one segment at a time so cancelling a scan
         // does not leave the entire remaining journal queued on the blocking pool.
-        for raw in 0..end.raw() {
+        for raw in start.segment.raw()..end.raw() {
             let store = Arc::clone(self.engine.segment_store());
+            let first_index = if raw == start.segment.raw() {
+                start.first_index
+            } else {
+                0
+            };
+            let seed = base.take();
             let stop;
             (ledger, through, times, stop) = tokio::task::spawn_blocking(move || {
+                if let Some(seed) = &seed {
+                    ledger.seed(seed)?;
+                }
                 let stop = visit_segment(
                     &store,
                     SegmentSeq::new(raw),
-                    0,
+                    first_index,
                     &mut through,
-                    |_, ordinal, input, stamp| {
+                    |location, ordinal, input, stamp| {
+                        if let Some(seed) = &seed
+                            && ordinal.0 == seed.ordinal
+                        {
+                            seed.check_marker(&input, stamp)?;
+                        }
                         let boundary = match input {
                             LocalInput::Metrics(metrics) => {
                                 ledger.observe(metrics)?;
@@ -192,6 +223,7 @@ impl InputJournal {
                         Ok(if ordinal == cut {
                             times.closing = boundary;
                             times.stamp = stamp;
+                            times.location = Some(location);
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -229,7 +261,14 @@ struct Epoch {
     inferred_reset: bool,
 }
 
-fn partition(mut samples: Vec<Sample>) -> Result<BTreeMap<u64, Epoch>, JournalError> {
+fn partition(samples: Vec<Sample>) -> Result<BTreeMap<u64, Epoch>, JournalError> {
+    partition_from(samples, None)
+}
+
+fn partition_from(
+    mut samples: Vec<Sample>,
+    inferred_start: Option<u64>,
+) -> Result<BTreeMap<u64, Epoch>, JournalError> {
     // At one endpoint consider valued explicit starts before assigning missing starts
     // and absences. A no-value observation never creates a measurement epoch.
     samples.sort_unstable_by_key(|s| (s.end, s.value.is_none(), s.start.is_none(), s.start));
@@ -239,6 +278,11 @@ fn partition(mut samples: Vec<Sample>) -> Result<BTreeMap<u64, Epoch>, JournalEr
         .filter_map(|s| s.start)
         .map(|start| (start, Epoch::default()))
         .collect();
+    // The decrease that proved this reset may have been reclaimed. Keep the observed
+    // baseline authoritative if an older, explicitly dated epoch arrives again.
+    if let Some(start) = inferred_start {
+        epochs.entry(start).or_default().inferred_reset = true;
+    }
     let mut last = None;
     for s in samples {
         // Zero is a holding area for absences before the first valued observation.

@@ -4,7 +4,9 @@
 use super::super::counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS, metric_records};
 use super::super::{InputOrdinal, ReceiptClock};
 use super::{
-    CounterContributor, CounterEvidence, CounterTimeout, JournalError, Sample, inactivity::Receipts,
+    CounterContributor, CounterEvidence, CounterTimeout, JournalError, Sample,
+    carry::{Carry, Continuing, Reading},
+    inactivity::Receipts,
 };
 use otel_arrow_dfe_pdata::{otap::Metrics, views::otap::OtapMetricsView};
 use otel_arrow_dfe_pdata_views::views::{
@@ -17,6 +19,8 @@ use otel_arrow_dfe_pdata_views::views::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const MAX_LABELS: usize = 32;
+
 #[derive(Default)]
 struct Series {
     samples: Vec<Sample>,
@@ -26,7 +30,10 @@ struct Series {
 impl Series {
     fn resolve(self) -> Result<ResolvedSeries, JournalError> {
         Ok(ResolvedSeries {
-            epochs: super::partition(self.samples)?,
+            epochs: super::partition_from(
+                self.samples,
+                self.receipts.as_ref().and_then(|r| r.inferred_start),
+            )?,
             history: self.receipts.map(|r| r.history).unwrap_or_default(),
         })
     }
@@ -62,6 +69,7 @@ pub(super) struct Ledger {
     points: usize,
     remaining_repartition_rows: usize,
     series: BTreeMap<CounterContributor, Series>,
+    closed_through: u64,
 }
 
 fn text(bytes: &[u8]) -> Result<&str, JournalError> {
@@ -107,7 +115,6 @@ fn writer(r: impl ResourceView) -> Result<(String, String), JournalError> {
 fn labels(
     attrs: impl Iterator<Item = impl AttributeView>,
 ) -> Result<Vec<(String, String)>, JournalError> {
-    const MAX_LABELS: usize = 32;
     let mut labels = Vec::new();
     for attr in attrs {
         if labels.len() == MAX_LABELS || attr.key().is_empty() {
@@ -125,6 +132,81 @@ fn labels(
 }
 
 impl Ledger {
+    pub(super) fn after(&mut self, boundary: u64) {
+        self.closed_through = boundary;
+    }
+
+    pub(super) fn seed(&mut self, base: &Carry) -> Result<(), JournalError> {
+        base.validate()?;
+        self.after(base.boundary);
+        for writer in &base.writers {
+            let mut samples = Vec::with_capacity(2);
+            if let Some(anchor) = &writer.anchor {
+                samples.push(anchor.sample());
+            }
+            samples.push(writer.last.sample());
+            let receipts = Receipts::from_predecessor(
+                &samples,
+                writer.receipt,
+                InputOrdinal(writer.ordinal),
+                writer.inferred_reset,
+            );
+            self.points += samples.len();
+            let _ = self.series.insert(
+                writer.key.clone(),
+                Series {
+                    samples,
+                    receipts: Some(Box::new(receipts)),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn continuing(self, boundary: u64) -> Result<Vec<Continuing>, JournalError> {
+        let mut writers = Vec::new();
+        for (key, series) in self.series {
+            if series.samples.iter().any(|s| s.end > boundary) {
+                return Err(JournalError::Invalid(
+                    "future observations still depend on the service prefix",
+                ));
+            }
+            let receipts = series
+                .receipts
+                .ok_or(JournalError::Invalid("missing service receipt state"))?;
+            let Some((receipt, ordinal)) = receipts.active_receipt() else {
+                continue;
+            };
+            let mut epochs = super::partition_from(series.samples, receipts.inferred_start)?;
+            let (epoch, group) = epochs
+                .pop_last()
+                .ok_or(JournalError::Invalid("missing active service epoch"))?;
+            let last = *group
+                .samples
+                .last()
+                .ok_or(JournalError::Invalid("empty active service epoch"))?;
+            let anchor = if last.start.is_none() && last.end > epoch {
+                let s = group
+                    .samples
+                    .iter()
+                    .find(|s| s.value.is_some() && (s.end == epoch || s.start == Some(epoch)))
+                    .ok_or(JournalError::Invalid("missing service epoch anchor"))?;
+                Some(Reading::of(*s)?)
+            } else {
+                None
+            };
+            writers.push(Continuing {
+                key,
+                receipt,
+                ordinal: ordinal.0,
+                anchor,
+                last: Reading::of(last)?,
+                inferred_reset: group.inferred_reset && last.start.is_none(),
+            });
+        }
+        Ok(writers)
+    }
+
     pub(super) fn into_usage(self) -> (usize, BTreeSet<CounterContributor>, u64) {
         let mut max_end = 0;
         let keys = self
@@ -150,6 +232,7 @@ impl Ledger {
             points: 0,
             remaining_repartition_rows: 64 * MAX_SOURCE_CELLS,
             series: BTreeMap::new(),
+            closed_through: 0,
         })
     }
 
@@ -208,6 +291,11 @@ impl Ledger {
                         if end == 0 || end > i64::MAX as u64 || start > end {
                             return Err(JournalError::Invalid(
                                 "invalid cumulative counter timestamps",
+                            ));
+                        }
+                        if end <= self.closed_through {
+                            return Err(JournalError::Invalid(
+                                "measurement at or before reclaimed service cutoff",
                             ));
                         }
                         let value = match point.flags().into_inner() {

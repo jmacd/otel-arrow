@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Embedded publication of full strict service-counter evaluations. The entire
-//! bounded public history fits in the atomic head; the raw genesis prefix stays pinned.
+//! bounded public history and any rollover replay seed fit in the atomic head.
 
 use super::super::{
     CounterCommit, LocalInput,
@@ -13,7 +13,7 @@ use super::super::{
 };
 use super::{
     CounterContributor, InputJournal, InputOrdinal, JournalError, MAX_INPUT_RECORDS,
-    ServiceCounterWindow, input::Ledger,
+    ServiceCounterWindow, carry::Carry, input::Ledger,
 };
 use otel_arrow_dfe_engine::state_dir::StateDirectory;
 use otel_arrow_dfe_quiver::{QuiverConfig, QuiverEngine, ReplayCheckpoint};
@@ -27,6 +27,7 @@ use std::{
 };
 
 mod reader;
+mod reclaim;
 mod storage;
 pub use reader::{ServiceCounterReadLease, ServiceCounterReader};
 
@@ -266,10 +267,12 @@ pub struct ServiceCounterPublisher {
 
 struct State {
     profile: Profile,
+    carry: Option<Arc<Carry>>,
     history: History,
     // The blocking publisher owns this lock-holding capability until directory sync.
     // Cancellation or ambiguous failure leaves the instance fenced until reopen.
     files: Option<ReplayCheckpoint>,
+    reconciling: bool,
     pending: VecDeque<Decision>,
     // Admission may be several cutoffs ahead of the published head.
     admitted_opening: Seal,
@@ -281,6 +284,18 @@ struct State {
 }
 
 impl State {
+    fn before(&self) -> u64 {
+        self.carry.as_ref().map_or(0, |c| c.ordinal.get() - 1)
+    }
+
+    fn probe(&self) -> Result<Ledger, JournalError> {
+        let mut ledger = Ledger::new(&self.profile.name, &self.profile.unit)?;
+        if let Some(base) = &self.carry {
+            ledger.after(base.boundary);
+        }
+        Ok(ledger)
+    }
+
     fn published_opening(&self) -> Seal {
         self.history
             .last()
@@ -310,6 +325,11 @@ impl State {
     }
 
     fn ready(&self) -> Result<(), JournalError> {
+        if self.reconciling {
+            return Err(JournalError::Invalid(
+                "resume before writing after service retention publication",
+            ));
+        }
         self.files
             .as_ref()
             .map(|_| ())
@@ -395,9 +415,11 @@ impl InputJournal {
         let state = tokio::task::spawn_blocking(move || {
             let usage = Usage::from_ledger(ledger);
             let files = engine.create_replay_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
-            let files = storage::publish(files, &profile, &[])?;
+            let files = storage::publish(files, &profile, &[], None)?;
             Ok::<_, JournalError>(State {
                 files: Some(files),
+                reconciling: false,
+                carry: None,
                 admitted_opening: profile.initial(),
                 profile,
                 history: Vec::new(),
@@ -456,8 +478,9 @@ impl ServiceCounterPublisher {
             incarnation,
             raw_capacity,
             move |recovery| {
+                let end = recovery.segments().end;
                 let files = recovery.open_checkpoint(CHECKPOINT_NAME, MAX_HEAD_BYTES)?;
-                let (profile, history) = storage::read(files.read()?)?;
+                let (profile, history, carry) = storage::read(files.read()?)?;
                 if profile.incarnation != incarnation
                     || profile.name != name
                     || profile.unit != unit
@@ -469,23 +492,41 @@ impl ServiceCounterPublisher {
                 if pipeline.is_some_and(|expected| expected != (profile.start, profile.timeout, profile.max_output_epoch_age_ns)) {
                     return Err(JournalError::Invalid("configured service epoch, inactivity timeout or rollover age differs from the published profile"));
                 }
-                let start = profile.start;
+                let mut start = RecoveryStart::GENESIS;
+                let mut usage = Usage::default();
+                let mut opening = profile.initial();
+                let mut count = 0;
+                let mut last_data_receipt = None;
+                if let Some(seed) = &carry {
+                    start = seed.start();
+                    if start.segment >= end || pipeline.is_some() && !seed.boundary.is_multiple_of(MINUTE) {
+                        return Err(JournalError::Invalid("missing or misaligned service replay anchor"));
+                    }
+                    let mut ledger = Ledger::new(&profile.name, &profile.unit)?;
+                    ledger.seed(seed)?;
+                    usage = Usage::from_ledger(ledger);
+                    opening = Seal { ordinal: seed.ordinal, boundary: seed.boundary };
+                    count = seed.sequence.get();
+                    last_data_receipt = seed.writers.iter().map(|w| w.receipt).max();
+                }
                 Ok((
-                    RecoveryStart::GENESIS,
+                    start,
                     (
                         State {
                             files: Some(files),
-                            admitted_opening: profile.initial(),
+                            reconciling: false,
+                            carry,
+                            admitted_opening: opening,
                             profile,
                             history,
                             pending: VecDeque::new(),
-                            last_boundary: start,
+                            last_boundary: opening.boundary,
                             minute_grid: pipeline.is_some(),
-                            last_data_receipt: None,
+                            last_data_receipt,
                             cutoff_receipt: 0,
-                            usage: Usage::default(),
+                            usage,
                         },
-                        0u64,
+                        count,
                     ),
                 ))
             },
@@ -493,12 +534,17 @@ impl ServiceCounterPublisher {
                 let stamp = stamp.filter(|s| s.receipt.timeout == state.profile.timeout).ok_or(
                     JournalError::Invalid("service publication receipt policy mismatch"),
                 )?;
-                if ordinal.0.get() > MAX_INPUT_RECORDS {
+                if ordinal.0.get() - state.before() > MAX_INPUT_RECORDS {
                     return Err(JournalError::Invalid(
                         "service publication replay limit exceeded",
                     ));
                 }
                 let clock = stamp.receipt;
+                if let Some(seed) = &state.carry && ordinal.0 == seed.ordinal {
+                    seed.check_marker(&input, Some(stamp))?;
+                    state.cutoff_receipt = clock.at;
+                    return Ok(());
+                }
                 if stamp.rollover && ordinal.0 <= state.profile.opening {
                     return Err(JournalError::Invalid("service rollover before the initial output epoch"));
                 }
@@ -514,7 +560,7 @@ impl ServiceCounterPublisher {
                 }
                 match input {
                     LocalInput::Metrics(metrics) => {
-                        let mut ledger = Ledger::new(&state.profile.name, &state.profile.unit)?;
+                        let mut ledger = state.probe()?;
                         ledger.observe(metrics)?;
                         let next = Usage::from_ledger(ledger);
                         state.usage.check(&next)?;
@@ -534,7 +580,7 @@ impl ServiceCounterPublisher {
                         let seal = Seal { ordinal: ordinal.0, boundary: boundary_unix_nano };
                         state.last_boundary = boundary_unix_nano;
                         state.cutoff_receipt = clock.at;
-                        *count += 1;
+                        *count = count.checked_add(1).ok_or(JournalError::Invalid("service commit sequence exhausted"))?;
                         if let Some(s) = state
                             .history
                             .iter()
@@ -567,7 +613,13 @@ impl ServiceCounterPublisher {
             },
         )
         .await?;
-        if journal.accepted_through()? < Some(InputOrdinal(state.profile.opening))
+        if journal.accepted_through()?
+            < Some(InputOrdinal(
+                state
+                    .carry
+                    .as_ref()
+                    .map_or(state.profile.opening, |b| b.ordinal),
+            ))
             || journal.receipt_clock()?.map(|c| c.timeout) != Some(state.profile.timeout)
             || state
                 .history
@@ -580,6 +632,11 @@ impl ServiceCounterPublisher {
         }
         let files = state.files.take().expect("loaded head");
         state.files = Some(tokio::task::spawn_blocking(move || files.finish_recovery()).await??);
+        if let Some(base) = &state.carry {
+            journal
+                .release_prefix(base.segment, base.sequence.get())
+                .await?;
+        }
         Ok(Self {
             journal,
             state,
@@ -601,7 +658,7 @@ impl ServiceCounterPublisher {
             .expect("durable opening cutoff")
             .0
             .get();
-        let end = accepted.saturating_add(inputs.len() as u64);
+        let end = (accepted - self.state.before()).saturating_add(inputs.len() as u64);
         if inputs.is_empty()
             || inputs.len() > QuiverEngine::MAX_INGEST_GROUP_BUNDLES
             || end > MAX_INPUT_RECORDS
@@ -620,7 +677,10 @@ impl ServiceCounterPublisher {
                 check_boundary(last_boundary, *boundary_unix_nano, self.state.minute_grid)?;
                 last_boundary = *boundary_unix_nano;
                 let seal = Seal {
-                    ordinal: NonZeroU64::new(accepted + 1 + i as u64).expect("positive ordinal"),
+                    ordinal: accepted
+                        .checked_add(1 + i as u64)
+                        .and_then(NonZeroU64::new)
+                        .ok_or(JournalError::Invalid("input ordinal space exhausted"))?,
                     boundary: last_boundary,
                 };
                 let rollover = self.state.profile.rolls_at(opening, last_boundary);
@@ -632,7 +692,7 @@ impl ServiceCounterPublisher {
             }
         }
         let (inputs, usage) = if inputs.iter().any(|i| matches!(i, LocalInput::Metrics(_))) {
-            let mut probe = Ledger::new(&self.state.profile.name, &self.state.profile.unit)?;
+            let mut probe = self.state.probe()?;
             // The WAL needs the original Arrow tables. The shallow copy is only for
             // decoding transport IDs and reserving selected keys on the blocking worker.
             tokio::task::spawn_blocking(move || {
@@ -683,7 +743,7 @@ impl ServiceCounterPublisher {
             .journal
             .accepted_through()?
             .expect("durable opening cutoff");
-        Ok(MAX_INPUT_RECORDS - through.0.get())
+        Ok(MAX_INPUT_RECORDS - (through.0.get() - self.state.before()))
     }
 
     pub(in crate::processors::metrics_integrator) fn wakeup_delay(
@@ -759,6 +819,7 @@ impl ServiceCounterPublisher {
         let (window, stamp) = self
             .journal
             .service_window_at(
+                self.state.carry.clone(),
                 InputOrdinal(opening.ordinal),
                 InputOrdinal(cut.seal.ordinal),
                 &profile.name,
@@ -779,18 +840,20 @@ impl ServiceCounterPublisher {
             .state
             .history
             .last()
-            .map_or(1, |s| s.commit.sequence.get() + 1);
+            .map_or(Some(NonZeroU64::MIN), |s| s.commit.sequence.checked_add(1))
+            .ok_or(JournalError::Invalid("service commit sequence exhausted"))?;
         let commit = CounterCommit {
             incarnation: profile.incarnation,
-            sequence: NonZeroU64::new(sequence).expect("limited by retained prefix"),
+            sequence,
         };
         let mut history: History = self.state.history.last().cloned().into_iter().collect();
         let profile = profile.clone();
+        let carry = self.state.carry.clone();
         let files = self.state.files.take().expect("ready publisher");
         let notify = leases::Pending::new(self.reader.as_ref());
         let (files, history) = tokio::task::spawn_blocking(move || {
             history.push(Arc::new(storage::materialize(commit, window, cut.rollover)));
-            let files = storage::publish(files, &profile, &history)?;
+            let files = storage::publish(files, &profile, &history, carry.as_ref())?;
             Ok::<_, JournalError>((files, history))
         })
         .await??;
@@ -806,7 +869,9 @@ impl ServiceCounterPublisher {
         &self,
         at: Option<CounterCommit>,
     ) -> Result<Option<&PublishedServiceCounters>, JournalError> {
-        self.state.ready()?;
+        if !self.state.reconciling {
+            self.state.ready()?;
+        }
         Ok(select_retained(
             &self.state.history,
             self.state.profile.incarnation,

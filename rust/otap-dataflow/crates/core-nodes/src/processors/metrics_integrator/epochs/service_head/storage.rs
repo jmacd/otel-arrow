@@ -20,6 +20,7 @@ use std::{
 
 const FORMAT: &str = "metrics_integrator.strict_service_asof.v1";
 const ROLLING_FORMAT: &str = "metrics_integrator.strict_service_asof.v2";
+const COMPACTED_FORMAT: &str = "metrics_integrator.strict_service_asof.v3";
 static FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     vec![
         Field::new("service", DataType::Utf8, false),
@@ -36,6 +37,8 @@ static FIELDS: LazyLock<Fields> = LazyLock::new(|| {
 struct Manifest {
     profile: Profile,
     cut: Position,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carry: Option<Arc<Carry>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,9 +67,11 @@ struct OutputEpoch {
 fn bundle(
     profile: &Profile,
     snapshot: Option<&PublishedServiceCounters>,
+    carry: Option<&Arc<Carry>>,
 ) -> Result<HeadBundle, JournalError> {
     let manifest = serde_json::to_string(&Manifest {
         profile: profile.clone(),
+        carry: carry.cloned(),
         cut: snapshot.map_or(Position::Genesis, |s| {
             Position::Evaluated(Cut {
                 sequence: s.commit.sequence,
@@ -84,7 +89,9 @@ fn bundle(
     })?;
     // Schema metadata distinguishes two versions of the same services in one segment.
     let fingerprint = *blake3::hash(manifest.as_bytes()).as_bytes();
-    let format = if profile.max_output_epoch_age_ns.is_some() {
+    let format = if carry.is_some() {
+        COMPACTED_FORMAT
+    } else if profile.max_output_epoch_age_ns.is_some() {
         ROLLING_FORMAT
     } else {
         FORMAT
@@ -166,18 +173,23 @@ pub(super) fn publish(
     files: ReplayCheckpoint,
     profile: &Profile,
     history: &[Arc<PublishedServiceCounters>],
+    carry: Option<&Arc<Carry>>,
 ) -> Result<ReplayCheckpoint, JournalError> {
     let mut segment = OpenSegment::new();
     if history.is_empty() {
-        let _ = segment.append(&bundle(profile, None)?)?;
+        let _ = segment.append(&bundle(profile, None, None)?)?;
     } else {
-        for s in history {
-            let _ = segment.append(&bundle(profile, Some(s))?)?;
+        for (i, s) in history.iter().enumerate() {
+            let _ = segment.append(&bundle(
+                profile,
+                Some(s),
+                carry.filter(|_| i + 1 == history.len()),
+            )?)?;
         }
     }
     files.publish(segment, |reader| {
-        let (actual, cuts) = read(reader)?;
-        if actual != *profile || cuts != history {
+        let (actual, cuts, saved) = read(reader)?;
+        if actual != *profile || cuts != history || saved.as_ref() != carry {
             return Err(JournalError::Invalid(
                 "service checkpoint readback mismatch",
             ));
@@ -237,7 +249,9 @@ fn services(batch: &RecordBatch) -> Result<BTreeMap<String, ServiceCounterTotal>
     Ok(rows)
 }
 
-pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalError> {
+pub(super) fn read(
+    reader: SegmentReader,
+) -> Result<(Profile, History, Option<Arc<Carry>>), JournalError> {
     if !(1..=RETAINED).contains(&reader.bundle_count()) {
         return Err(JournalError::Invalid(
             "invalid service checkpoint history length",
@@ -245,6 +259,7 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
     }
     let mut profile = None;
     let mut history: History = Vec::new();
+    let mut carry = None;
     for entry in reader.manifest() {
         if entry.slot_count() != 1 || entry.get_slot(RESULT).is_none() {
             return Err(JournalError::Invalid("invalid service checkpoint slots"));
@@ -255,15 +270,32 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             .filter(|b| b.num_rows() <= MAX_SERVICES)
             .ok_or(JournalError::Invalid("invalid service checkpoint tables"))?;
         let schema = batch.schema_ref();
-        let rolling = schema.metadata().contains_key(ROLLING_FORMAT);
+        let compacted = schema.metadata().contains_key(COMPACTED_FORMAT);
+        let rolling = compacted || schema.metadata().contains_key(ROLLING_FORMAT);
         let json = schema
             .metadata()
-            .get(if rolling { ROLLING_FORMAT } else { FORMAT })
+            .get(if compacted {
+                COMPACTED_FORMAT
+            } else if rolling {
+                ROLLING_FORMAT
+            } else {
+                FORMAT
+            })
             .filter(|_| schema.metadata().len() == 1 && schema.fields() == &*FIELDS)
             .ok_or(JournalError::Invalid(
                 "incompatible service checkpoint profile",
             ))?;
-        let Manifest { profile: p, cut } = serde_json::from_str(json)?;
+        let Manifest {
+            profile: p,
+            cut,
+            carry: saved,
+        } = serde_json::from_str(json)?;
+        if compacted != saved.is_some() || compacted && history.len() + 1 != reader.bundle_count() {
+            return Err(JournalError::Invalid(
+                "missing or misplaced service replay seed",
+            ));
+        }
+        carry = saved;
         if p.name.is_empty()
             || p.name.len() > MAX_LABEL
             || p.unit.len() > MAX_LABEL
@@ -298,12 +330,11 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             || cut.sequence == NonZeroU64::MIN && opening != p.initial()
             || opens_next != p.rolls_at(opening, cut.end)
             || cut.closing <= opening.ordinal
-            || cut.closing.get() > MAX_INPUT_RECORDS
             || cut.end <= opening.boundary
             || cut.end > i64::MAX as u64
             || cut.sequence.get() > cut.closing.get() - p.opening.get()
             || history.last().is_some_and(|prev| {
-                prev.commit.sequence.get() + 1 != cut.sequence.get()
+                prev.commit.sequence.get().checked_add(1) != Some(cut.sequence.get())
                     || prev.window.closing_cut.0 >= cut.closing
                     || prev.window.end_unix_nano >= cut.end
                     || prev.following_opening() != opening
@@ -332,5 +363,47 @@ pub(super) fn read(reader: SegmentReader) -> Result<(Profile, History), JournalE
             opens_next,
         )));
     }
-    Ok((profile.expect("nonempty head"), history))
+    let profile = profile.expect("nonempty head");
+    if let Some(seed) = &carry {
+        seed.validate()?;
+        let last = history
+            .last()
+            .ok_or(JournalError::Invalid("service genesis has a replay seed"))?;
+        if seed.timeout != profile.timeout
+            || seed.ordinal <= profile.opening
+            || seed.boundary <= profile.start
+            || seed.boundary > last.window.end_unix_nano
+            || seed.sequence > last.commit.sequence
+            || seed.ordinal > last.window.closing_cut.0
+            || seed.sequence.get() > seed.ordinal.get() - profile.opening.get()
+            || last.commit.sequence.get() - seed.sequence.get()
+                > last.window.closing_cut.0.get() - seed.ordinal.get()
+            || history.iter().any(|s| {
+                if s.commit.sequence == seed.sequence {
+                    !s.opens_next_epoch
+                        || s.window.closing_cut.0 != seed.ordinal
+                        || s.window.end_unix_nano != seed.boundary
+                } else if s.commit.sequence > seed.sequence {
+                    s.window.opening_cut.0 < seed.ordinal
+                        || s.window.start_unix_nano < seed.boundary
+                } else {
+                    false
+                }
+            })
+        {
+            return Err(JournalError::Invalid(
+                "service replay seed outside published history",
+            ));
+        }
+    }
+    let before = carry.as_ref().map_or(0, |c| c.ordinal.get() - 1);
+    if history
+        .last()
+        .is_some_and(|s| s.window.closing_cut.0.get() - before > MAX_INPUT_RECORDS)
+    {
+        return Err(JournalError::Invalid(
+            "service checkpoint exceeds retained input limit",
+        ));
+    }
+    Ok((profile, history, carry))
 }

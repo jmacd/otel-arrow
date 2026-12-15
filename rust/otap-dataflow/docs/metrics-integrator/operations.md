@@ -90,6 +90,51 @@ metrics with arbitrary peer addresses, series attributes or commit IDs.
   abandoned, fence the old incarnation and agree on non-overlapping coverage
   before resuming [publication](publication.md).
 
+### Reclaim a closed service epoch
+
+Use this only for a rolling [strict service writer][service-run]. Stop
+the pipeline and back up its state before the first release. Use the
+original provisioning values, including the initial epoch, not the
+latest start returned by a GET. This example uses a 30-second inactivity
+timeout and a one-hour output epoch age, both expressed in nanoseconds:
+
+```sh
+service_epoch() {
+  action=$1; shift
+  "$snapshot" "$action" "$INTEGRATOR_STATE_DIR" 44 services \
+    "$INTEGRATOR_EPOCH_NS" 268435456 calls 1 30000000000 3600000000000 "$@"
+}
+service_epoch service-status
+```
+
+The status identifies the latest commit, its boundary in nanoseconds
+and whether it closed an epoch. `reclaimed_through` identifies the last
+release, or zero before the first. If `rollover=true`, confirm that **no
+correction, replay or retry still needs the input through that boundary**.
+The writer cannot establish that for external consumers. Only after that
+confirmation, pass the inspected commit number, for example:
+
+```sh
+service_epoch service-reclaim 17
+```
+
+This is an irreversible release of private history. It takes the writer
+lock, checks the token and refuses a non-rollover head, any later admitted
+record, or an observation beyond the boundary. If a later cut is needed,
+resume normally and wait for an eligible rollover. A timeout or pressure
+alarm alone never authorizes deletion.
+
+`released_contributors` counts reusable identities, not bytes. The raw
+segment containing the rollover stays pinned. Older whole segments become
+eligible for cleanup. Repeating the release at the same unchanged head
+reports zero. On an interrupted write, reopen with `service-status`
+before retrying. Do not edit files or the replay bookmark. Use the same
+pipeline configuration to restart. Batches containing a selected point at
+or before the released boundary are now refused, including old retries.
+Older binaries cannot open a compacted service head.
+
+[service-run]: examples.md#run-the-strict-service-pipeline
+
 ### Manage an edge push reader
 
 Stop the edge pipeline. Use the `metrics_integrator_snapshot` binary from

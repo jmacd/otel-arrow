@@ -129,7 +129,8 @@ YAML). To enable output rollover on a **fresh** instance, add
 `max_output_epoch_age: 1h` under `strict_service` and append
 `3600000000000` to `provision-service`. Use the same age and original
 `INTEGRATOR_EPOCH_NS` on every restart; leave the age out of both places
-for one cumulative epoch. Rollover does not yet free journal space.
+for one cumulative epoch. To release old input and inactive slots after
+rollover, follow the [offline procedure][release-service].
 
 Send a cumulative monotonic Sum named `calls`, unit `1`,
 with string `service.name` and `service.instance.id` resource attributes.
@@ -171,6 +172,7 @@ choosing a new cutoff from the clock. See the [limits][strict-writer]
 before using this bounded profile for a long-running stream.
 
 [strict-config]: ../../configs/otlp-service-coverage.yaml
+[release-service]: operations.md#reclaim-a-closed-service-epoch
 [strict-writer]: ../../crates/core-nodes/src/processors/metrics_integrator/README.md#limits
 
 ### Serve a sealed fixture by name

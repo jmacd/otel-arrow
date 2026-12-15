@@ -108,7 +108,7 @@ cuts. The current wire profile accepts ordinary values and
 `NO_RECORDED_VALUE`; the RFC's proposed end and uncertainty flags have no
 wire assignments here.
 
-The strict service profile retains the raw prefix: at most 256 contributors,
+The strict service profile permits at most 256 retained contributors,
 4,096 selected observations and 4,096 raw records, with a slot reserved
 for a closing cutoff. Selected malformed batches or excess identities are
 refused before WAL submission. An ACK confirms raw admission, not a
@@ -126,7 +126,9 @@ At the hard prefix limit,
 intake pauses and the last confirmed head remains readable. A full store
 that cannot admit a reserved cutoff requires operator intervention.
 Rollover preserves continuing baselines and changes the start visible to
-readers. It does not release the pinned raw prefix or recycle identities.
+readers. Use [offline reclamation][reclaim] separately to release inactive
+identities and older raw segments at a quiescent rollover. This requires
+explicit confirmation that old correction, replay and retry work is done.
 
 ## Related Docs
 
@@ -141,3 +143,4 @@ readers. It does not release the pinned raw prefix or recycle identities.
 [pull]: ../../../../../docs/metrics-integrator/http-pull.md#selecting-a-named-reader
 [run]: ../../../../../docs/metrics-integrator/examples.md#run-the-registered-writer
 [strict]: ../../../../../docs/metrics-integrator/examples.md#run-the-strict-service-pipeline
+[reclaim]: ../../../../../docs/metrics-integrator/operations.md#reclaim-a-closed-service-epoch

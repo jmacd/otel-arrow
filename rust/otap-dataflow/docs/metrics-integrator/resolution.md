@@ -140,8 +140,9 @@ gap before its baseline intact even if an old packet arrives later.
 
 This operation replays from genesis: it requires the retained prefix and
 accepts up to 4,096 journal records, 4,096 selected observations and 256
-contributors per call. Recovery after releasing the raw prefix is a separate
-worklist item.
+contributors per call. After [prefix release][release], the service
+publisher restores continuing writers and reads from the pinned rollover
+instead. The standalone genesis-only API cannot substitute for that state.
 
 ## Inactivity is a gap, not retirement
 
@@ -199,3 +200,4 @@ when the integrator advances its own output start.
 [unknown]: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
 [resolver]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs.rs
 [service-total]: accumulators.md#embedded-service-counter-totals
+[release]: commits.md#reclaiming-a-rollover-prefix

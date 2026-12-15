@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::{InputOrdinal, ReceiptClock};
-use super::{CounterTimeout, JournalError, Sample, partition};
+use super::{CounterTimeout, JournalError, Sample, partition_from};
 
 #[derive(Default)]
 pub(super) struct Receipts {
@@ -11,10 +11,33 @@ pub(super) struct Receipts {
     max_end: u64,
     last_observation: Option<Sample>,
     armed: Option<(u64, InputOrdinal)>,
+    pub(super) inferred_start: Option<u64>,
     pub(super) history: Vec<CounterTimeout>,
 }
 
 impl Receipts {
+    pub(super) fn active_receipt(&self) -> Option<(u64, InputOrdinal)> {
+        self.armed
+    }
+
+    pub(super) fn from_predecessor(
+        samples: &[Sample],
+        at: u64,
+        ordinal: InputOrdinal,
+        inferred_reset: bool,
+    ) -> Self {
+        let last = samples.last().expect("validated predecessor");
+        Self {
+            processed: samples.len(),
+            mixed_starts: samples[0].start != last.start,
+            max_end: last.end,
+            last_observation: Some(*last),
+            armed: Some((at, ordinal)),
+            inferred_start: inferred_reset.then_some(samples[0].end),
+            history: Vec::new(),
+        }
+    }
+
     pub(super) fn advance(
         &mut self,
         clock: ReceiptClock,
@@ -107,7 +130,7 @@ impl Receipts {
                     .ok_or(JournalError::Invalid(
                         "inactivity epoch replay work limit exceeded",
                     ))?;
-            let groups = partition(samples.to_vec())?;
+            let groups = partition_from(samples.to_vec(), self.inferred_start)?;
             latest = groups
                 .last_key_value()
                 .and_then(|(_, e)| e.samples.last().copied());

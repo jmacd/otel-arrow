@@ -143,12 +143,16 @@ the same deliverables; a chapter may cover several related items.
   result and identifies the next start. The [rollover fixture][timeout-fixture]
   covers queued handoffs, failed publication, restart and a continuing
   writer contributing only its new change.
-- [ ] **Reclaim eligible contributor state after rollover (C5, F3).**
-  Checkpoint the predecessors, future observations and gap evidence
-  still needed at the new start. Advance retention only after the old
-  correction, replay and retry obligations pass. Prove a retired slot
-  can be reused safely when a writer returns. The current writer keeps
-  the genesis pin and charges old identities against its admission limits.
+- [x] **Reclaim a quiescent strict service rollover (C5, F3).** The
+  [offline release][reclaim] requires the owner to confirm completion of
+  old correction, replay and retry obligations. It saves continuing
+  predecessors before advancing the bookmark and freeing inactive slots.
+  The [recovery cases][timeout-fixture] cover slot reuse, a returning
+  writer, interrupted staging and a lagging pin.
+- [ ] **Reclaim with outstanding work (C5, F3).** The first release
+  refuses later accepted input and future observations. Preserve these
+  dependencies and unresolved gaps in a checkpoint or pinned suffix
+  before allowing online reclamation across those cuts.
 - [ ] **Extend by capability.** Add gauge and ordinary histogram recording
   rules and broader [recording-rule front ends][rfc]. Negotiate progressive
   refinement, gauge histograms and both sampling modes separately.
@@ -158,6 +162,7 @@ the same deliverables; a chapter may cover several related items.
 [rfc]: ../rfcs/0000-query-defined-metric-rules.md
 [gaps]: ../rfcs/0000-metrics-integrator.md#gaps-and-start-time
 [timeout-fixture]: metrics-integrator/fixtures.md#contributor-timeout-and-output-epoch
+[reclaim]: metrics-integrator/operations.md#reclaim-a-closed-service-epoch
 [resolver]: metrics-integrator/resolution.md#embedded-cumulative-counter-resolver
 [marker-readers]: metrics-integrator/readers.md#embedded-timeout-markers
 [service-total]: metrics-integrator/accumulators.md#embedded-service-counter-totals

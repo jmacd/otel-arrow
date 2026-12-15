@@ -119,7 +119,7 @@ reopen. `ServiceCounterPublisher::resume` checks the selector, opening
 and retained commit coordinates against the pinned raw journal, rebuilds
 pending cutoff order, then cleans stale staging.
 
-The embedded profile retains its genesis input for future evaluations.
+The embedded profile initially retains its genesis input for future evaluations.
 It checks the 256-contributor and 4,096-observation limits before admitting
 a group, including identities that have timed out. The 4,096-record
 replay limit reserves the last position for a cutoff. Full as-of results
@@ -154,9 +154,34 @@ different opening stops recovery. Unconfigured stores keep their existing
 formats. Rolling stores use a distinct head profile and rollover cutoff
 format; older binaries cannot resume them.
 
-This handoff changes **output accounting**, not the raw bookmark or
-cardinality budget. Reclaiming inactive writers still requires recoverable
-boundary state and completion of the old [retention obligations][retire].
+The handoff changes output accounting. A separate release advances the
+bookmark after completion of the old [retention obligations][retire].
+
+### Reclaiming a rollover prefix
+
+`ServiceCounterPublisher::reclaim_through(token)` is the owner's explicit
+confirmation that the old epoch is final for correction, replay and retry.
+It requires the latest published rollover to be the last accepted input,
+with all selected observations at or before its boundary `B`. It refuses
+to discard an early future reading or an unpublished tail. See the
+[offline procedure](operations.md#reclaim-a-closed-service-epoch).
+
+The writer saves the rollover's physical location, ordinal, boundary,
+receipt clock and commit sequence in the same atomic head as the existing
+public results. For each continuing writer it keeps the identity, last
+valued reading, any needed epoch anchor, inferred reset evidence and actual
+last receipt. The private data is limited to 512 KiB of the 1 MiB head.
+An oversized replacement fails before staging. Public tokens, values and
+coverage stay unchanged; the public IPC schema excludes this private state.
+
+Only after staged readback and directory sync does the writer move the
+Quiver bookmark to the segment containing the marked cutoff. Resume
+checks the exact marker and receipt policy, restores continuing writers,
+then replays the suffix in ordinal order. An interrupted bookmark advance
+leaves extra input pinned; recovery reconciles it before allowing writes.
+The 4,096-record limit now counts from the retained marker, while carried
+observations count against the 4,096-point limit. Absolute input ordinals
+and public commit numbers continue across releases.
 
 [retire]: limits.md#retire-by-event-time-not-by-scrape-activity
 

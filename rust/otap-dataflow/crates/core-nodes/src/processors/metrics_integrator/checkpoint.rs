@@ -118,6 +118,7 @@ impl CounterCheckpoint {
             return Ok(RecoveryStart {
                 segment,
                 before: Some(self.processed_through),
+                ..RecoveryStart::GENESIS
             });
         }
         let first = self
@@ -131,6 +132,7 @@ impl CounterCheckpoint {
         Ok(RecoveryStart {
             segment,
             before: first.before_segment()?,
+            ..RecoveryStart::GENESIS
         })
     }
 
@@ -1063,7 +1065,7 @@ impl FirstCounter {
         })
         .await??;
         if let Some(s) = head.last() {
-            Self::release_prefix(&journal, s).await?;
+            journal.release_prefix(s.keep_from, s.sequence).await?;
         }
         Ok(Self {
             rule,
@@ -1244,30 +1246,12 @@ impl FirstCounter {
             .map_err(std::io::Error::other)
             .and_then(|result| result)
             .map_err(|source| JournalError::PublishedRangeRetention { sequence, source })?;
-        Self::release_prefix(&self.journal, self.head.last().expect("published a cutoff")).await?;
+        let head = self.head.last().expect("published a cutoff");
+        self.journal
+            .release_prefix(head.keep_from, head.sequence)
+            .await?;
         self.phase = Phase::Ready(files);
         self.checkpoint()
-    }
-
-    async fn release_prefix(
-        journal: &InputJournal,
-        head: &CounterCheckpoint,
-    ) -> Result<(), JournalError> {
-        if head.keep_from == 0 {
-            return Ok(());
-        }
-        let engine = Arc::clone(&journal.engine);
-        engine
-            .advance_replay_bookmark(SegmentSeq::new(head.keep_from))
-            .await
-            .map_err(|source| JournalError::PublishedRetention {
-                sequence: head.sequence,
-                source,
-            })?;
-        // A crash after advance may leave released segments on disk. Use
-        // Quiver's normal cleanup gate even when the bookmark already matches.
-        let _ = tokio::task::spawn_blocking(move || engine.cleanup_completed_segments()).await??;
-        Ok(())
     }
 
     async fn next_candidate(

@@ -8,6 +8,7 @@ use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use std::fs;
 
 mod http;
+mod reclaim;
 mod rollover;
 
 const CAP: u64 = 256 << 20;
@@ -280,7 +281,7 @@ async fn recovery_matches_the_service_cut_to_its_journal() {
 }
 
 /// Scenario: A single service fills the contributor limit, times out and rolls its output epoch while the raw genesis prefix remains pinned.
-/// Guarantees: Neither timeout nor rollover releases reserved keys prematurely. Refusal consumes no ordinal and a continuing key contributes only its new change after restart.
+/// Guarantees: Neither timeout nor rollover releases reserved keys prematurely. Explicit reclamation makes 255 slots reusable after restart and preserves the continuing key's predecessor.
 #[tokio::test]
 #[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
 async fn recovered_admission_keeps_inactive_identities_reserved() {
@@ -318,7 +319,7 @@ async fn recovered_admission_keeps_inactive_identities_reserved() {
         result(Some(Integer(257)), true, 0)
     );
     drop(writer);
-    let mut writer = ServiceCounterPublisher::resume(config, INC, CAP, "calls", "1")
+    let mut writer = ServiceCounterPublisher::resume(config.clone(), INC, CAP, "calls", "1")
         .await
         .unwrap();
     assert!(
@@ -345,5 +346,43 @@ async fn recovered_admission_keeps_inactive_identities_reserved() {
     assert_eq!(
         next.window.services["api"],
         result(Some(Integer(1)), true, 0)
+    );
+    let _ = writer
+        .admit(
+            vec![
+                series_batch("api", "a", "0", Some(10), 60, Integer(5), 0),
+                cutoff(60),
+            ],
+            120,
+        )
+        .await
+        .unwrap();
+    let token = writer.publish_next().await.unwrap().unwrap().commit;
+    assert_eq!(writer.reclaim_through(token).await.unwrap(), 255);
+    drop(writer);
+    let mut writer = ServiceCounterPublisher::resume(config, INC, CAP, "calls", "1")
+        .await
+        .unwrap();
+    assert_eq!(writer.reclaim_through(token).await.unwrap(), 0);
+    let _ = writer
+        .admit(
+            vec![
+                series_batch("api", "a", "new", Some(60), 70, Integer(8), 0),
+                series_batch("api", "a", "0", Some(10), 70, Integer(7), 0),
+                cutoff(70),
+            ],
+            121,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        writer
+            .publish_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .window
+            .services["api"],
+        result(Some(Integer(10)), false, 0)
     );
 }

@@ -78,13 +78,14 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<ServiceCounterWindow, JournalError> {
-        self.service_window_at(opening, closing, name, unit)
+        self.service_window_at(None, opening, closing, name, unit)
             .await
             .map(|(window, _)| window)
     }
 
     pub(super) async fn service_window_at(
         &mut self,
+        base: Option<std::sync::Arc<super::carry::Carry>>,
         opening: InputOrdinal,
         closing: InputOrdinal,
         name: &str,
@@ -96,7 +97,7 @@ impl InputJournal {
             ));
         }
         let (ledger, times) = self
-            .scan_counters(Some(opening), closing, name, unit)
+            .scan_from(base, Some(opening), closing, name, unit)
             .await?;
         let (Some(start), Some(end)) = (times.opening, times.closing) else {
             return Err(JournalError::Invalid(

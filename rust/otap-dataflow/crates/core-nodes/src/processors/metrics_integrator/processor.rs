@@ -174,8 +174,8 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                     Ok(true) => self.pressured = false,
                     Ok(false) => (),
                     Err(JournalError::Storage(e)) if e.is_at_capacity() => {
-                        // This profile pins genesis. No automatic GC can unblock even a
-                        // reserved cutoff now; keep the confirmed head available to GET.
+                        // Releasing this profile's pinned suffix needs owner approval.
+                        // Keep the confirmed head available to GET while paused.
                         self.pressured = true;
                         otel_arrow_dfe_telemetry::otel_warn!("metrics_integrator.service_storage_limit", error = %e);
                         return Ok(());

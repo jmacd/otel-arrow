@@ -30,6 +30,8 @@ seed|seed-udp NEW_DIRECTORY INCARNATION
 serve DIRECTORY INCARNATION ROUTE.yaml [EPOCH_NS]
 provision|provision-region STATE_ROOT INCARNATION INSTANCE EPOCH_NS
 provision-service STATE_ROOT INCARNATION INSTANCE EPOCH_NS NAME UNIT INACTIVITY_NS [MAX_OUTPUT_EPOCH_AGE_NS]
+service-status STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES NAME UNIT INACTIVITY_NS MAX_OUTPUT_EPOCH_AGE_NS
+service-reclaim STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES NAME UNIT INACTIVITY_NS MAX_OUTPUT_EPOCH_AGE_NS THROUGH_COMMIT
 serve-instance STATE_ROOT INCARNATION INSTANCE EPOCH_NS ROUTE.yaml
 push-status STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES
 push-register STATE_ROOT INCARNATION INSTANCE EPOCH_NS RAW_CAPACITY_BYTES OUTPUT GUARD genesis|CUT
@@ -295,6 +297,66 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 io::stdout().lock(),
                 "Provisioned strict service counter {instance} at genesis (epoch_ns={epoch})"
             )?;
+        }
+        (
+            "service-status" | "service-reclaim",
+            [
+                instance,
+                epoch,
+                capacity,
+                name,
+                unit,
+                timeout,
+                age,
+                tail @ ..,
+            ],
+        ) => {
+            let through = match (mode.as_str(), tail) {
+                ("service-status", []) => None,
+                ("service-reclaim", [sequence]) => Some(CounterCommit {
+                    incarnation,
+                    sequence: sequence.parse()?,
+                }),
+                _ => return Err(USAGE.into()),
+            };
+            let spec = StrictServiceConfig {
+                name: name.clone(),
+                unit: unit.clone(),
+                inactivity_timeout: Duration::from_nanos(timeout.parse()?),
+                max_output_epoch_age: Some(Duration::from_nanos(age.parse()?)),
+            };
+            let root = StateDirectory::open_existing(Path::new(directory))?;
+            let mut writer = spec
+                .resume_in(
+                    &root,
+                    instance,
+                    incarnation,
+                    capacity.parse()?,
+                    epoch.parse()?,
+                )
+                .await?;
+            if let Some(token) = through {
+                let released = writer.reclaim_through(token).await?;
+                writeln!(
+                    io::stdout().lock(),
+                    "reclaimed_through={} released_contributors={released}",
+                    token.sequence
+                )?;
+            } else if let Some(head) = writer.snapshot(None)? {
+                writeln!(
+                    io::stdout().lock(),
+                    "instance={instance} incarnation={incarnation} commit={} boundary_ns={} rollover={} reclaimed_through={}",
+                    head.commit.sequence,
+                    head.window.end_unix_nano,
+                    head.opens_next_epoch,
+                    writer.reclaimed_through()?.map_or(0, |c| c.sequence.get())
+                )?;
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "instance={instance} incarnation={incarnation} genesis"
+                )?;
+            }
         }
         ("serve-instance", [instance, epoch, route_file]) => {
             let root = StateDirectory::provision(Path::new(directory))?;

@@ -117,12 +117,16 @@ fn successor(accepted: Option<InputOrdinal>) -> Result<InputOrdinal, JournalErro
 pub(super) struct RecoveryStart {
     pub segment: SegmentSeq,
     pub before: Option<InputOrdinal>,
+    pub first_index: u32,
+    pub clock: Option<ReceiptClock>,
 }
 
 impl RecoveryStart {
     pub const GENESIS: Self = Self {
         segment: SegmentSeq::new(0),
         before: None,
+        first_index: 0,
+        clock: None,
     };
 }
 
@@ -279,18 +283,26 @@ impl InputJournal {
         let mut frontier = Frontier {
             accepted: start.before,
             last_cutoff: None,
-            clock: None,
+            clock: start.clock,
         };
         // After WAL recovery the exclusive end is absolute, even when old
         // files have already been unlinked or some await reclamation.
         let end = engine.replay_finalized_end().expect("bookmarked store");
         for raw in start.segment.raw()..end.raw() {
             let store = Arc::clone(engine.segment_store());
+            let first_index = if raw == start.segment.raw() {
+                start.first_index
+            } else {
+                0
+            };
             (frontier, state) = tokio::task::spawn_blocking(move || {
+                if first_index != 0 && first_index >= store.bundle_count(SegmentSeq::new(raw))? {
+                    return Err(JournalError::Invalid("raw replay anchor outside segment"));
+                }
                 let _ = visit_segment(
                     &store,
                     SegmentSeq::new(raw),
-                    0,
+                    first_index,
                     &mut frontier.accepted,
                     |_, ordinal, input, stamp| {
                         let clock = stamp.map(|s| s.receipt);
@@ -324,6 +336,25 @@ impl InputJournal {
 
     pub(super) fn receipt_clock(&self) -> Result<Option<ReceiptClock>, JournalError> {
         Ok(self.frontier()?.clock)
+    }
+
+    /// Only a synced owner head can authorize releasing a raw prefix. A lagging
+    /// bookmark after a crash reconciles by repeating the same advance and cleanup.
+    pub(super) async fn release_prefix(
+        &self,
+        keep_from: u64,
+        sequence: u64,
+    ) -> Result<(), JournalError> {
+        if keep_from == 0 {
+            return Ok(());
+        }
+        let engine = Arc::clone(&self.engine);
+        engine
+            .advance_replay_bookmark(SegmentSeq::new(keep_from))
+            .await
+            .map_err(|source| JournalError::PublishedRetention { sequence, source })?;
+        let _ = tokio::task::spawn_blocking(move || engine.cleanup_completed_segments()).await??;
+        Ok(())
     }
 
     pub(super) fn has_cutoff_after(&self, cut: Option<InputOrdinal>) -> Result<bool, JournalError> {

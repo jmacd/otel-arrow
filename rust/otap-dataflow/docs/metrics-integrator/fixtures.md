@@ -325,16 +325,19 @@ With B's predecessor still retained, a return spanning the new opening
 is reported as an unallocated interval under the strict policy. Neither a
 pull nor marker expiry triggers rollover.
 
-The remaining reclamation case requires the old correction, replay and
-retry horizons to pass before releasing B's evidence. If B then returns
-at `24` with its old start and no recoverable predecessor, `24` establishes
-a baseline; the intervening change is unknown. Until then, the current
-writer refuses to give B's reserved slot to an unrelated contributor.
+The [release fixture][reclaim] confirms that the old correction, replay
+and retry horizons have passed before releasing B's evidence. A pinned
+reader still sees the uncertain `123`. When B returns at `24` with its
+old start, the strict writer cannot allocate the crossing interval. It
+retains `24` as the predecessor; `27` adds only `3`. A separate capacity
+case keeps all 256 identities charged across rollover until release, then
+reuses one of the 255 freed slots after restart.
 
 [marker-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/timeout_view.rs
 [service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
 [service-head]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head.rs
 [rollover]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head/rollover.rs
+[reclaim]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head/reclaim.rs
 
 ## Window split
 
