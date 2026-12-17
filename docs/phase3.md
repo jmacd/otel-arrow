@@ -8,54 +8,53 @@ In Phase 1 of the project, we developed the OTAP protocol and built
 the OTel-Arrow Exporter and Receiver components in the OpenTelemetry
 Collector `-contrib` repo.
 
-In phase 2 of the project, we developed the OTel-Arrow Dataflow Engine
+In Phase 2 of the project, we developed the OTel-Arrow Dataflow Engine (DFE)
 with a new column-oriented architecture for data transport in
 OpenTelemetry. We committed not to refer to this project as a "Rust
-Collector".
+Collector."
 
 ## Goals
 
-In phase 3 of the project, considering protocols:
+In Phase 3 of the project, our goals for the protocols are to:
 
-- Stabilize the OTAP protocol specification matching specific OTLP versions
+- Stabilize the OTAP specification for specific OTLP versions
 - Establish field-for-field compatibility with OTLP
 - Formalize a process for OTAP to track future OTLP releases
-- Establish conventions for mixed-use of OTLP and OTAP in receivers and exporters
-- Establish conventions for sending OTAP over non-gRPC HTTP connections.
-- Establish conventions for sending OTAP as Parquet files.
+- Establish conventions for using OTLP and OTAP together in receivers and exporters
+- Establish conventions for sending OTAP over non-gRPC HTTP connections
+- Establish conventions for sending OTAP as Parquet files
 
-Considering the OTel-Arrow Dataflow Engine:
+For the OTel-Arrow Dataflow Engine, our goals are to:
 
-- Core components reach minimum completeness (T.B.D.)
-- Stability requirements defined for configuration structs and limited APIs
-- OTel-Arrow DFE can run Golang processors compiled in WebAssembly
+- Reach a minimum level of completeness for core components (T.B.D.)
+- Define stability requirements for configuration structs and select APIs
+- Enable OTel-Arrow DFE to run Go processors compiled to WebAssembly
 - Release v1.0 of OTel-Arrow DFE with a major versioning policy (T.B.D.)
 
-Proposing a new Side-by-side Collector build from Go and/or Rust:
+We propose a new side-by-side Collector build using Go, Rust, or both:
 
-- Core components in both repos have good feature correspondence
+- Align the features of core components across both repos
 - Preserve the OpenTelemetry Collector's "high-level" configuration model
 - Preserve the DFE's "low-level" configuration model
 - Update the Collector `ocb` tool to build combined images
-- The `ocb` tool can package WebAssembly components
-- Collector conditionally translates its configuration model into DFE's
-  able to use Go and Rust engines with Collector's configuration model
-- AI-assisted configuration-translation CLI tools for cases where automatic
-  translation is not possible.
-  
+- Enable `ocb` to package WebAssembly components
+- Enable the Collector to translate its configuration to DFE's format
+  when possible so users can run either engine with the same configuration
+- Provide AI-assisted CLI tools for cases where automatic configuration
+  translation is not possible
+
 At last, we will be able to refer to OTel-Arrow DFE as OpenTelemetry's
 Rust Collector.
 
 ## Outline
 
-Here are the things we will do, following the paragraphs above:
-commitments for the Protocol, the OTel-Arrow DFE, and the new
+Here are our commitments for the protocol, the OTel-Arrow DFE, and the new
 Collector partnership.
 
 ### OTel-Arrow acceptance (step 1)
 
-We propose the OpenTelemetry community should formally accept
-"OpenTelemetry-Arrow Protocol" a.k.a. OTAP as an officially supported
+We propose that the OpenTelemetry community formally accept the
+OpenTelemetry Arrow Protocol (OTAP) as an officially supported
 equivalent representation of its data model.
 
 The [OTAP specification][OTAP_SPEC] will relocate alongside the OTLP
@@ -66,9 +65,9 @@ OpenTelemetry SDK requirements.
 
 #### OTAP protocol stabilization
 
-To stabilize OTAP, we will develop a repository of golden test data,
-used to express human-readable files of matching OTLP and OTAP. This
-data set will be used to establish compliance of for the two
+To stabilize OTAP, we will develop a repository of golden test data
+with matching OTLP and OTAP representations in human-readable files.
+We will use this data set to establish compliance for the two
 `otel-arrow` reference implementations.
 
 We will use a YAML representation for the golden data. Golden data may
@@ -78,158 +77,151 @@ specific encodings.
 
 #### Versioning the OTAP specification
 
-The current OpenTelemetry Protocol version is 1.12. Not not every
-change in the specification adds new fields in the protocol, but many
-do, and OTAP development began during 2023 using OpenTelemetry
+The current OpenTelemetry Protocol version is 1.12. Not every
+change in the specification adds new fields to the protocol, but many
+do. OTAP development began in 2023 using OpenTelemetry
 Protocol version 1.0 as its baseline.
 
-To reach stability, the OTAP reference implementations must completely
-support v1.12 OTLP feature set for Logs, Traces, and Metrics. We will
-use OTLP version numbers for OTAP versions, so the initial OTAP v1
-will be 1.12. 
+To reach stability, the OTAP reference implementations must support
+the full OTLP v1.12 feature set for logs, traces, and metrics. We will
+use OTLP version numbers for OTAP versions, so the first stable OTAP
+release will be v1.12.
 
 OTAP implementations are required to correctly handle earlier versions
-of OTLP; therefore OTAP v1.0 refers to the projection of OTLP v1.0
-fields into OTAP v1.12. For the future, new 1.x versions of OTLP and
-OTAP will continue using matching minor version number, note however
-the two can use patch version numbers independently.
+of OTLP. Therefore, OTAP v1.0 refers to the projection of OTLP v1.0
+fields into OTAP v1.12. Future 1.x versions of OTLP and OTAP will
+continue to use matching minor version numbers, but the two can use
+patch version numbers independently.
 
 #### Establish a maintenance promise
 
-OpenTelemetry promises to maintian its protocol-translation reference
+OpenTelemetry promises to maintain its protocol-translation reference
 implementations, as these are the basis of its Rust and Go pipelines.
-The purpose of this is that OpenTelemetry users can confidently use
-either OTLP or OTAP knowing that consumers can reliably receive that
-data and translate it into a form they prefer to recognize.
+This lets OpenTelemetry users confidently use either OTLP or OTAP,
+knowing that consumers can reliably receive the data and translate it
+into their preferred format.
 
 The two `otel-arrow` reference implementations of OTAP are required to
 perform ongoing round-trip equivalence testing for all combinations of
-OTAP and OTLP, exporter and receiver, Go and Rust.  The compatibility
+OTAP and OTLP, exporter and receiver, Go and Rust. The compatibility
 and maintenance promise lifetimes are T.B.D.
 
 OpenTelemetry maintainers for the OTAP reference implementations take
-responsibility to help maintain and improve Apache Arrow libraries in
+responsibility for helping maintain and improve Apache Arrow libraries in
 their respective ecosystems.
 
 #### Mixing OTLP and OTAP
 
-The OTAP protocol was designed as a complement to OTLP in pipeline
-receivers and exporters, seamlessly:
+OTAP was designed to complement OTLP in pipeline receivers and
+exporters. It uses:
 
-- Use of gRPC service definitions
-- Use of OTLP's standard gRPC network port
-- Use of `BatchArrowRecords` protobuf message correspondiing with
-  Logs, Traces, and Metrics service export request (a bundle of Arrow
-  IPC stream fragments).
+- gRPC service definitions
+- OTLP's standard gRPC network port
+- The `BatchArrowRecords` protobuf message, a bundle of Arrow IPC
+  stream fragments corresponding to an OTLP export request for logs,
+  traces, or metrics
 
-We propose OpenTelemetry adopt a new name for its common HTTP and gRPC
-exporter and receiver, these which support combined OTLP and
-OTAP. These components are not required to implement automatic upgrade
-or downgrade, forms of protocol negotiation, merely that we recommend
-receiving OTAP on the same port as OTLP using the same
-configuration. We propose to name this the `otel` receiver, as in
-`otel_receiver` and `otel_exporter` which support a choice of OTLP and
-OTAP, HTTP and gRPC with standard configuration idioms. We will
-maintain aliases for the legacy names `otlp` and `otel_arrow` used before
-this combination.
+We propose that OpenTelemetry adopt the name `otel` for its common
+HTTP and gRPC receiver and exporter. The `otel_receiver` and
+`otel_exporter` will support a choice of OTLP or OTAP over HTTP or
+gRPC using standard configuration idioms. We recommend receiving
+OTAP on the same port as OTLP using the same configuration. These
+components need not implement protocol negotiation, such as automatic
+upgrades or downgrades. We will maintain the legacy names `otlp` and
+`otel_arrow` as aliases.
 
 #### OTAP/HTTP
 
 OTAP was never specified for use over HTTP. This is a result of
 designing for streaming transport.
 
-We will add an OTAP specification for trasport over HTTP. Each signal
-will receive an Arrow-specific path (e.g. `/v1/otap/logs/`). Each
-request uses the `BatchArrowRecords` format and the corresponding
+We will add an OTAP specification for transport over HTTP. Each signal
+will have an Arrow-specific path (e.g., `/v1/otap/logs/`). Each
+request will use the `BatchArrowRecords` format for the corresponding
 signal.
 
-Optionally, we may introduce unary gRPC service definitions
-corresponding with the unary OTLP export requests for parity, for
-example gRPC methods named SingleTraces, SingleMetrics, SingleLogs for
-sending OTAP without streaming, corresponding with the OTAP/HTTP
-methods.
+For parity with unary OTLP export requests, we may introduce unary
+gRPC service definitions for sending OTAP without streaming. For
+example, gRPC methods named `SingleTraces`, `SingleMetrics`, and
+`SingleLogs` would correspond to the OTAP/HTTP methods.
 
 #### OTAP/Parquet
 
 We will specify two standard methods of transporting OpenTelemetry
-data using Parquet files. There are two modes, and OTel-Arrow DFE's
-Parquet exporter will support both:
+data using Parquet files. OTel-Arrow DFE's Parquet exporter will
+support both modes:
 
 1. Multi-file OTAP: In this mode, the underlying OTAP record batches
-   are widened into Parquet columns with a 32- or 64-bit row-space,
-   hence Parquet files mirroring the OTAP representation, belonging to
-   specific signals. This export path will provide limited
-   configuration, because it is a straight projection.
+   are widened into Parquet columns with a 32- or 64-bit row space.
+   The resulting Parquet files mirror the OTAP representation for
+   each signal. This export path will provide limited configuration
+   because it is a straight projection.
 2. Wide-event OTAP: In this mode, the aggregate schema is fully
    resolved as a single-table view of an input signal. In this
    representation, hierarchical elements of the protocol are projected
    into a flat column namespace. This will establish a column-naming
    convention for mapping OpenTelemetry data into a flat namespace
-   while preserving the enough information to be reversible.
-   
+   while preserving enough information to reverse the mapping.
+
 Neither exporter path is required to provide a corresponding receiver,
 except as needed for testing.
 
-The OTAP/Parquet protocol will be vesioned separately from OTAP and
+The OTAP/Parquet protocol will be versioned separately from OTAP and
 OTLP; this effort aims to specify OTAP/Parquet version 1.0.
 
 ### OTel-Arrow DFE milestones (step 2)
 
-Our goal is declare a v1.0 of DFE during 2027.
+Our goal is to release DFE v1.0 in 2027.
 
 Here are some of the things we believe are required.
 
 #### Core component completeness
 
-There is a reasonable and sufficient set of primitive DFE nodes in the
-core that supports wide utility and good coverage of core and
-OpenTelemetry Collector components, including:
+We need a set of primitive DFE nodes in the core that supports a wide
+range of uses and covers the following OpenTelemetry Collector components:
 
 - OTLP/OTAP exporter and receiver
 - Prometheus receiver
 - File log receiver
 - Host metrics receiver
-- Transform processor including OTTL
+- Transform processor with OTTL support
 - Resource enrichment processor
-- Queue and Batch processor with persistent storage option
-- OpAmp controller supported
+- Queue and batch processor with a persistent storage option
+- OpAMP controller
 - Common authorization provider implementations
 
 These implementations will be required to know their counterparts in
 the OpenTelemetry Collector. Each will support conditional translation
-of the Collector's configuration into its own, thereby supporting the
-automatic translation from high-level configuration into low-level
-configuration.
+of the Collector's configuration into its own, enabling automatic
+translation from high-level to low-level configuration.
 
-#### Golang Collector components in WebAssembly
+#### Go Collector components in WebAssembly
 
-The Golang toolchain has good WebAssembly support. The `ocb` tooling
-described below supports an option to compile OpenTelemetry Collector
+The Go toolchain has good WebAssembly support. The `ocb` tooling
+described below will offer an option to compile OpenTelemetry Collector
 processor components and include them in an image bundled with DFE.
 
-To build a standard or custom processor built against the
-[go.opentelemetry.io/collector/processor][GOPROCESSOR] API, consider
-the following options.
+For a standard or custom processor built against the
+[go.opentelemetry.io/collector/processor][GOPROCESSOR] API, we are
+considering two approaches:
 
-There are several means of implementation available. This is evaluated
-as:
-
-- **Synchronous shim:** Where efficiency or performance are not a
-   major concern, the DFE payload will be unmarshaled as the
-   Collector's signal-specific PData type: a Goroutine will dispatch a
-   chain of Golang processor's by calling the first component's
-   Consume method. The last processor's `next` consumer will receive
-   requests, marshal them as OTLP bytes and return them to DFE.
-   This will be compiled to use a corresponding WebAssembly guest API.
+- **Synchronous shim:** Where performance is not a major concern,
+  the DFE payload will be unmarshaled into the Collector's
+  signal-specific `pdata` type. A goroutine will dispatch a chain of
+  Go processors by calling the first component's signal-specific
+  consume method.
+  The last processor's `next` consumer will receive requests, marshal
+  them as OTLP bytes, and return them to DFE. The shim will be
+  compiled to use a corresponding WebAssembly guest API.
 - **High-level engine:** DFE supports a high-level interface with
-   common methods that operate over DFE's PData type implemented by
-   the host. See the [guest SDK interface definition][WASMGUEST].
-   
-Go modules can opt-in to the second approach. We envision `ocb`
-support for checking a collector configuration. For example, if the
+  common methods that operate on DFE's `PData` type implemented by
+  the host. See the [guest SDK interface definition][WASMGUEST].
+
+Go modules can opt in to the second approach. We envision `ocb`
+support for checking a Collector configuration. For example, if the
 Rust Transform processor's OTTL implementation correctly parses and
 validates an OTTL configuration, it will be selected for performance
-reasons; otherwise, the Golang OTTL processor will be built using the
+reasons; otherwise, the Go OTTL processor will be built using the
 synchronous shim method and provided instead.
 
 [GOPROCESSOR]: https://pkg.go.dev/go.opentelemetry.io/collector/processor
@@ -237,63 +229,62 @@ synchronous shim method and provided instead.
 
 #### Stability and versioning policy for DFE
 
-We commit to a weekly or bi-weekly cadence for releasing DFE base
+We commit to a weekly or biweekly cadence for releasing DFE base
 images. These images will be used in the OpenTelemetry Collector
 release process when DFE is selected or auto-configured.
 
 We expect to make liberal use of major version numbers to advance the
-state of the code following practices we see in the Rust community
+state of the code, following practices we see in the Rust community
 (e.g., Arrow-Rust).
 
 OpenTelemetry has adopted "stable by default" policies everywhere. DFE
-needs a solution for enabling opt-in features before they stabilize,
-where users can easily recognize the risk of breaking changes.
+needs a way for users to opt in to features before they stabilize
+and easily recognize the risk of breaking changes.
 
 This commitment extends only to the binary artifact and its
 configuration model.
 
-We make limited API stability promises, those high-value interfaces
-that are typically exposed to a third-party. For example, the
-`otel_arrow_dfe_pdata_views` crate supports interpreting OTLP bytes
-through iterator interface; this needs to stabilize so can be passed
-into other stable interfaces.
+We limit our API stability promises to high-value interfaces that are
+typically exposed to third parties. For example, the
+`otel-arrow-dfe-pdata-views` crate supports interpreting OTLP bytes
+through an iterator interface. This interface needs to stabilize so
+that its iterators can be passed to other stable interfaces.
 
 ### Side-by-side Collector (step 3)
 
 Our goal is to be able to refer to OTel-Arrow DFE as OpenTelemetry's
 Rust Collector by making it a part of the Collector's build and
-release process. By supporting both Collector and OTel-Arrow DFE
-combined, OpenTelemetry Collector users will have their choice of the
-best available implementation meeting their requirements.
+release process. With support for both engines, OpenTelemetry Collector
+users will be able to choose the implementation that best meets their
+requirements.
 
 At the core of this proposal, we believe:
 
-- Maintainers and approvers for Collector and OTel-Arrow DFE will work
-  together on release
-- The `ocb` tool migrates into [`opentelemetry-collector-releases`][OTCRELEASES]
+- Maintainers and approvers for the Collector and OTel-Arrow DFE will work
+  together on releases
+- The `ocb` tool will move to [`opentelemetry-collector-releases`][OTCRELEASES]
 - The [`ocb` tool for building Collector images][OCB] will be extended
-  to building DFE images.
+  to build DFE images
 
 [OCB]: https://github.com/open-telemetry/opentelemetry-collector/blob/main/cmd/builder/README.md
 [OTCRELEASES]: https://github.com/open-telemetry/opentelemetry-collector-releases/blob/main/README.md
 
-#### Preserving Collector's high-level configuration
+#### Preserving the Collector's high-level configuration
 
-The machinery described here makes it possible to use the DFE engine
+The machinery described here makes it possible to use DFE
 when it is capable of translating high-level core component
 configuration into its own configuration.
 
 The `ocb` tool will be extended with new flags:
 
-- `--validate_config=${EXAMPLE}`: in the same syntax as
-  Collector, `ocb` will build the collector and then require it to
-  parse and validate this configuration. Users may provide a dummy
-  configuration.
+- `--validate_config=${EXAMPLE}`: `ocb` will build the Collector and
+  then require it to parse and validate the supplied configuration
+  using the Collector's syntax. Users may provide a dummy configuration.
 - `--exclusive_config=${EXAMPLE}`: When `ocb` knows the configuration
   is exclusive, it produces errors for unused components after
   validation.
 
-WebAssembly features will enable optional DFE features for the WASM
+Selecting WebAssembly features will enable DFE's optional WebAssembly
 runtime. The engine can be selected from within the build manifest,
 giving the user a way to require one implementation or the other.
 
@@ -302,18 +293,17 @@ dist:
   engine: auto # go|rust|mixed
 ```
 
-The `ocb` tool will create an binary and/or container image using the
+The `ocb` tool will create a binary and/or container image using the
 OTel-Arrow DFE `df_engine` executable built with selected features.
 The `dist.engine` setting can be `go` or `rust` to restrict the choice
 of engine. The `mixed` option builds both binaries in one container
-image. The `auto` option builds the correct option based the listed
-components. 
+image. The `auto` option selects what to build based on the listed
+components.
 
 #### Preserving DFE's low-level configuration
 
-When DFE is built through `ocb`, there is an option to control which
-input configuration models are supported, configured in the build
-manifest.
+When DFE is built through `ocb`, the build manifest can specify which
+input configuration models are supported.
 
 ```yaml
 config_styles:
@@ -321,46 +311,46 @@ config_styles:
  - dfe        # low-level input
 ```
 
-Each engine is expected to provide their native configuration style.
-When building the DFE engine, the `collector` style is optional; this
-allows the user to opt-out of high-level configuration support.
+Each engine is expected to support its native configuration style.
+When building DFE, the `collector` style is optional; this allows the
+user to opt out of high-level configuration support.
 
 #### Packaging WebAssembly components
 
-The Collector has already extended beyond releasing
-pure Go applications, we see it extending into bundling of
-version-specific OpenTelemetry eBPF Instrumentation (OBI). 
+The Collector has already gone beyond releasing pure Go applications.
+We envision Collector releases that bundle specific versions of
+OpenTelemetry eBPF Instrumentation (OBI).
 
 We will extend `ocb` for WebAssembly components. T.B.D.
 
 #### Automatic engine selection
 
-When a DFE-based or a mixed Collector is built with support for the
-high-level configuration, the necessary Go-based support is built into
-the container image; this that parses the configuration, builds the
-service graph and constructs the two-process pipeline.
+When a DFE-based or mixed Collector is built with support for
+high-level configuration, the container image includes the Go code
+that parses the configuration, builds the service graph, and
+constructs the two-process pipeline.
 
-In the `auto` mode, when matching Go and Rust components are provided
-in the build for conditional use, the runtime is selected at runtime
-by parsing and validating the configuration through a starter process.
+In `auto` mode, when the build includes matching Go and Rust components
+for conditional use, a starter process parses and validates the
+configuration at runtime to select the engine.
 
-In the `mixed` mode`, the starter process is required to connect
-pipelines across process boundaries. This is done using a OTLP/gRPC
-channel over a channel that is private to the pair of processes.
+In `mixed` mode, the starter process must connect pipelines across
+process boundaries using an OTLP/gRPC channel private to the two
+processes.
 
 #### AI-assisted configuration translation
 
 When Collector users want to migrate from the Go Collector to the Rust
 Collector but the Rust component cannot validate the Go configuration,
-a user's AI agent will be able to assist. The Collector and DFE
-command-line interfaces will be extended with support for agents to explore
-the features and configuration model supported by both engines and translate
-between the low- and high-level configuration models.
+their AI agents will be able to assist. We will extend the Collector
+and DFE command-line interfaces so agents can explore each engine's
+features and configuration model and translate between high-level
+and low-level configurations.
 
 ## Summary
 
-OpenTelemetry users will be able to combine the best features both
-pipeline engines. The Golang implementation will be chosen where
+OpenTelemetry users will be able to combine the best features of both
+pipeline engines. The Go implementation will be chosen where
 programming ease is prized, typically in low-volume scenarios. The
 Rust implementation will be chosen when it is able to provide all the
 required features and components. WebAssembly implementations and
@@ -368,12 +358,12 @@ mixed Go/Rust implementations will come together.
 
 ## Next steps
 
-Discuss this with OpenTelemetry Collector community.
+Discuss this with the OpenTelemetry Collector community.
 
-Discuss this with OpenTelemetry-Arrow community.
+Discuss this with the OTel-Arrow community.
 
-Discuss this with OpenTelemetry TC and GC and SDK maintainers.
+Discuss this with the OpenTelemetry TC, GC, and SDK maintainers.
 
-If we all agree, open a open-telemetry/community issue and a PR with
-this text as the OTel-Arrow Phase3 project definition. I, Laurent,
-Trask, and Reiley will co-sign. Then, make announcements!
+If we all agree, open an issue in `open-telemetry/community` and a PR
+with this text as the OTel-Arrow Phase 3 project definition. Laurent,
+Trask, Reiley, and I will co-sign. Then, make announcements!
