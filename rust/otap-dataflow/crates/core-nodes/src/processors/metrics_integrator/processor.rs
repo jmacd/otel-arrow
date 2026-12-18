@@ -135,15 +135,16 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
     }
 
     fn check_service_limit(&mut self) -> Result<(), JournalError> {
-        if let Writer::Service(p) = &self.counter
-            && !self.cutoff_reserved
-            && p.remaining_records()? <= 1
-        {
-            self.cutoff_reserved = true;
-            otel_arrow_dfe_telemetry::otel_warn!(
-                "metrics_integrator.service_prefix_limit",
-                message = "service input paused; retained prefix has at most one cutoff slot left"
-            );
+        if let Writer::Service(p) = &self.counter {
+            let reserved = p.remaining_records()? <= 1;
+            if reserved && !self.cutoff_reserved {
+                otel_arrow_dfe_telemetry::otel_warn!(
+                    "metrics_integrator.service_prefix_limit",
+                    message =
+                        "service input paused; retained prefix has at most one cutoff slot left"
+                );
+            }
+            self.cutoff_reserved = reserved;
         }
         Ok(())
     }
@@ -174,8 +175,8 @@ impl<C: Fn() -> SystemTime> CounterProcessor<C> {
                     Ok(true) => self.pressured = false,
                     Ok(false) => (),
                     Err(JournalError::Storage(e)) if e.is_at_capacity() => {
-                        // Releasing this profile's pinned suffix needs owner approval.
-                        // Keep the confirmed head available to GET while paused.
+                        // A failed cutoff cannot authorize release. Keep the last
+                        // confirmed result available to GET while paused.
                         self.pressured = true;
                         otel_arrow_dfe_telemetry::otel_warn!("metrics_integrator.service_storage_limit", error = %e);
                         return Ok(());
@@ -343,6 +344,7 @@ impl<C: Fn() -> SystemTime> Processor<OtapPdata> for CounterProcessor<C> {
     fn accept_pdata(&self) -> bool {
         !self.pressured
             && !self.cutoff_reserved
+            && !matches!(&self.counter, Writer::Service(p) if p.finalizing())
             && !matches!(&self.counter, Writer::Fixed(p) if p.push_at_limit())
     }
 

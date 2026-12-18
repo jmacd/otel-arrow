@@ -455,6 +455,12 @@ Recovery reuses the recorded boundary. For the strict service profile,
 rule's seals; omission retains one output epoch. Durability is required
 regardless of what triggers rollover.
 
+The strict service timer uses the past acceptance window (`lateness`)
+once: it can close `B` at `B + lateness`. The recorded rollover ends
+acceptance through `B`. It checkpoints already received observations
+after `B` and their dependencies with the old aggregate. Pull readers
+retain the published result independently of the raw input.
+
 After publication, release a disappeared contributor's evidence only when
 late correction, replay and retry no longer need it. Carry continuing
 writers' baselines into the new epoch so their old totals are not counted

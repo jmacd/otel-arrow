@@ -5,7 +5,7 @@ use super::super::counter_pane::{MAX_LABEL, MAX_SERVICES, MAX_SOURCE_CELLS, metr
 use super::super::{InputOrdinal, ReceiptClock};
 use super::{
     CounterContributor, CounterEvidence, CounterTimeout, JournalError, Sample,
-    carry::{Carry, Continuing, Reading},
+    carry::{Carry, Continuing, Deferred, Point, Reading},
     inactivity::Receipts,
 };
 use otel_arrow_dfe_pdata::{otap::Metrics, views::otap::OtapMetricsView};
@@ -160,51 +160,27 @@ impl Ledger {
                 },
             );
         }
+        for writer in &base.deferred {
+            let samples: Vec<_> = writer.samples.iter().map(Point::sample).collect();
+            let receipts = Receipts::restore(&samples, writer)?;
+            self.points += samples.len();
+            let _ = self.series.insert(
+                writer.key.clone(),
+                Series {
+                    samples,
+                    receipts: Some(Box::new(receipts)),
+                },
+            );
+        }
         Ok(())
     }
 
-    pub(super) fn continuing(self, boundary: u64) -> Result<Vec<Continuing>, JournalError> {
-        let mut writers = Vec::new();
+    pub(super) fn continuing(self, base: &mut Carry) -> Result<(), JournalError> {
         for (key, series) in self.series {
-            if series.samples.iter().any(|s| s.end > boundary) {
-                return Err(JournalError::Invalid(
-                    "future observations still depend on the service prefix",
-                ));
-            }
-            let receipts = series
-                .receipts
-                .ok_or(JournalError::Invalid("missing service receipt state"))?;
-            let Some((receipt, ordinal)) = receipts.active_receipt() else {
-                continue;
-            };
-            let mut epochs = super::partition_from(series.samples, receipts.inferred_start)?;
-            let (epoch, group) = epochs
-                .pop_last()
-                .ok_or(JournalError::Invalid("missing active service epoch"))?;
-            let last = *group
-                .samples
-                .last()
-                .ok_or(JournalError::Invalid("empty active service epoch"))?;
-            let anchor = if last.start.is_none() && last.end > epoch {
-                let s = group
-                    .samples
-                    .iter()
-                    .find(|s| s.value.is_some() && (s.end == epoch || s.start == Some(epoch)))
-                    .ok_or(JournalError::Invalid("missing service epoch anchor"))?;
-                Some(Reading::of(*s)?)
-            } else {
-                None
-            };
-            writers.push(Continuing {
-                key,
-                receipt,
-                ordinal: ordinal.0,
-                anchor,
-                last: Reading::of(last)?,
-                inferred_reset: group.inferred_reset && last.start.is_none(),
-            });
+            let armed = series.receipts.as_ref().and_then(|r| r.active_receipt());
+            series.resolve()?.save(key, armed, base)?;
         }
-        Ok(writers)
+        Ok(())
     }
 
     pub(super) fn into_usage(self) -> (usize, BTreeSet<CounterContributor>, u64) {
@@ -408,6 +384,23 @@ impl Ledger {
         start_unix_nano: u64,
         end_unix_nano: u64,
     ) -> Result<super::ServiceCounterWindow, JournalError> {
+        self.group_and_carry(
+            opening_cut,
+            closing_cut,
+            start_unix_nano,
+            end_unix_nano,
+            None,
+        )
+    }
+
+    pub(super) fn group_and_carry(
+        self,
+        opening_cut: InputOrdinal,
+        closing_cut: InputOrdinal,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+        mut carry: Option<&mut Carry>,
+    ) -> Result<super::ServiceCounterWindow, JournalError> {
         let mut window = super::ServiceCounterWindow {
             name: self.name,
             unit: self.unit,
@@ -418,7 +411,15 @@ impl Ledger {
             services: BTreeMap::new(),
         };
         for (key, series) in self.series {
+            let armed = series.receipts.as_ref().and_then(|r| r.active_receipt());
             let resolved = series.resolve()?;
+            let job = if let Some(base) = carry.as_deref_mut() {
+                let job = key.job.clone();
+                resolved.save(key, armed, base)?;
+                job
+            } else {
+                key.job
+            };
             let mut writer = super::service::WriterWindow::new(
                 start_unix_nano,
                 end_unix_nano,
@@ -426,8 +427,93 @@ impl Ledger {
                 &resolved.history,
             );
             resolved.visit(|e| writer.observe(e))?;
-            window.merge(key.job, writer.finish())?;
+            window.merge(job, writer.finish())?;
         }
         Ok(window)
+    }
+}
+
+impl ResolvedSeries {
+    fn save(
+        &self,
+        key: CounterContributor,
+        armed: Option<(u64, InputOrdinal)>,
+        base: &mut Carry,
+    ) -> Result<(), JournalError> {
+        let boundary = base.boundary;
+        let mut future = self
+            .epochs
+            .values()
+            .flat_map(|g| &g.samples)
+            .filter(|s| s.end > boundary)
+            .peekable();
+        let deferred = future.peek().is_some();
+        if !deferred && armed.is_none() {
+            return Ok(());
+        }
+        let mut anchor = None;
+        let mut last = None;
+        let mut absent = None;
+        let mut inferred_start = None;
+        // Only the epoch owning B can supply a predecessor for the next window.
+        // Keep a real anchor when the last reading omitted its start.
+        if let Some((&epoch, group)) = self.epochs.range(..=boundary).next_back() {
+            let n = group.samples.partition_point(|s| s.end <= boundary);
+            let previous = &group.samples[..n];
+            last = previous.iter().rev().find(|s| s.value.is_some()).copied();
+            if let Some(reading) = last
+                && reading.start.is_none()
+            {
+                if reading.end > epoch {
+                    // A later reading can be the only one that reported
+                    // the start. In that case it is already in `future`.
+                    anchor = previous
+                        .iter()
+                        .find(|s| s.value.is_some() && (s.end == epoch || s.start == Some(epoch)))
+                        .copied();
+                    if anchor.is_none() && !deferred {
+                        return Err(JournalError::Invalid("missing service epoch anchor"));
+                    }
+                }
+                inferred_start = group.inferred_reset.then_some(epoch);
+            }
+            absent = previous.last().filter(|s| s.value.is_none()).copied();
+        }
+        if deferred {
+            let samples = [anchor, last, absent]
+                .into_iter()
+                .flatten()
+                .chain(future.copied())
+                .map(Point::of)
+                .collect();
+            let gaps = self
+                .history
+                .iter()
+                .filter(|g| {
+                    g.next_valued_receipt.is_none() || g.last_measurement_unix_nano >= boundary
+                })
+                .copied()
+                .collect();
+            base.deferred.push(Deferred {
+                key,
+                samples,
+                armed,
+                inferred_start,
+                gaps,
+            });
+        } else if let Some((receipt, ordinal)) = armed {
+            let last = last
+                .filter(|_| absent.is_none())
+                .ok_or(JournalError::Invalid("empty active service epoch"))?;
+            base.writers.push(Continuing {
+                key,
+                receipt,
+                ordinal: ordinal.0,
+                anchor: anchor.map(Reading::of).transpose()?,
+                last: Reading::of(last)?,
+                inferred_reset: inferred_start.is_some(),
+            });
+        }
+        Ok(())
     }
 }

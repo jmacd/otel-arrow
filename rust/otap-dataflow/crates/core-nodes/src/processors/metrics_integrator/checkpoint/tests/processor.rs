@@ -104,6 +104,61 @@ async fn context_with_output(
     (ctx, rx)
 }
 
+/// Scenario: A rolling service processor wakes one nanosecond before and exactly at a two-minute boundary plus five minutes of allowed lateness.
+/// Guarantees: The first wake leaves acceptance open; the second publishes and releases the epoch once. Restart recovers that same decision without an additional grace timer.
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "requires directory locking and fsync")]
+async fn service_processor_uses_one_lateness_allowance() {
+    use crate::processors::metrics_integrator::{
+        ServiceCounterPublisher, processor::with_service_clock,
+    };
+    let parent = tempfile::tempdir().unwrap();
+    let config = config(parent.path());
+    let mut journal = InputJournal::create(config.clone(), INCARNATION, CAP)
+        .await
+        .unwrap();
+    let _ = journal
+        .admit_with_inactivity(
+            vec![LocalInput::Cutoff {
+                boundary_unix_nano: MINUTE,
+            }],
+            MINUTE,
+            NonZeroU64::new(MINUTE).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut writer = journal
+        .into_rolling_service_publisher("calls", "1", MINUTE.try_into().unwrap())
+        .await
+        .unwrap();
+    let reader = writer.bind_reader(std::num::NonZeroU16::MIN).unwrap();
+    let utc = Rc::new(Cell::new(7 * MINUTE - 1));
+    let now = utc.clone();
+    let processor = with_service_clock(writer, Duration::from_nanos(5 * MINUTE), move || {
+        UNIX_EPOCH + Duration::from_nanos(now.get())
+    })
+    .unwrap();
+    let (mut ctx, _completions) = context(processor).await;
+    let tick = wakeup(&mut ctx);
+    ctx.process(tick).await.unwrap();
+    assert!(reader.try_pin(None).unwrap().is_none());
+    utc.set(7 * MINUTE);
+    let tick = wakeup(&mut ctx);
+    ctx.process(tick).await.unwrap();
+    let cut = reader.try_pin(None).unwrap().unwrap();
+    assert_eq!(
+        cut.service_rows().schema_ref().metadata()["next_start_time_unix_nano"],
+        (2 * MINUTE).to_string()
+    );
+    assert!(ctx.accept_pdata());
+    assert!(ctx.next_local_control_deadline().is_none());
+    drop(ctx);
+    let writer = ServiceCounterPublisher::resume(config, INCARNATION, CAP, "calls", "1")
+        .await
+        .unwrap();
+    assert_eq!(writer.reclaimed_through().unwrap(), Some(cut.commit()));
+}
+
 /// Scenario: The local processor receives malformed future input, an encoded counter batch, and then a confirmed capacity refusal while the writer advances two minutes.
 /// Guarantees: Only the durable batch is ACKed, returned payloads are preserved, stale wakeups cannot publish, and a reserved cutoff reopens pdata admission.
 #[tokio::test]

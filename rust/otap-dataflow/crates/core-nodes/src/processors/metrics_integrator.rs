@@ -51,7 +51,9 @@ use super::durable_buffer_processor::bundle_adapter::{
 };
 
 /// One-based position in one store incarnation's logical input stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct InputOrdinal(pub NonZeroU64);
 
 impl InputOrdinal {
@@ -90,6 +92,9 @@ pub enum JournalError {
     /// Selected cumulative input was refused before raw admission.
     #[error("service input refused: {0}")]
     RejectedServiceInput(#[source] Box<JournalError>),
+    /// The current rollover must retain raw input rather than lose a predecessor.
+    #[error("service recovery seed exceeds private checkpoint budget")]
+    ServiceSeedLimit,
     /// Missing, repeated or reordered logical input.
     #[error("expected integrator input ordinal {expected:?}, found {found}")]
     Ordinal {
@@ -213,6 +218,11 @@ static CLOCK_FINGERPRINT: LazyLock<SchemaFingerprint> =
 static ROLLOVER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| clock_schema("3"));
 static ROLLOVER_FINGERPRINT: LazyLock<SchemaFingerprint> =
     LazyLock::new(|| *blake3::hash(b"metrics_integrator.rollover_cutoff.v3").as_bytes());
+// A timer-issued rollover closes acceptance as well as the output epoch. Persist
+// the authorization so a pending cutoff never depends on the restart clock.
+static FINAL_ROLLOVER_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| clock_schema("4"));
+static FINAL_ROLLOVER_FINGERPRINT: LazyLock<SchemaFingerprint> =
+    LazyLock::new(|| *blake3::hash(b"metrics_integrator.final_rollover_cutoff.v4").as_bytes());
 static CUTOFF_DESCRIPTOR: LazyLock<BundleDescriptor> =
     LazyLock::new(|| BundleDescriptor::new(vec![header_slot()]));
 
@@ -247,6 +257,7 @@ struct ReceiptClock {
 struct ClockedRecord {
     receipt: ReceiptClock,
     rollover: bool,
+    final_rollover: bool,
 }
 
 impl LocalInput {
@@ -284,7 +295,11 @@ impl LocalInput {
                         "rollover requires an evaluation cutoff",
                     ));
                 }
-                (&*ROLLOVER_SCHEMA, *ROLLOVER_FINGERPRINT)
+                if stamp.final_rollover {
+                    (&*FINAL_ROLLOVER_SCHEMA, *FINAL_ROLLOVER_FINGERPRINT)
+                } else {
+                    (&*ROLLOVER_SCHEMA, *ROLLOVER_FINGERPRINT)
+                }
             } else {
                 (&*CLOCK_SCHEMA, *CLOCK_FINGERPRINT)
             }
@@ -328,10 +343,12 @@ impl LocalInput {
         let stamp = if header.schema_ref() == &*HEADER_SCHEMA {
             None
         } else {
-            let rollover = if header.schema_ref() == &*CLOCK_SCHEMA {
-                false
+            let (rollover, final_rollover) = if header.schema_ref() == &*CLOCK_SCHEMA {
+                (false, false)
             } else if header.schema_ref() == &*ROLLOVER_SCHEMA {
-                true
+                (true, false)
+            } else if header.schema_ref() == &*FINAL_ROLLOVER_SCHEMA {
+                (true, true)
             } else {
                 return Err(JournalError::Invalid("unsupported input header schema"));
             };
@@ -343,6 +360,7 @@ impl LocalInput {
                         .ok_or(JournalError::Invalid("zero inactivity timeout"))?,
                 },
                 rollover,
+                final_rollover,
             })
         };
         let ordinal = header.column(0).as_primitive::<UInt64Type>();
@@ -352,6 +370,11 @@ impl LocalInput {
         }
         let cutoff = header.column(1).as_primitive::<UInt64Type>();
         if cutoff.is_valid(0) {
+            if stamp.is_some_and(|s| s.final_rollover && cutoff.value(0) > s.receipt.at) {
+                return Err(JournalError::Invalid(
+                    "final rollover ahead of receipt time",
+                ));
+            }
             if !tables.is_empty() {
                 return Err(JournalError::Invalid("local cutoff contains metric tables"));
             }

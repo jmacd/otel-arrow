@@ -1,8 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Replacing a closed epoch's raw history requires an explicit release from the
-//! owner. The service publisher has no internal observer of external retry horizons.
+//! Timer rollovers close acceptance at the recorded horizon. Manually submitted
+//! cutoffs still require an explicit release from the owner.
 
 use super::*;
 
@@ -20,6 +20,49 @@ impl std::io::Write for SeedBudget {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl Carry {
+    pub(super) fn at_cut(
+        sequence: NonZeroU64,
+        cut: InputOrdinal,
+        boundary: u64,
+        times: super::super::CutTimes,
+    ) -> Result<Self, JournalError> {
+        let location = times
+            .location
+            .ok_or(JournalError::Invalid("missing service rollover location"))?;
+        let stamp = times
+            .stamp
+            .filter(|s| s.rollover && times.closing == Some(boundary))
+            .ok_or(JournalError::Invalid("expected a clocked service rollover"))?;
+        Ok(Self {
+            sequence,
+            ordinal: cut.0,
+            boundary,
+            segment: location.segment_seq.raw(),
+            index: location.bundle_index.raw(),
+            receipt: stamp.receipt.at,
+            timeout: stamp.receipt.timeout,
+            writers: Vec::new(),
+            automatic: stamp.final_rollover,
+            deferred: Vec::new(),
+        })
+    }
+
+    pub(super) fn prepare(self, profile: &Profile) -> Result<(Arc<Self>, Usage), JournalError> {
+        if let Err(error) = serde_json::to_writer(SeedBudget(MAX_HEAD_BYTES.get() / 2), &self) {
+            // SeedBudget has just one I/O failure mode. Propagate serialization
+            // errors separately; they must not masquerade as capacity pressure.
+            if error.is_io() {
+                return Err(JournalError::ServiceSeedLimit);
+            }
+            return Err(error.into());
+        }
+        let mut restored = Ledger::new(&profile.name, &profile.unit)?;
+        restored.seed(&self)?;
+        Ok((Arc::new(self), Usage::from_ledger(restored)))
     }
 }
 
@@ -81,38 +124,18 @@ impl ServiceCounterPublisher {
                 &profile.unit,
             )
             .await?;
-        let location = times
-            .location
-            .ok_or(JournalError::Invalid("missing service rollover location"))?;
-        let stamp = times
-            .stamp
-            .filter(|s| {
-                s.rollover
-                    && s.receipt.timeout == profile.timeout
-                    && s.receipt.at == self.state.cutoff_receipt
-                    && times.closing == Some(boundary)
-            })
-            .ok_or(JournalError::Invalid(
+        let mut base = Carry::at_cut(through.sequence, cut, boundary, times)?;
+        if base.timeout != profile.timeout || base.receipt != self.state.cutoff_receipt {
+            return Err(JournalError::Invalid(
                 "service rollover no longer matches the published head",
-            ))?;
+            ));
+        }
         // Build and size-check the private seed off the pipeline thread. A refusal
         // here has not transferred the checkpoint handle or changed any budget.
         let profile = profile.clone();
         let (base, usage) = tokio::task::spawn_blocking(move || {
-            let base = Carry {
-                sequence: through.sequence,
-                ordinal: cut.0,
-                boundary,
-                segment: location.segment_seq.raw(),
-                index: location.bundle_index.raw(),
-                receipt: stamp.receipt.at,
-                timeout: profile.timeout,
-                writers: ledger.continuing(boundary)?,
-            };
-            serde_json::to_writer(SeedBudget(MAX_HEAD_BYTES.get() / 2), &base)?;
-            let mut restored = Ledger::new(&profile.name, &profile.unit)?;
-            restored.seed(&base)?;
-            Ok::<_, JournalError>((Arc::new(base), Usage::from_ledger(restored)))
+            ledger.continuing(&mut base)?;
+            base.prepare(&profile)
         })
         .await??;
         let released = self
@@ -135,16 +158,27 @@ impl ServiceCounterPublisher {
         .await??;
         // The public cuts are unchanged. Keep the writer fenced until the durable
         // bookmark catches up, even if the caller drops this future during cleanup.
-        self.state.reconciling = true;
         notify.confirm_unchanged();
+        self.install_seed(files, base, usage).await?;
+        Ok(released)
+    }
+
+    pub(super) async fn install_seed(
+        &mut self,
+        files: ReplayCheckpoint,
+        base: Arc<Carry>,
+        usage: Usage,
+    ) -> Result<(), JournalError> {
+        self.state.reconciling = true;
         self.journal
-            .release_prefix(base.segment, through.sequence.get())
+            .release_prefix(base.segment, base.sequence.get())
             .await?;
-        self.state.last_data_receipt = base.writers.iter().map(|w| w.receipt).max();
+        self.state.last_data_receipt = base.last_data_receipt();
+        self.state.closed_through = base.boundary;
         self.state.carry = Some(base);
         self.state.usage = usage;
         self.state.files = Some(files);
         self.state.reconciling = false;
-        Ok(released)
+        Ok(())
     }
 }

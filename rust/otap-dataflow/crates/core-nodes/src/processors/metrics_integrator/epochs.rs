@@ -44,7 +44,8 @@ pub struct CounterContributor {
 }
 
 /// A durable receipt-clock decision, separate from measurement-time intervals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CounterTimeout {
     /// Most recent matching input before the silence.
     pub last_receipt: InputOrdinal,

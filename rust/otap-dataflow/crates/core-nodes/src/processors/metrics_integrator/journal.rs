@@ -376,7 +376,7 @@ impl InputJournal {
         &mut self,
         inputs: Vec<LocalInput>,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
-        self.admit_group(inputs, None, &[]).await
+        self.admit_group(inputs, None, &[], false).await
     }
 
     /// Admit a group with the integrator's sampled receipt clock, independent of measurement
@@ -388,7 +388,7 @@ impl InputJournal {
         receipt_unix_nano: u64,
         timeout_nanos: NonZeroU64,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
-        self.admit_service_group(inputs, receipt_unix_nano, timeout_nanos, &[])
+        self.admit_service_group(inputs, receipt_unix_nano, timeout_nanos, &[], false)
             .await
     }
 
@@ -398,6 +398,7 @@ impl InputJournal {
         receipt_unix_nano: u64,
         timeout_nanos: NonZeroU64,
         rollovers: &[InputOrdinal],
+        final_rollover: bool,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         self.admit_group(
             inputs,
@@ -406,6 +407,7 @@ impl InputJournal {
                 timeout: timeout_nanos,
             }),
             rollovers,
+            final_rollover,
         )
         .await
     }
@@ -415,6 +417,7 @@ impl InputJournal {
         inputs: Vec<LocalInput>,
         clock: Option<ReceiptClock>,
         rollovers: &[InputOrdinal],
+        final_rollover: bool,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         let current = self.frontier()?;
         if inputs.is_empty() || inputs.len() > QuiverEngine::MAX_INGEST_GROUP_BUNDLES {
@@ -425,6 +428,11 @@ impl InputJournal {
         let first = successor(current.accepted)?;
         check_clock(current.clock, clock, first)?;
         let control = matches!(inputs.as_slice(), [LocalInput::Cutoff { .. }]);
+        if final_rollover && (!control || rollovers != [first]) {
+            return Err(JournalError::Invalid(
+                "automatic reclamation requires a single rollover cutoff",
+            ));
+        }
         let mut last = first;
         let mut last_cutoff = current.last_cutoff;
         let mut marks = rollovers.iter().peekable();
@@ -437,7 +445,11 @@ impl InputJournal {
                 last_cutoff = Some(last);
             }
             let rollover = marks.next_if_eq(&&last).is_some();
-            let stamp = clock.map(|receipt| ClockedRecord { receipt, rollover });
+            let stamp = clock.map(|receipt| ClockedRecord {
+                receipt,
+                rollover,
+                final_rollover,
+            });
             bundles.push(input.into_bundle_with_clock(last, stamp)?);
         }
         if marks.next().is_some() {

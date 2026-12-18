@@ -92,8 +92,16 @@ metrics with arbitrary peer addresses, series attributes or commit IDs.
 
 ### Reclaim a closed service epoch
 
-Use this only for a rolling [strict service writer][service-run]. Stop
-the pipeline and back up its state before the first release. Use the
+The [strict service writer][service-run] automatically releases eligible
+state when its timer closes a rolling epoch after `lateness`. No command
+or second grace period is needed. If the checkpoint is too large,
+`metrics_integrator.service_reclamation_deferred` reports that the raw
+history is still pinned. Acceptance through the boundary stays closed.
+See [automatic release][auto-release] for recovery and capacity behavior.
+
+Use the commands below to inspect a stopped writer or explicitly release
+a manually submitted rollover. Back up the store before the first release,
+including before upgrading a rolling pipeline to automatic release. Use the
 original provisioning values, including the initial epoch, not the
 latest start returned by a GET. This example uses a 30-second inactivity
 timeout and a one-hour output epoch age, both expressed in nanoseconds:
@@ -109,7 +117,8 @@ service_epoch service-status
 
 The status identifies the latest commit, its boundary in nanoseconds
 and whether it closed an epoch. `reclaimed_through` identifies the last
-release, or zero before the first. If `rollover=true`, confirm that **no
+release, or zero before the first. If it equals `commit`, the release
+is already complete. For a manual `rollover=true` cut, confirm that **no
 correction, replay or retry still needs the input through that boundary**.
 The writer cannot establish that for external consumers. Only after that
 confirmation, pass the inspected commit number, for example:
@@ -134,6 +143,7 @@ or before the released boundary are now refused, including old retries.
 Older binaries cannot open a compacted service head.
 
 [service-run]: examples.md#run-the-strict-service-pipeline
+[auto-release]: commits.md#automatic-release-at-the-acceptance-cutoff
 
 ### Manage an edge push reader
 

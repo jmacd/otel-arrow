@@ -81,4 +81,10 @@ new revision within its horizon; an earlier as-of read remains intact.
 Replay consumes recorded decisions, not today's clock. See the [fixtures]
 and the [regional example](examples.md#f2-did-retrying-a-minute-count-it-twice).
 
+For a rolling strict service, a timer cutoff at `B` becomes eligible
+when the receipt clock reaches `B + lateness`. At rollover it also
+[closes acceptance](commits.md#automatic-release-at-the-acceptance-cutoff)
+through `B`. Ordinary intermediate snapshots within the epoch still
+allow later evidence to affect the next full evaluation.
+
 [fixtures]: fixtures.md#window-split

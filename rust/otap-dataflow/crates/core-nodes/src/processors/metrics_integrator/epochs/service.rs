@@ -5,8 +5,7 @@
 
 use super::super::counter_pane::MAX_SERVICES;
 use super::{
-    ClockedRecord, CounterEvidence, CounterTimeout, Epoch, InputJournal, InputOrdinal,
-    JournalError, Value,
+    CounterEvidence, CounterTimeout, Epoch, InputJournal, InputOrdinal, JournalError, Value,
 };
 use std::collections::BTreeMap;
 
@@ -78,26 +77,13 @@ impl InputJournal {
         name: &str,
         unit: &str,
     ) -> Result<ServiceCounterWindow, JournalError> {
-        self.service_window_at(None, opening, closing, name, unit)
-            .await
-            .map(|(window, _)| window)
-    }
-
-    pub(super) async fn service_window_at(
-        &mut self,
-        base: Option<std::sync::Arc<super::carry::Carry>>,
-        opening: InputOrdinal,
-        closing: InputOrdinal,
-        name: &str,
-        unit: &str,
-    ) -> Result<(ServiceCounterWindow, ClockedRecord), JournalError> {
         if opening >= closing {
             return Err(JournalError::Invalid(
                 "expected ordered service counter cuts",
             ));
         }
         let (ledger, times) = self
-            .scan_from(base, Some(opening), closing, name, unit)
+            .scan_counters(Some(opening), closing, name, unit)
             .await?;
         let (Some(start), Some(end)) = (times.opening, times.closing) else {
             return Err(JournalError::Invalid(
@@ -109,7 +95,7 @@ impl InputJournal {
                 "expected increasing positive service counter boundaries",
             ));
         }
-        let stamp = times.stamp.ok_or(JournalError::Invalid(
+        let _ = times.stamp.ok_or(JournalError::Invalid(
             "service counter range needs a receipt-clocked cutoff",
         ))?;
         // Keep the event-time partition, validation and reduction off the pipeline thread.
@@ -117,7 +103,7 @@ impl InputJournal {
             ledger.group_by_service(opening, closing, start, end)
         })
         .await??;
-        Ok((window, stamp))
+        Ok(window)
     }
 }
 

@@ -16,6 +16,31 @@ pub(super) struct Receipts {
 }
 
 impl Receipts {
+    pub(super) fn restore(
+        samples: &[Sample],
+        saved: &super::carry::Deferred,
+    ) -> Result<Self, JournalError> {
+        let groups = partition_from(samples.to_vec(), saved.inferred_start)?;
+        let latest = groups
+            .last_key_value()
+            .and_then(|(_, group)| group.samples.last())
+            .copied();
+        if saved.armed.is_some() && latest.is_none_or(|s| s.value.is_none()) {
+            return Err(JournalError::Invalid(
+                "armed deferred writer lacks a valued reading",
+            ));
+        }
+        Ok(Self {
+            processed: samples.len(),
+            mixed_starts: samples.iter().any(|s| s.start != samples[0].start),
+            max_end: samples.iter().map(|s| s.end).max().unwrap_or(0),
+            last_observation: latest,
+            armed: saved.armed,
+            inferred_start: saved.inferred_start,
+            history: saved.gaps.clone(),
+        })
+    }
+
     pub(super) fn active_receipt(&self) -> Option<(u64, InputOrdinal)> {
         self.armed
     }

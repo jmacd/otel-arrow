@@ -227,14 +227,30 @@ async fn idle_nonempty_epoch_gets_one_age_deadline() {
         writer.wakeup_delay(2 * MINUTE, false).unwrap(),
         Some(Duration::from_nanos(2 * MINUTE))
     );
-    assert!(!writer.on_wakeup(3 * MINUTE, 112, false).await.unwrap());
+    assert!(
+        !writer
+            .on_wakeup(3 * MINUTE, 3 * MINUTE, false)
+            .await
+            .unwrap()
+    );
     // A missed wake chooses the first actual cutoff, not a fictional seal at minute four.
-    assert!(writer.on_wakeup(5 * MINUTE, 113, false).await.unwrap());
+    assert!(
+        writer
+            .on_wakeup(5 * MINUTE, 5 * MINUTE, false)
+            .await
+            .unwrap()
+    );
     let head = writer.snapshot(None).unwrap().unwrap();
     assert_eq!(head.window.end_unix_nano, 5 * MINUTE);
     assert!(head.opens_next_epoch);
+    assert_eq!(writer.reclaimed_through().unwrap(), Some(head.commit));
     assert_eq!(writer.wakeup_delay(6 * MINUTE, false).unwrap(), None);
-    assert!(!writer.on_wakeup(10 * MINUTE, 200, false).await.unwrap());
+    assert!(
+        !writer
+            .on_wakeup(10 * MINUTE, 10 * MINUTE, false)
+            .await
+            .unwrap()
+    );
 }
 
 /// Scenario: A raw writer appends a structurally valid but unmarked cutoff at the configured handoff boundary.

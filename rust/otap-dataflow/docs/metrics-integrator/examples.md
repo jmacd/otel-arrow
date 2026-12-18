@@ -129,8 +129,9 @@ YAML). To enable output rollover on a **fresh** instance, add
 `max_output_epoch_age: 1h` under `strict_service` and append
 `3600000000000` to `provision-service`. Use the same age and original
 `INTEGRATOR_EPOCH_NS` on every restart; leave the age out of both places
-for one cumulative epoch. To release old input and inactive slots after
-rollover, follow the [offline procedure][release-service].
+for one cumulative epoch. A timer rollover releases eligible inactive
+slots automatically after `lateness`. Inspect release progress with
+[service-status][release-service].
 
 Send a cumulative monotonic Sum named `calls`, unit `1`,
 with string `service.name` and `service.instance.id` resource attributes.

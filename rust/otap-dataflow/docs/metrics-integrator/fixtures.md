@@ -333,6 +333,16 @@ retains `24` as the predecessor; `27` adds only `3`. A separate capacity
 case keeps all 256 identities charged across rollover until release, then
 reuses one of the 255 freed slots after restart.
 
+The [automatic release fixture][auto-reclaim] fills all 256 slots, then
+admits a late reading of `103` exactly at `B` alongside a reading of
+`105` after `B`. The closing total includes the 255 silent writers and
+is `358` with uncertainty. After restart, the continuing writer adds `2`
+and a new identity adds `5`. A mixed batch containing an old retry fails
+without consuming an ordinal. The fixture also covers an early absence,
+a timeout spanning the boundary, a failed head replacement and an
+oversized checkpoint that defers reclamation.
+
+[auto-reclaim]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head/automatic.rs
 [marker-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/timeout_view.rs
 [service-fixture]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service.rs
 [service-head]: ../../crates/core-nodes/src/processors/metrics_integrator/epochs/tests/service_head.rs

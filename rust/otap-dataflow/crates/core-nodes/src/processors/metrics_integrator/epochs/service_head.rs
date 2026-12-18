@@ -169,6 +169,7 @@ impl Profile {
 struct Decision {
     seal: Seal,
     rollover: bool,
+    automatic: bool,
 }
 
 fn check_age(start: u64, age: Option<NonZeroU64>) -> Result<(), JournalError> {
@@ -277,6 +278,8 @@ struct State {
     // Admission may be several cutoffs ahead of the published head.
     admitted_opening: Seal,
     last_boundary: u64,
+    // Acceptance can close even when an oversized checkpoint keeps the older raw pin.
+    closed_through: u64,
     minute_grid: bool,
     last_data_receipt: Option<u64>,
     cutoff_receipt: u64,
@@ -290,9 +293,7 @@ impl State {
 
     fn probe(&self) -> Result<Ledger, JournalError> {
         let mut ledger = Ledger::new(&self.profile.name, &self.profile.unit)?;
-        if let Some(base) = &self.carry {
-            ledger.after(base.boundary);
-        }
+        ledger.after(self.closed_through);
         Ok(ledger)
     }
 
@@ -307,6 +308,10 @@ impl State {
         if previous.opens_next_epoch || previous.window.services.is_empty() {
             return None;
         }
+        self.roll_boundary()
+    }
+
+    fn roll_boundary(&self) -> Option<u64> {
         let due = self
             .admitted_opening
             .boundary
@@ -425,6 +430,7 @@ impl InputJournal {
                 history: Vec::new(),
                 pending: VecDeque::new(),
                 last_boundary: start,
+                closed_through: 0,
                 minute_grid: false,
                 last_data_receipt: (usage.points != 0).then_some(clock.at),
                 cutoff_receipt: clock.at,
@@ -441,6 +447,10 @@ impl InputJournal {
 }
 
 impl ServiceCounterPublisher {
+    pub(in crate::processors::metrics_integrator) fn finalizing(&self) -> bool {
+        self.state.pending.back().is_some_and(|cut| cut.automatic)
+    }
+
     /// Recover the published head and verify its raw dependencies before admitting input
     /// or cleaning staging. Durable but unpublished cutoffs remain pending in original order.
     pub async fn resume(
@@ -507,7 +517,7 @@ impl ServiceCounterPublisher {
                     usage = Usage::from_ledger(ledger);
                     opening = Seal { ordinal: seed.ordinal, boundary: seed.boundary };
                     count = seed.sequence.get();
-                    last_data_receipt = seed.writers.iter().map(|w| w.receipt).max();
+                    last_data_receipt = seed.last_data_receipt();
                 }
                 Ok((
                     start,
@@ -515,6 +525,7 @@ impl ServiceCounterPublisher {
                         State {
                             files: Some(files),
                             reconciling: false,
+                            closed_through: carry.as_ref().map_or(0, |seed| seed.boundary),
                             carry,
                             admitted_opening: opening,
                             profile,
@@ -540,6 +551,9 @@ impl ServiceCounterPublisher {
                     ));
                 }
                 let clock = stamp.receipt;
+                if state.pending.back().is_some_and(|cut| cut.automatic) {
+                    return Err(JournalError::Invalid("input behind an unpublished final rollover"));
+                }
                 if let Some(seed) = &state.carry && ordinal.0 == seed.ordinal {
                     seed.check_marker(&input, Some(stamp))?;
                     state.cutoff_receipt = clock.at;
@@ -599,7 +613,9 @@ impl ServiceCounterPublisher {
                             .last()
                             .is_none_or(|s| *count > s.commit.sequence.get())
                         {
-                            state.pending.push_back(Decision { seal, rollover: stamp.rollover });
+                            state.pending.push_back(Decision { seal, rollover: stamp.rollover, automatic: stamp.final_rollover });
+                        } else if stamp.final_rollover {
+                            state.closed_through = boundary_unix_nano;
                         }
                         if stamp.rollover { state.admitted_opening = seal; }
                     }
@@ -651,7 +667,21 @@ impl ServiceCounterPublisher {
         inputs: Vec<LocalInput>,
         receipt_unix_nano: u64,
     ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
+        self.admit_group(inputs, receipt_unix_nano, false).await
+    }
+
+    async fn admit_group(
+        &mut self,
+        inputs: Vec<LocalInput>,
+        receipt_unix_nano: u64,
+        timer: bool,
+    ) -> Result<RangeInclusive<InputOrdinal>, JournalError> {
         self.state.ready()?;
+        if self.finalizing() {
+            return Err(JournalError::Invalid(
+                "publish the final rollover before admitting more input",
+            ));
+        }
         let accepted = self
             .journal
             .accepted_through()?
@@ -688,7 +718,11 @@ impl ServiceCounterPublisher {
                     rollovers.push(InputOrdinal(seal.ordinal));
                     opening = seal;
                 }
-                cutoffs.push(Decision { seal, rollover });
+                cutoffs.push(Decision {
+                    seal,
+                    rollover,
+                    automatic: timer && rollover,
+                });
             }
         }
         let (inputs, usage) = if inputs.iter().any(|i| matches!(i, LocalInput::Metrics(_))) {
@@ -720,6 +754,7 @@ impl ServiceCounterPublisher {
                 receipt_unix_nano,
                 self.state.profile.timeout,
                 &rollovers,
+                timer && !rollovers.is_empty(),
             )
             .await?;
         if usage.points != 0 {
@@ -754,8 +789,16 @@ impl ServiceCounterPublisher {
         if !self.state.pending.is_empty() {
             return Ok(Some(Duration::ZERO));
         }
-        if self.remaining_records()? == 0 {
+        let remaining = self.remaining_records()?;
+        if remaining == 0 {
             return Ok(None);
+        }
+        if remaining == 1
+            && let Some(due) = self.state.roll_boundary()
+        {
+            // Spending this last control slot on an ordinary minute would leave
+            // no way to journal the handoff that can reopen admission.
+            return Ok(Some(Duration::from_nanos(due.saturating_sub(horizon))));
         }
         if !pressured && !self.state.needs_tick() {
             return Ok(self
@@ -780,24 +823,18 @@ impl ServiceCounterPublisher {
         pressured: bool,
     ) -> Result<bool, JournalError> {
         if self.state.pending.is_empty() {
+            let horizon = horizon.min(receipt);
             let boundary = horizon - horizon % MINUTE;
-            if boundary <= self.state.last_boundary
-                || self.remaining_records()? == 0
-                || (!pressured
-                    && !self.state.needs_tick()
-                    && self
-                        .state
-                        .idle_roll_boundary()
-                        .is_none_or(|due| boundary < due))
-            {
+            if self.wakeup_delay(horizon, pressured)? != Some(Duration::ZERO) {
                 return Ok(false);
             }
             let _ = self
-                .admit(
+                .admit_group(
                     vec![LocalInput::Cutoff {
                         boundary_unix_nano: boundary,
                     }],
                     receipt,
+                    true,
                 )
                 .await?;
         }
@@ -816,19 +853,23 @@ impl ServiceCounterPublisher {
         };
         let profile = &self.state.profile;
         let opening = self.state.published_opening();
-        let (window, stamp) = self
+        let (ledger, times) = self
             .journal
-            .service_window_at(
+            .scan_from(
                 self.state.carry.clone(),
-                InputOrdinal(opening.ordinal),
+                Some(InputOrdinal(opening.ordinal)),
                 InputOrdinal(cut.seal.ordinal),
                 &profile.name,
                 &profile.unit,
             )
             .await?;
-        if window.start_unix_nano != opening.boundary
-            || window.end_unix_nano != cut.seal.boundary
+        let stamp = times
+            .stamp
+            .ok_or(JournalError::Invalid("missing service cutoff receipt"))?;
+        if times.opening != Some(opening.boundary)
+            || times.closing != Some(cut.seal.boundary)
             || stamp.rollover != cut.rollover
+            || stamp.final_rollover != cut.automatic
             || stamp.receipt.timeout != profile.timeout
             || profile.rolls_at(opening, cut.seal.boundary) != cut.rollover
         {
@@ -848,7 +889,44 @@ impl ServiceCounterPublisher {
         };
         let mut history: History = self.state.history.last().cloned().into_iter().collect();
         let profile = profile.clone();
-        let carry = self.state.carry.clone();
+        // Build the closing aggregate and its next-epoch predecessors from exactly
+        // the same event-time partition before transferring the publishing handle.
+        let (window, prepared, profile) = tokio::task::spawn_blocking(move || {
+            let mut base = cut
+                .automatic
+                .then(|| {
+                    Carry::at_cut(
+                        sequence,
+                        InputOrdinal(cut.seal.ordinal),
+                        cut.seal.boundary,
+                        times,
+                    )
+                })
+                .transpose()?;
+            let window = ledger.group_and_carry(
+                InputOrdinal(opening.ordinal),
+                InputOrdinal(cut.seal.ordinal),
+                opening.boundary,
+                cut.seal.boundary,
+                base.as_mut(),
+            )?;
+            let prepared = match base.map(|b| b.prepare(&profile)).transpose() {
+                Err(JournalError::ServiceSeedLimit) => {
+                    otel_arrow_dfe_telemetry::otel_warn!(
+                        "metrics_integrator.service_reclamation_deferred",
+                        message = "service checkpoint budget exceeded; retaining raw history until a later rollover"
+                    );
+                    None
+                }
+                result => result?,
+            };
+            Ok::<_, JournalError>((window, prepared, profile))
+        })
+        .await??;
+        let carry = prepared
+            .as_ref()
+            .map(|(base, _)| base.clone())
+            .or_else(|| self.state.carry.clone());
         let files = self.state.files.take().expect("ready publisher");
         let notify = leases::Pending::new(self.reader.as_ref());
         let (files, history) = tokio::task::spawn_blocking(move || {
@@ -857,10 +935,17 @@ impl ServiceCounterPublisher {
             Ok::<_, JournalError>((files, history))
         })
         .await??;
-        self.state.files = Some(files);
         self.state.history = history;
+        if cut.automatic {
+            self.state.closed_through = cut.seal.boundary;
+        }
         notify.confirm(|_| reader::public_cuts(&self.state.history));
         let _ = self.state.pending.pop_front();
+        if let Some((base, usage)) = prepared {
+            self.install_seed(files, base, usage).await?;
+        } else {
+            self.state.files = Some(files);
+        }
         self.snapshot(None)
     }
 

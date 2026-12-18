@@ -154,12 +154,41 @@ different opening stops recovery. Unconfigured stores keep their existing
 formats. Rolling stores use a distinct head profile and rollover cutoff
 format; older binaries cannot resume them.
 
-The handoff changes output accounting. A separate release advances the
-bookmark after completion of the old [retention obligations][retire].
+The handoff changes output accounting. The writer can advance the replay
+bookmark once the old [retention obligations][retire] have passed.
+
+### Automatic release at the acceptance cutoff
+
+The strict service processor uses `lateness` for both publication and
+reclamation. With a noon rollover and five minutes of allowed lateness,
+the timer can close noon at 12:05. It does **not** wait until 12:10.
+The actual recorded cutoff orders concurrent arrivals. Once it closes
+`B`, the writer refuses a batch containing a selected point ending at
+or before `B`. This includes retries. An older *start* on a point ending
+after `B` remains valid. Inactivity determines which contributors went
+quiet; it does not determine when input acceptance closes.
+
+The timer records a final rollover in the WAL. The closing evaluation
+and private recovery data come from the same contributor histories and
+are published in one atomic head. The service profile has no raw-dependent
+push cursor or post-close corrections. Pull readers use materialized cuts,
+so their leases can outlive reclamation. A renewed writer finishes a
+pending final rollover before accepting more data, even if its clock
+moved back. Previously recorded manual rollovers retain their original
+semantics.
+
+A reading at 12:02 can already be present at the noon cutoff. The writer
+keeps it with the predecessor and gap evidence needed to resolve the next
+epoch, even if that writer timed out before 12:05. The old cut keeps its
+original uncertainty. The new cut counts only whole supported changes.
+If the private state exceeds 512 KiB, the writer still publishes and closes
+acceptance, warns, and keeps the previous replay pin and admission charges.
+It attempts compaction again at the next timer rollover.
 
 ### Reclaiming a rollover prefix
 
-`ServiceCounterPublisher::reclaim_through(token)` is the owner's explicit
+For manually submitted rollovers, `ServiceCounterPublisher::reclaim_through(token)`
+is the owner's explicit
 confirmation that the old epoch is final for correction, replay and retry.
 It requires the latest published rollover to be the last accepted input,
 with all selected observations at or before its boundary `B`. It refuses
@@ -171,7 +200,7 @@ receipt clock and commit sequence in the same atomic head as the existing
 public results. For each continuing writer it keeps the identity, last
 valued reading, any needed epoch anchor, inferred reset evidence and actual
 last receipt. The private data is limited to 512 KiB of the 1 MiB head.
-An oversized replacement fails before staging. Public tokens, values and
+An oversized manual replacement fails before staging. Public tokens, values and
 coverage stay unchanged; the public IPC schema excludes this private state.
 
 Only after staged readback and directory sync does the writer move the

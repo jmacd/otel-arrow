@@ -149,10 +149,14 @@ the same deliverables; a chapter may cover several related items.
   predecessors before advancing the bookmark and freeing inactive slots.
   The [recovery cases][timeout-fixture] cover slot reuse, a returning
   writer, interrupted staging and a lagging pin.
-- [ ] **Reclaim with outstanding work (C5, F3).** The first release
-  refuses later accepted input and future observations. Preserve these
-  dependencies and unresolved gaps in a checkpoint or pinned suffix
-  before allowing online reclamation across those cuts.
+- [x] **Reclaim automatically at strict service timer rollovers (C5, F3).**
+  The [lateness allowance][auto-release] closes acceptance once. The same
+  durable commit saves continuing baselines, early next-epoch observations
+  and their gaps. Recovery finishes a pending handoff before taking input.
+  An oversized checkpoint leaves the earlier replay pin in place.
+- [ ] **Extend release to other delivery contracts.** Require explicit
+  progress from any future correction or push reader that still needs raw
+  history. The current automatic path serves full, immutable pull results.
 - [ ] **Extend by capability.** Add gauge and ordinary histogram recording
   rules and broader [recording-rule front ends][rfc]. Negotiate progressive
   refinement, gauge histograms and both sampling modes separately.
@@ -163,6 +167,7 @@ the same deliverables; a chapter may cover several related items.
 [gaps]: ../rfcs/0000-metrics-integrator.md#gaps-and-start-time
 [timeout-fixture]: metrics-integrator/fixtures.md#contributor-timeout-and-output-epoch
 [reclaim]: metrics-integrator/operations.md#reclaim-a-closed-service-epoch
+[auto-release]: metrics-integrator/commits.md#automatic-release-at-the-acceptance-cutoff
 [resolver]: metrics-integrator/resolution.md#embedded-cumulative-counter-resolver
 [marker-readers]: metrics-integrator/readers.md#embedded-timeout-markers
 [service-total]: metrics-integrator/accumulators.md#embedded-service-counter-totals

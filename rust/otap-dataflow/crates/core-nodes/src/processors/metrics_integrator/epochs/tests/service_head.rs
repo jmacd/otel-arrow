@@ -7,6 +7,7 @@ use arrow::array::{Array, AsArray};
 use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use std::fs;
 
+mod automatic;
 mod http;
 mod reclaim;
 mod rollover;
